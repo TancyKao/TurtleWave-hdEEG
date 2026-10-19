@@ -184,7 +184,7 @@ def reject_key(reject_types):
 
 
 #: Default concatenation for detection: concatenate cycles, stages and
-#: discontinuous signal, keep event types separate. What the GUI and the Gadi
+#: discontinuous signal, keep event types separate. What the GUI and the batch
 #: drivers pass, and the only value under which a channel gets ONE threshold.
 DEFAULT_CAT = (1, 1, 1, 0)
 

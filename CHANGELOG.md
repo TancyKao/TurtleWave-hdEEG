@@ -30,6 +30,7 @@ Re-run PAC (library or GUI) if your database holds more than one band of a metho
 - Detection GUI PAC runs select events from the chosen detection band only; before, they pooled every stored band of the method.
 - `ParalSWA.detect_slow_waves` without `frequency=` uses the published band for Ngo2015 (0.5–3.5 Hz) and Staresina2015 (0.5–1.25 Hz) instead of a 4 Hz low-pass; new rows carry the new band token, so they do not share a scope with old default runs. Massimini defaults are unchanged.
 - `ParalKC` with `method='Massimini2004'` and no explicit criteria uses Massimini's criteria (−80 µV, 140 µV, 0.3–1.0 s) instead of AASM's, and records the applied criteria in the run parameters. The default method is unchanged.
+- Detection GUI: without the library installed, choosing a published slow-wave band shows a clear error instead of crashing.
 
 ## [4.6.2] — 2026-10-07
 

@@ -1510,7 +1510,7 @@ def main(argv=None):
         # driver needs is one rule it cannot get wrong --
         # **rc == 0 means everything asked for succeeded AND the database is
         # fully re-detectable**, nothing less. A failed back-fill returning 0
-        # is what marks a subject done in examples/NCI_commands/.
+        # is what marks a subject done in a per-subject batch driver.
         committed = f"the stage rewrite ({changed} row(s))"
         if done:
             committed += ", " + "; ".join(done)

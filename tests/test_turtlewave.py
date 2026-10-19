@@ -34,7 +34,7 @@ def test_utils_functions():
     print("\n1. Testing utility functions:")
     
     # read_channels_from_csv's established convention (frontend/eeg_review_gui.py's
-    # channels.csv writer, every example/_GADI driver) is a HEADERLESS CSV, one
+    # channels.csv writer, the example scripts) is a HEADERLESS CSV, one
     # channel name per row -- no 'channel'/'name' header token is skipped.
     with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False) as temp_file:
         temp_file.write("E101\nE102\nE103\n")
@@ -3713,7 +3713,7 @@ def test_migration_reports_backfill_outcome_not_intention():
     summary was gated on whether a back-fill had been REQUESTED, so a run
     whose back-fills both failed still reported that they "DID run", and a
     run with no blocked scope returned 0 -- which is what marks a subject
-    done in the per-subject batch drivers under ``examples/NCI_commands/``.
+    done in a per-subject batch driver.
 
     ``rc == 0`` must mean, and only mean, that everything asked for succeeded
     and the database is fully re-detectable.

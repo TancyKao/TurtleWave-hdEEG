@@ -266,7 +266,7 @@ RELATIVE_SW_METHODS = ('Ngo2015', 'Staresina2015')
 #:
 #: * ``(-80.0, 140.0)`` -- ``ParalSWA.detect_slow_waves``'s substitution for
 #:   ``None``, and the value ``turtlewave_gui`` sent for Ngo2015;
-#: * ``(-20.0, 40.0)`` -- ``hdEEG_sw_detector_GADI.py``'s non-Massimini default;
+#: * ``(-20.0, 40.0)`` -- the former Gadi CLI driver's non-Massimini default;
 #: * ``(-75.0, 75.0)`` -- ``turtlewave_gui``'s Staresina2015 tab, where the 75
 #:   is the PERCENTILE widget's value forwarded into a microvolt argument.
 LEGACY_INERT_SW_THRESHOLDS = frozenset({

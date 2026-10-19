@@ -320,7 +320,7 @@ class ParalSWA:
         the database without re-reading any file.
         """
         # Wonambi fetch() raises on cat=None; validate up front (default
-        # (1, 1, 1, 0), as the GUI and the Gadi drivers pass).
+        # (1, 1, 1, 0), as the GUI and the batch drivers pass).
         cat = resolve_cat(cat)
         import uuid
        
