@@ -7,12 +7,12 @@ silent data loss.
 
 ## Background
 
-Since 4.2, detection writes straight into `neural_events.db` by default
+Since 4.2, detection writes straight into the events database by default
 (`write_db=None` resolves to a database write) and no per-channel JSON is
 produced. The failure mode this page documents belongs to the **legacy path**
 — `write_db=False` / `--legacy-json` — where the pipeline still writes
 results in three places that must independently agree on the same identity: a
-JSON file per channel on disk, a row in `neural_events.db`, and a CSV in
+JSON file per channel on disk, a row in the events database, and a CSV in
 between. Nothing enforces that agreement at write time — a detector writes a
 filename, and some other piece of code, often written months later by someone
 else, has to reconstruct the same string to find that file again, or to key a

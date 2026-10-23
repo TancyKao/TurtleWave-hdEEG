@@ -1,12 +1,12 @@
 # How to Finalize Sleep Cycles & Stage Durations
 
 This guide shows you how to run the **post-detection finalize step**: detect
-NREM-REM sleep cycles from a scored hypnogram and populate `neural_events.db`
+NREM-REM sleep cycles from a scored hypnogram and populate the events database
 with per-cycle boundaries, per-stage sleep durations, and cycle-tagged events.
 
 This is not a peer detector alongside spindles, slow waves, or K-complexes —
 it doesn't detect anything from the raw EEG signal. Run it **once, after**
-event detection has already populated `neural_events.db` (or as a standalone
+event detection has already populated the events database (or as a standalone
 backfill against a database you detected into previously); it reads only the
 scored hypnogram and the events already in the database.
 
@@ -122,11 +122,14 @@ Mirror
 
 ```python
 import os
-from turtlewave_hdEEG import CustomAnnotations, finalize_cycles_and_durations
+from turtlewave_hdEEG import (CustomAnnotations, existing_db_in,
+                              finalize_cycles_and_durations)
 
 root_dir = "data/sub-001js/ses-1/"
 annot_file = os.path.join(root_dir, "wonambi", "sub-001js_annotations.xml")
-db_path = os.path.join(root_dir, "wonambi", "neural_events.db")
+# The database in that folder: neural_events.db (before 4.7) or
+# <recording>_neural_events.db (4.7 and later).
+db_path = existing_db_in(os.path.join(root_dir, "wonambi"))
 subject = "sub-001js"
 
 annot = CustomAnnotations(annot_file)
@@ -167,7 +170,7 @@ minutes only), `nrem_sleep_min`, `rem_dur_min`, `rem_sleep_min`,
 
 ## Backfill an existing database (batch)
 
-If you already have a fleet of `neural_events.db` files with events detected
+If you already have a fleet of events databases with events detected
 but no cycle/duration data, run the same finalize call over every subject.
 Mirror
 [`examples/backfill_cycles.py`](https://github.com/TancyKao/TurtleWave-hdEEG/blob/master/examples/backfill_cycles.py):
@@ -176,15 +179,16 @@ Mirror
 import glob
 import os
 
-from turtlewave_hdEEG import CustomAnnotations, finalize_cycles_and_durations
+from turtlewave_hdEEG import (CustomAnnotations, existing_db_in,
+                              finalize_cycles_and_durations)
 
 ROOT = "/path/to/subjects_root"
 
 for name in sorted(os.listdir(ROOT)):
     subj_dir = os.path.join(ROOT, name)
     wonambi_dir = os.path.join(subj_dir, "wonambi")
-    db_path = os.path.join(wonambi_dir, "neural_events.db")
-    if not os.path.isfile(db_path):
+    db_path = existing_db_in(wonambi_dir)   # either database name
+    if db_path is None:
         continue  # not a subject folder with a detection DB
 
     xmls = sorted(glob.glob(os.path.join(wonambi_dir, "sub-*.xml")))
@@ -239,7 +243,8 @@ python examples/backfill_cycles.py --root /data/study --subjects sub-01 sub-02 -
 ```
 
 `--root` is required: the folder holding one subfolder per subject, each with
-`wonambi/neural_events.db` and a `sub-*.xml`. `--subjects` lists subfolder
+`wonambi/neural_events.db` or `wonambi/<recording>_neural_events.db` and a
+`sub-*.xml`. A `wonambi/` folder with more than one database is an error. `--subjects` lists subfolder
 names (default: every folder that has a database). `--dry-run` prints what
 would be modified and exits. Without `--yes` the script lists every database
 and XML it will write and asks `Proceed? [y/N]`; with no terminal (a batch job,
@@ -280,7 +285,7 @@ default — the script has no equivalent option.
 
 !!! note
     `finalize_cycles_and_durations` (and `ParalCycles.run`) are strictly
-    post-detection: they annotate an existing `neural_events.db` and never
+    post-detection: they annotate an existing events database and never
     create one. If `db_path` doesn't exist — most often a mistyped `--root` in
     `backfill_cycles.py` — they raise `FileNotFoundError` naming the path
     rather than silently creating an empty database that would only fail
@@ -477,14 +482,14 @@ subject folder that hasn't had spindle/slow-wave/K-complex detection run
 yet). Before this check existed, a bad path was silently created as an
 empty database and the run died later on `no such table: main.events`,
 leaving a stray file behind — on a network share, in whatever journal mode
-the creating call chose. Fix `--root`/`db_path` so it points at a
-`neural_events.db` that event detection has already populated, or run
+the creating call chose. Fix `--root`/`db_path` so it points at an
+events database that event detection has already populated, or run
 detection first.
 
 ### "disk I/O error" writing to the database
 
 `finalize_cycles_and_durations` / `backfill_cycles.py` opens several
-connections to `neural_events.db` per subject, so if that database lives on a
+connections to the events database per subject, so if that database lives on a
 mapped network drive or a Dropbox-/OneDrive-synced folder, it's the most
 likely place to hit `sqlite3.OperationalError: disk I/O error` — this means
 the database is stuck in SQLite's WAL journal mode, which does not work over

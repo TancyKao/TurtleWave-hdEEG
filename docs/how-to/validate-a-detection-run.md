@@ -134,9 +134,12 @@ To draw it from Python:
 
 ```python
 from turtlewave_hdEEG import draw_review_sample
+from turtlewave_hdEEG import existing_db_in
 from turtlewave_hdEEG.dbwrite import open_write_connection
 
-conn = open_write_connection('wonambi/neural_events.db')
+# The existing database in the folder (either name). Never pass a path you
+# have not checked: opening a missing file creates an empty one.
+conn = open_write_connection(existing_db_in('wonambi'))
 sample_id = draw_review_sample(conn, run_id='<any run of the scope>',
                                event_type='spindle', n_total=120, seed=1)
 ```
@@ -196,7 +199,7 @@ region needs more.
 5. **DECISION**, with `Progress  0 of 120 in sample` and the checkbox **Go to
    next sample event after deciding**.
 6. The status bar: `Reviewer: TK`, the channel and epoch, and `Decisions save to
-   neural_events.db as you make them.`
+   {database file name} as you make them.`
 
 Decisions on events outside the sample are saved, and the status line says
 `Saved, outside the review sample: not counted in precision.`
@@ -342,9 +345,9 @@ At an accept rate near 0.8, kappa is low even when agreement is high, so read
 Rejected events stay in the database. To leave them out of a number, ask for it:
 
 ```python
-from turtlewave_hdEEG import event_density
+from turtlewave_hdEEG import event_density, existing_db_in
 
-df = event_density('wonambi/neural_events.db', event_type='spindle',
+df = event_density(existing_db_in('wonambi'), event_type='spindle',
                    exclude_rejected=True, reviewer='TK')
 ```
 

@@ -1,7 +1,11 @@
-# Journal-Mode CLI Reference
+# Command-Line Tools Reference
 
-The `cli` module backs the `turtlewave_set_journal_mode` console script — the
-repair for a `neural_events.db` stuck in SQLite's WAL journal mode on a mapped
+The `cli` module backs two console scripts: `turtlewave_set_journal_mode`, and
+(since 4.7) `turtlewave_rename_db`.
+
+## Journal mode: `turtlewave_set_journal_mode`
+
+The repair for a database (`neural_events.db` or `<recording>_neural_events.db`) stuck in SQLite's WAL journal mode on a mapped
 network drive, an SMB/NFS share, or a Dropbox-/OneDrive-synced folder. It
 exists as a console script (rather than only an `examples/` script) because
 `examples/` is not part of the installed wheel, so a `pip install
@@ -20,8 +24,9 @@ turtlewave_set_journal_mode /path/to/wonambi/neural_events.db
 ```
 
 The positional argument is either a single `.db` file (any name), or a
-directory that is searched recursively for files named `neural_events.db`
-specifically — other `*.db` files under the tree are left alone. `--glob
+directory that is searched recursively for files named `neural_events.db` or
+`<recording>_neural_events.db` (both names, since 4.7) — other `*.db` files
+under the tree are left alone. `--glob
 PATTERN` matches several databases by an explicit pattern instead (quote it
 so the shell does not expand it, and use it to reach a non-standard
 filename).
@@ -30,7 +35,7 @@ network-safe choice; valid values are `DELETE`, `TRUNCATE`, `PERSIST`,
 `MEMORY`, `WAL`, `OFF`.
 
 ```bash
-# Every neural_events.db under a subject tree
+# Every database (both names) under a subject tree
 turtlewave_set_journal_mode /data/participants
 
 # An explicit pattern
@@ -55,6 +60,48 @@ pipeline.
     in the installed wheel) is now a thin wrapper that calls the same
     `main()` this console script calls. If you're already used to running it
     from a checkout, there is no need to switch — both invoke identical code.
+
+## Rename a database after its recording
+
+`turtlewave_rename_db` renames a `neural_events.db` to
+`<recording>_neural_events.db`, the name 4.7 gives new databases. It moves the
+`-journal`, `-wal` and `-shm` files with it.
+
+```bash
+turtlewave_rename_db DATABASE RECORDING
+```
+
+`DATABASE` is the database file, for example `wonambi/neural_events.db`.
+`RECORDING` is the recording (`.set`) it belongs to; only its file name is used.
+
+```bash
+turtlewave_rename_db /data/MCI042/wonambi/neural_events.db /data/MCI042/MCI042_BL.set
+```
+
+A successful rename prints `[PASS]` with the old and new path and the sidecar
+files moved, and exits `0`. A database that already has the right name prints
+`[SKIP]` and exits `0`. Every refusal prints `[FAIL]` with one reason line,
+changes nothing and exits `1`:
+
+- the database file does not exist, or is a folder, or is not a SQLite
+  database;
+- `RECORDING` gives no usable name (empty, or starting with a dot such as
+  `.set`);
+- `<recording>_neural_events.db` already exists in that folder;
+- the database is locked by another program;
+- the database records a different recording than `RECORDING`;
+- the file system refuses the move (`The file system refused the rename: …`).
+
+!!! warning "Close every GUI and script first"
+    The tool cannot see an idle program that has the database open. If one
+    does, the rename goes ahead and that program's next write fails with a
+    "readonly database" error. It has to reopen the database under its new
+    name. Close the detection GUI, the review GUI and any running script before
+    you rename.
+
+See [Upgrade to 4.7](../../how-to/upgrade-to-4.7.md#rename-an-existing-database).
+
+## API
 
 ::: turtlewave_hdEEG.cli
     options:

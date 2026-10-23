@@ -61,7 +61,7 @@ Read our explanations:
 ### Data Formats
 
 - **Input:** EEGLAB (.set/.fdt), EDF, MNE-compatible formats
-- **Output:** a SQLite database (`neural_events.db`) by default — one row per
+- **Output:** a SQLite database by default (`<recording>_neural_events.db`, named after the recording since 4.7) — one row per
   event, no intermediate files. Pass `write_db=False` (or `--legacy-json` on
   the driver scripts) to opt back into per-channel JSON plus an aggregated
   CSV instead.
@@ -86,7 +86,8 @@ from turtlewave_hdEEG import ParalEvents, CustomAnnotations
 data = WonambiDataset('subject001.set')
 annot = CustomAnnotations('subject001_annotations.xml')
 
-# Detect spindles — events go straight into wonambi/neural_events.db;
+# Detect spindles — events go straight into the recording's database in
+# wonambi/ (pass db_path to choose the file);
 # no per-channel JSON or CSV is written.
 event_processor = ParalEvents(dataset=data, annotations=annot)
 spindles = event_processor.detect_spindles(
@@ -95,7 +96,7 @@ spindles = event_processor.detect_spindles(
     frequency=(11, 16),
     stage=['NREM2', 'NREM3'],
     json_dir='wonambi/spindle_results',
-    db_path='wonambi/neural_events.db',
+    db_path='wonambi/subject001_neural_events.db',
 )
 ```
 

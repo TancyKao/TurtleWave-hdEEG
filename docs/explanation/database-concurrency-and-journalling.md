@@ -2,7 +2,7 @@
 
 This page explains what SQLite's WAL (write-ahead logging) journal mode
 actually does, why it turns out to be incompatible with network and
-cloud-synced filesystems, why `neural_events.db` is created in the safer
+cloud-synced filesystems, why the events database (`<recording>_neural_events.db`, or `neural_events.db` before 4.7) is created in the safer
 `DELETE` mode by default since 4.0.2, and why the library goes out of its way
 to leave an existing database's mode alone rather than imposing one on every
 connection. For the task of getting a stuck database working again, see
@@ -10,7 +10,7 @@ connection. For the task of getting a stuck database working again, see
 
 ## The concurrency shape this package writes for
 
-`neural_events.db` is written and read by more than one process at once, but
+The events database is written and read by more than one process at once, but
 never by more than one *writer* at once, and the two access patterns are
 deliberately different:
 
@@ -104,7 +104,7 @@ to the 60 s busy timeout rather than reading immediately. That trade is
 deliberately taken as the default, because a slower read that eventually
 succeeds is a wildly better failure mode than a write that corrupts the
 database. `WAL` remains available as an explicit opt-in
-(`TURTLEWAVE_SQLITE_JOURNAL=WAL`) for a lab that keeps `neural_events.db` on
+(`TURTLEWAVE_SQLITE_JOURNAL=WAL`) for a lab that keeps the events database on
 local disk and wants the non-blocking concurrency back.
 
 ## Why `open_write_connection` preserves, rather than imposes

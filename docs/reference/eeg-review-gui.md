@@ -60,7 +60,7 @@ Two tabs, plus two docks:
 
 | Menu | Notable actions |
 |------|------------------|
-| File | Open Database…, Open EEG File…, Open Annotation File…, Export re-run package…, Exit |
+| File | Open EEG File…, Open Database…, Open Annotation File…, separator, Export re-run package…, separator, Exit |
 | Edit | Flag selected channel for re-detect (`F`) |
 | Review | Reviewer name…, Show other reviewers (checkable, off at every launch), the review-sample entries (Draw review sample…, Resume review sample, Exit review sample), Precision report… and Precision rule… |
 | View | Outlier threshold…, toggle Filters dock / Topography & detail dock |
@@ -74,7 +74,7 @@ Two tabs, plus two docks:
 
 *The Channels (QC) tab with a spindle run loaded.*
 
-1. **File** menu, open: **Open Database…**, **Open EEG File…**, **Open Annotation File…** and **Export re-run package…**.
+1. **File** menu, open: **Open EEG File…**, **Open Database…**, **Open Annotation File…** and **Export re-run package…**.
 2. The source indicators `DB`, `XML` and `EEG 277 ch` in the top bar, with the
    recording length (`rec 5h 21m`) and total sleep time (`TST 5h 1m`) beside
    them.
@@ -413,6 +413,21 @@ Bands, glyphs, the Current line and progress count only the current reviewer's
 decisions. **Show other reviewers** reveals the rest and asks for confirmation
 once per session.
 
+Since 4.7 each decision records whether other reviewers' choices were hidden
+(`event_reviews.blind`: 1 hidden, 0 visible). The confirmation says: `Decisions
+you make while other reviewers' choices are visible are not independent. Each
+one is recorded as made with others visible, and should not be used for
+inter-rater agreement.` The Precision report counts such decisions and shows
+how many (`n_nonblind`); it does not exclude them.
+
+### When the database refuses a decision
+
+If the database does not save a decision, undo or clear, a `Decision not saved`
+dialog appears. The database may have been moved or renamed, be read-only, or be
+open in another program. Reopen it with **File ▸ Open Database…** and try again;
+**Show Details…** has the database's own message. The event list and the
+decision buttons show the decision that is stored, not the one that failed.
+
 ## Show Events
 
 A row directly above the raw trace: `Show events:` and four checkboxes,
@@ -485,7 +500,7 @@ edge is within 0.3 s.
 
 Left to right: `Reviewer: TK` (or `not set`); the position (`PPOz · epoch 3 / 40`
 on the Epochs tab, or the event type, method, band, channel count, check
-counts and `n channel(s) excluded` on the Channels tab); the save line `Decisions save to neural_events.db
+counts and `n channel(s) excluded` on the Channels tab); the save line `Decisions save to {database file name}
 as you make them.` (`Set a reviewer name to save decisions.` without a name, and
 a message when the library has no review store); and the re-detect queue count.
 Decision confirmations appear as temporary messages.
@@ -530,6 +545,18 @@ A one-row bar across the top of the Epochs tab.
 | Active | `37 of 120 in sample · 2 unsure`, plus the time left at your pace once there are enough decisions | Exit sample, Precision report…, Show other reviewers |
 | Done | `120 of 120 in sample · 3 unsure · done` | as Active |
 | Revisiting | `revisiting 3 unsure` | as Active |
+
+Only decisions made in the sample count toward its precision (since 4.7). Each
+decision made in sample mode on a sample event stores the sample's id
+(`event_reviews.sample_id`). A decision made while browsing does not count. A
+decision from before the database was upgraded to 4.7 still counts.
+
+If you decide, outside sample mode, an event you already labelled in the
+sample, a dialog titled `Event is in the review sample` asks `You labelled this
+event in the review sample. Change it here?` Changing it replaces your sample
+label, and the event stops counting toward the sample's precision. Use **Change
+anyway** to proceed, or **Cancel** (the default) and change it in the sample
+(**Review ▸ Resume review sample**).
 
 `Draw sample…` opens a dialog with sample size (default 120), seed and a
 preview of events per region and stage. Drawing again keeps the previous sample
@@ -602,7 +629,8 @@ See [Validate a detection run](../how-to/validate-a-detection-run.md).
 
 ## Data In / Out
 
-**Input:** a `neural_events.db` SQLite database (created by the `Paral*`
+**Input:** a SQLite events database (`<recording>_neural_events.db`, or
+`neural_events.db` in a folder from before 4.7; created by the `Paral*`
 detection pipeline), an EEGLAB `.set`/`.fdt` (or other Wonambi-supported)
 EEG file, and optionally a Wonambi annotation XML for sleep stages.
 
@@ -634,17 +662,25 @@ change `events`.
 
 ## Recording Check
 
-When you open a database, an annotation file or an EEG file, the GUI compares
-the files with the subject stored in the database (`detection_runs.subject`,
+Since 4.7 a database made by detection stores the identity of its recording
+(file name, number of samples, sampling rate, start time). When it does, the
+GUI compares the EEG file with that identity, and a renamed EEG file that has the
+same length and sampling rate stays loaded. The GUI only reads the identity and
+never writes it; only detection does. For a database from before 4.7, and for
+annotation files, the GUI compares the files with the subject stored in the
+database (`detection_runs.subject`,
 with any leading `sub-` removed, compared without case). A subject matches when
-it appears as a whole token in the file name, in the name of its parent folder,
-or in the name of its grandparent folder. A name that carries a BIDS `sub-`
+it appears as a whole token in the file name or in the label of the nearest
+folder above the file that carries a BIDS `sub-` label. When no folder above
+carries one, it may appear in the name of the parent or grandparent folder. A name that carries a BIDS `sub-`
 label is compared by that label only and it must match exactly, so `sub-1` does
 not match `sub-10_ses-1_eeg.set`.
 
 | Result | What the GUI does |
 |--------|-------------------|
 | The file provably belongs to another recording | Unloads the file and shows `Annotation file unloaded: it belongs to {stem}. Load the annotation for {subject}.` (or `EEG file unloaded: it belongs to {stem}. Load the EEG file for {subject}.`) in the status bar. |
+| The database stores the recording's identity (4.7) and the EEG differs in number of samples or sampling rate | Unloads the EEG and shows `EEG file unloaded: {stem} is not the recording this database was built from ({file: samples at Hz}; database: {file: samples at Hz}). Load {recording}.` |
+| The database stores the recording's identity and only the EEG file name differs | Keeps the EEG and notes that the name differs but length and sampling rate match. |
 | The database stores no subject | Keeps the file and shows `Cannot check that {stem} belongs to this database (no subject recorded). Check it is the right recording.` |
 
 While no matching annotation file is loaded, **Exclude time range…**,
@@ -654,10 +690,24 @@ File…).` Loading the matching annotation file enables them again. See
 [Re-run Detection on Reviewer-Selected Channels](../how-to/rerun-detection-on-channels.md#export-re-run-package-is-greyed-out).
 
 !!! note "Known limit"
-    Only the file name and the two folders above it are compared. A generically
-    named file such as `annotations.xml` that sits three or more folders below
-    the subject folder is treated as another recording's and is unloaded.
-    Rename the file so its name includes the subject.
+    Without a `sub-` folder, only the file name and the two folders above it
+    are compared. A generically named file such as `annotations.xml` that sits
+    three or more folders below a folder without a `sub-` label is treated as
+    another recording's and is unloaded. Rename the file so its name includes the
+    subject.
+
+### Opening a copy of the scoring
+
+**File ▸ Open Annotation File…** warns, with the title `This is not the scorer's
+file`, when you pick `X_review-qc.xml` (the review GUI's own copy of the scoring,
+with your excluded time ranges added) or a re-run snapshot's `rerun_sidecar.xml`.
+Reviewing against either one counts the exclusions twice. The dialog names the
+scorer's file when it finds it (`X.xml` beside the review copy, or the single
+`.xml` two folders above the sidecar, or, when that folder holds none, in its `wonambi/` folder) and offers **Open scorer's file**,
+**Continue anyway** and **Cancel**. When it finds no scorer's file, it offers
+**Choose scorer's file…** instead. **Continue anyway** loads the file you picked
+and the status bar says `(not the scorer's file)`. A normal scorer's file opens
+with no dialog.
 
 ## What Changed From the Pre-4.0 GUI
 

@@ -2,7 +2,7 @@
 
 The Sleep Cycle Processor module detects NREM-REM sleep cycles from a scored
 hypnogram and persists them (plus per-stage sleep durations) to
-`neural_events.db` and the annotation XML.
+the events database and the annotation XML.
 
 ::: turtlewave_hdEEG.cycleprocessor
     options:

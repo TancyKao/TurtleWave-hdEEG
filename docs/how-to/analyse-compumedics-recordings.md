@@ -188,7 +188,7 @@ events.detect_spindles(
     chan=["Cz", "Fz", "Pz"],
     frequency=(11, 16),
     stage=["NREM2", "NREM3"],
-    db_path="wonambi/neural_events.db",
+    db_path="wonambi/sub-02dg_neural_events.db",  # named after the recording
     subject="sub-02dg",
 )
 ```
@@ -210,7 +210,7 @@ from turtlewave_hdEEG import CustomAnnotations, finalize_cycles_and_durations
 annot = CustomAnnotations("wonambi/sub-02dg_annotations.xml")
 cycles_by_method = finalize_cycles_and_durations(
     annot,
-    "wonambi/neural_events.db",
+    "wonambi/sub-02dg_neural_events.db",
     subject="sub-02dg",
     timeline="auto",
 )

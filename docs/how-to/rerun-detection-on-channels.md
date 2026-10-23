@@ -3,7 +3,7 @@
 This guide walks through re-running a detector on only the channels a
 reviewer flagged as needing another pass in the review GUI, with the
 reviewer's marked artefact epochs excluded — without touching any other
-channel's rows in `neural_events.db`.
+channel's rows in the events database.
 
 !!! warning
     This is a **scoped** re-detection, not a whole-montage re-run. Only the
@@ -143,7 +143,9 @@ were unmatched.
 
 ## Write results to the recording's own database
 
-Re-run results must go into the recording's own `wonambi/neural_events.db`.
+Re-run results must go into the recording's own database in its `wonambi/`
+folder (`<recording>_neural_events.db`, or `neural_events.db` in a folder from
+before 4.7).
 Never set the detection GUI's Output Directory to a `qc_backup/<timestamp>`
 folder: that creates a separate database under a wrong subject.
 

@@ -96,8 +96,9 @@ To detect slow waves with default parameters:
 6. **Detect Slow Waves**: starts detection. **View Results** and **Export CSV**
    sit beside it.
 
-Results are written straight into `neural_events.db` in your output
-directory's `wonambi/` folder — there is no per-channel JSON or CSV step, and
+Results are written straight into the recording's database in your output
+directory's `wonambi/` folder (`<recording>_neural_events.db`, or an existing
+`neural_events.db` there) — there is no per-channel JSON or CSV step, and
 no GUI toggle to opt back into one. If you need the legacy JSON/CSV files,
 run `examples/hdEEG_sw_detector.py --legacy-json` instead of the GUI tab.
 
@@ -190,7 +191,8 @@ annot = CustomAnnotations('subject001_annotations.xml')
 event_processor = ParalSWA(dataset=data, annotations=annot)
 
 # Run detection. write_db defaults to None (AUTO): events go straight into
-# neural_events.db resolved from json_dir; no per-channel JSON is written.
+# database resolved from json_dir (existing neural_events.db, else
+# <recording>_neural_events.db); no per-channel JSON is written.
 slow_waves = event_processor.detect_slow_waves(
     method='Massimini2004',
     chan=['E110', 'E111', 'E112'],
@@ -261,15 +263,20 @@ resolve_sw_frequency('Ngo2015', (0.5, 4.0))        # (0.5, 4.0), as given
 
 ## Interpreting Results
 
-Slow waves are in `neural_events.db` (`events` table, `event_type =
+Slow waves are in the events database (`events` table, `event_type =
 'slow_wave'`) as soon as detection returns — there's no export or import
 step. Query it with pandas or R:
 
 ```python
 import sqlite3
 import pandas as pd
+from turtlewave_hdEEG import existing_db_in
 
-conn = sqlite3.connect('wonambi/neural_events.db')
+# The one database in the folder: <recording>_neural_events.db, or
+# neural_events.db in a folder from before 4.7. Open it read-only so a wrong
+# path cannot create an empty file that later blocks detection.
+db = existing_db_in('wonambi')
+conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
 slow_waves = pd.read_sql_query(
     "SELECT channel, start_time, duration, stage, min_amp, peak2peak_amp, "
     "det_trough, det_peak FROM events "
@@ -277,6 +284,10 @@ slow_waves = pd.read_sql_query(
     conn,
 )
 ```
+
+In a folder that holds several recordings' databases, `existing_db_in` raises.
+Pass that recording's `<recording>_neural_events.db` path instead.
+
 
 `det_trough` and `det_peak` now always come out with a negative trough and a
 positive peak, whichever method wrote the row.
@@ -286,10 +297,11 @@ artefact-free in-stage time this run actually analysed, stored automatically
 in `analysed_time`:
 
 ```python
+from turtlewave_hdEEG import existing_db_in
 from turtlewave_hdEEG.density import event_density, format_density_table
 
 density_df = event_density(
-    'wonambi/neural_events.db', event_type='slow_wave', method='Massimini2004',
+    existing_db_in('wonambi'), event_type='slow_wave', method='Massimini2004',
     stage=['NREM2', 'NREM3'], subject='sub-001',
     reject_types=['Artefact', 'Arousal', 'Move'],  # must match the detection call
 )
@@ -330,7 +342,7 @@ for more query patterns, including how to pull a flat CSV back out with
     )
     event_processor.import_parameters_csv_to_database(  # deprecated
         csv_file='wonambi/sw_results/sw_parameters.csv',
-        db_path='wonambi/neural_events.db',
+        db_path='wonambi/subject001_neural_events.db',  # named after the recording
         method='Massimini2004',
     )
     ```
@@ -422,8 +434,10 @@ for subject in subjects:
     annot = CustomAnnotations(os.path.join(root_dir, 'wonambi', f'{subject}_annotations.xml'))
 
     event_processor = ParalSWA(dataset=data, annotations=annot)
-    # AUTO resolves neural_events.db as a sibling of json_dir, i.e.
-    # data/<subject>/wonambi/neural_events.db — one database per subject.
+    # AUTO resolves the database as a sibling of json_dir, i.e. an existing
+    # data/<subject>/wonambi/neural_events.db, else a new
+    # data/<subject>/wonambi/<subject>_eeg_neural_events.db — one database
+    # per recording.
     slow_waves = event_processor.detect_slow_waves(
         method='Massimini2004',
         chan=['E110', 'E111', 'E112'],

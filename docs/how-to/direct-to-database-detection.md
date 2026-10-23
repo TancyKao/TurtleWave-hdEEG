@@ -1,14 +1,14 @@
 # Write Detection Results Directly to the Database
 
 Since 4.2, `detect_spindles`, `detect_slow_waves`, `detect_kcomplexes` and
-`analyze_pac` write straight into `neural_events.db` **by default** — no
+`analyze_pac` write straight into the recording's events database **by default** — no
 per-channel JSON, no CSV, no separate import step. This guide covers the
 mechanics of that default: what lands in the database, how to resume an
 interrupted run, how to verify a batch job actually finished, how to opt back
 out to the legacy JSON path, and how to pull a flat CSV back out when you need
 one.
 
-If you're looking for how to load `neural_events.db` into pandas or R for
+If you're looking for how to load the events database into pandas or R for
 statistics, see
 [Read the database with pandas and R](read-database-with-pandas-and-r.md)
 instead — that page is the direct replacement for what CSV used to do for
@@ -16,7 +16,7 @@ you.
 
 ## What happens by default
 
-Each channel's events are written straight into `neural_events.db` in one
+Each channel's events are written straight into the recording's database in one
 transaction, along with a `detection_runs` provenance row recording the
 method, citation, full parameter dict, reference/polarity, the resolved
 `reject_types` set (since 4.4; see below) and library versions used. No
@@ -40,16 +40,18 @@ spindles = event_processor.detect_spindles(
     reject_types=["Artefact", "Arousal", "Move"],  # the 4.4 default; pass explicitly to pin it
     cat=(1, 1, 1, 0),
     save_to_annotations=False,
-    json_dir="wonambi/spindle_results",  # locates neural_events.db; no JSON written
-    db_path="wonambi/neural_events.db",
+    json_dir="wonambi/spindle_results",  # locates the events database; no JSON written
+    db_path="wonambi/subject001_neural_events.db",
     subject="sub-001",
     resume=False,
 )
 ```
 
-`json_dir` still matters on this path: it locates `neural_events.db` (via
+`json_dir` still matters on this path: it locates the database (via
 `dbwrite.resolve_db_target`, which prefers an explicit `db_path`, then a
-database beside `json_dir`) and holds the optional annotation XML, but no
+database beside `json_dir`: an existing `neural_events.db`, else
+`<recording>_neural_events.db`, created if absent; see
+[Upgrade to 4.7](upgrade-to-4.7.md)) and holds the optional annotation XML, but no
 per-channel JSON file is written there anymore. `db_path` can be given
 explicitly instead, or omitted and resolved from `json_dir`; either way, an
 unresolvable target **raises** rather than silently downgrading to a no-op —
@@ -66,7 +68,7 @@ detectors.
 !!! tip
     `examples/hdEEG_spindle_detector.py`, `examples/hdEEG_sw_detector.py` and
     `examples/hdEEG_kcomplex_detector.py` already wire this up. Run any of
-    them with no extra flags and events land in `neural_events.db`:
+    them with no extra flags and events land in the events database:
     ```bash
     python examples/hdEEG_spindle_detector.py --subject sub-001 --resume
     ```
@@ -87,7 +89,7 @@ event_processor.detect_spindles(
     chan=all_channels,
     frequency=(11, 13),
     stage=["NREM2", "NREM3"],
-    db_path="wonambi/neural_events.db",
+    db_path="wonambi/subject001_neural_events.db",
     resume=True,
 )
 ```
@@ -137,7 +139,7 @@ a different method or band.
 ## What lands in the database
 
 !!! note
-    Writing straight to `neural_events.db` on a mapped network drive or a
+    Writing straight to the events database on a mapped network drive or a
     synced cloud folder can fail with `disk I/O error` — see
     [Run with the database on a network drive](run-with-database-on-a-network-drive.md).
 
@@ -341,7 +343,7 @@ Ways past either refusal:
   re-detecting under yet another stage set afterwards still raises check 2.
   Cheap, and preserves everything already in the database (`run_id`,
   provenance, cycles).
-- **Re-run detection into a fresh database** — a brand-new `neural_events.db`
+- **Re-run detection into a fresh database** — a brand-new events database
   has no rows yet, so `ensure_direct_write_schema` seeds
   `db_meta.stage_format = 'joint'` on it directly and neither check engages.
 - **Re-run detection scoped to the affected channels with
@@ -419,7 +421,7 @@ event_processor.export_spindle_parameters_to_csv(
 )
 event_processor.import_parameters_csv_to_database(
     csv_file="wonambi/spindle_results/spindle_parameters.csv",
-    db_path="wonambi/neural_events.db",
+    db_path="wonambi/subject001_neural_events.db",
     method="Moelle2011",
 )
 ```
@@ -481,7 +483,7 @@ database as a data frame instead — the more common case for statistics — see
 from turtlewave_hdEEG import export_events_to_csv
 
 csv_path = export_events_to_csv(
-    db_path="wonambi/neural_events.db",
+    db_path="wonambi/subject001_neural_events.db",
     event_type="spindle",
     method="Moelle2011",
     frequency=(11, 13),

@@ -1,7 +1,7 @@
 # Event Density API Reference
 
 `turtlewave_hdEEG.density` computes per-channel event density **derived on
-read** from `neural_events.db` — there is no `density` table. The numerator
+read** from the events database — there is no `density` table. The numerator
 (`GROUP BY` count over `events`) is cheap to recompute on every call; the
 denominator — the artefact-free in-stage time a detection run actually
 analysed — is stored once per `(subject, stage, reject_types)` in
@@ -54,7 +54,7 @@ though: any events actually detected in it are still returned, with
 `stage=`: a missing denominator for one of those stages raises (default) or
 returns `NaN` rows (`missing='nan'`) instead of being left out of scope.
 
-See [How to read `neural_events.db` from pandas and R](../../how-to/read-database-with-pandas-and-r.md#report-event-density)
+See [How to read the events database from pandas and R](../../how-to/read-database-with-pandas-and-r.md#report-event-density)
 for a task-oriented walkthrough, and
 [Write Detection Results Directly to the Database](../../how-to/direct-to-database-detection.md#what-lands-in-the-database)
 for how `analysed_time` gets populated.

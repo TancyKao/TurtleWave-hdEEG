@@ -54,7 +54,8 @@ annot = CustomAnnotations('subject001_annotations.xml')
 event_processor = ParalKC(dataset=data, annotations=annot)
 
 # Run detection. write_db defaults to None (AUTO): events go straight into
-# neural_events.db resolved from json_dir; no per-channel JSON is written.
+# database resolved from json_dir (existing neural_events.db, else
+# <recording>_neural_events.db); no per-channel JSON is written.
 kcomplexes = event_processor.detect_kcomplexes(
     method='AASM/Massimini2004',
     chan=['E110', 'E111', 'E112'],
@@ -124,7 +125,7 @@ the isolation filter. K-complexes are typically scored in N2 only; pass
 
 ## Interpreting Results
 
-K-complexes are in `neural_events.db` (`events` table, `event_type =
+K-complexes are in the events database (`events` table, `event_type =
 'k_complex'`) as soon as detection returns — this keeps them distinguishable
 from slow waves in the same database without any extra step. Query it with
 pandas or R:
@@ -132,8 +133,13 @@ pandas or R:
 ```python
 import sqlite3
 import pandas as pd
+from turtlewave_hdEEG import existing_db_in
 
-conn = sqlite3.connect('wonambi/neural_events.db')
+# The one database in the folder: <recording>_neural_events.db, or
+# neural_events.db in a folder from before 4.7. Open it read-only so a wrong
+# path cannot create an empty file that later blocks detection.
+db = existing_db_in('wonambi')
+conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
 kcomplexes = pd.read_sql_query(
     "SELECT channel, start_time, duration, stage, min_amp, peak2peak_amp "
     "FROM events WHERE event_type = 'k_complex' AND method = 'AASM/Massimini2004'",
@@ -141,15 +147,20 @@ kcomplexes = pd.read_sql_query(
 )
 ```
 
+In a folder that holds several recordings' databases, `existing_db_in` raises.
+Pass that recording's `<recording>_neural_events.db` path instead.
+
+
 and report density from the database directly — its denominator is the
 artefact-free in-stage time this run actually analysed, stored automatically
 in `analysed_time`:
 
 ```python
+from turtlewave_hdEEG import existing_db_in
 from turtlewave_hdEEG.density import event_density, format_density_table
 
 density_df = event_density(
-    'wonambi/neural_events.db', event_type='k_complex',
+    existing_db_in('wonambi'), event_type='k_complex',
     method='AASM/Massimini2004', stage=['NREM2'], subject='sub-001',
     reject_types=['Artefact', 'Arousal', 'Move'],  # must match the detection call
 )
@@ -192,7 +203,7 @@ for more query patterns, including how to pull a flat CSV back out with
     )
     event_processor.import_parameters_csv_to_database(  # deprecated
         csv_file=param_csv,
-        db_path='wonambi/neural_events.db',
+        db_path='wonambi/subject001_neural_events.db',  # named after the recording
         method=method_db,  # the canonical, UNESCAPED method string — never method_str
     )
     ```

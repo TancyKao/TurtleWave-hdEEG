@@ -76,7 +76,7 @@ performance are deliberately omitted.
 ## Data Flow
 
 ```text
-neural_events.db  →  per-channel QC aggregates  →  Channels (QC) table
+events database  →  per-channel QC aggregates  →  Channels (QC) table
                                                           │
                                             select + drill into a channel
                                                           ▼
@@ -85,7 +85,7 @@ neural_events.db  →  per-channel QC aggregates  →  Channels (QC) table
                                     exclude channel or time / queue re-detect
                                                           ▼
                                         channel_qc / qc_artefact_intervals
-                                     (written back into neural_events.db)
+                                     (written back into the database)
                                                           │
                           Export QC report… (Markdown)  ◄─┤─►  Export re-run
                                                              package…
@@ -93,7 +93,7 @@ neural_events.db  →  per-channel QC aggregates  →  Channels (QC) table
 ```
 
 QC verdicts, artefact ranges, event decisions and sample data are written
-straight back into `neural_events.db`, alongside the detected events they
+straight back into the events database, alongside the detected events they
 describe — there's no separate reviews file to keep in sync.
 
 ## Key Components

@@ -2,7 +2,7 @@
 
 This guide shows you how to run phase-amplitude coupling (PAC) analysis —
 e.g. slow-wave/spindle coupling — on already-detected events in
-`neural_events.db`, using `ParalPAC.analyze_pac`.
+the events database, using `ParalPAC.analyze_pac`.
 
 This guide covers **running** PAC analysis. If you already have PAC result
 CSVs from an older run and just need to load them into the database, see
@@ -11,7 +11,7 @@ instead.
 
 ## Prerequisites
 
-- Slow wave and/or spindle events already detected into `neural_events.db`
+- Slow wave and/or spindle events already detected into the events database
   (see [Detect Slow Waves](detect-slow-waves.md) / [Detect Spindles](detect-spindles.md))
 - `tensorpac` installed (PAC analysis is built on it)
 
@@ -110,7 +110,7 @@ result = pac_processor.analyze_pac(
     event_type='slow_wave',
     pair_with_spindles=True,     # pair each slow wave with a nearby spindle
     time_window=1.0,             # seconds to search for a spindle around each SW
-    db_path='data/subject001/wonambi/neural_events.db',
+    db_path='data/subject001/wonambi/subject001_neural_events.db',
     out_dir='data/subject001/wonambi/pac_results',
     event_opts=event_opts,
 )
@@ -122,7 +122,7 @@ database whenever the run's scope can be named, with no per-channel CSV. See
 [Write results straight to the database](#write-results-straight-to-the-database)
 below for `subject=` and the continuous-PAC case.
 
-`analyze_pac` reads events straight out of `neural_events.db` (rather than
+`analyze_pac` reads events straight out of the events database (rather than
 re-detecting) when `use_detected_events=True`; `event_type` and
 `pair_with_spindles` control which events anchor the analysis:
 
@@ -167,7 +167,7 @@ result = pac_processor.analyze_pac(
     use_detected_events=True,
     event_type='slow_wave',
     pair_with_spindles=True,
-    db_path='data/subject001/wonambi/neural_events.db',
+    db_path='data/subject001/wonambi/subject001_neural_events.db',
     out_dir='data/subject001/wonambi/pac_results',
     subject='sub-001',
 )
@@ -298,7 +298,7 @@ map is identical run to run). See the
 
 ### No Events Found for the Requested Method/Stage
 
-`analyze_pac` reads events by `(method, stage)` scope from `neural_events.db`.
+`analyze_pac` reads events by `(method, stage)` scope from the events database.
 Verify the scope exists first:
 
 ```python
