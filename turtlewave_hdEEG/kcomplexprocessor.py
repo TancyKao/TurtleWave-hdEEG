@@ -4,11 +4,11 @@ import uuid
 import bisect
 import logging
 
-from wonambi.trans import fetch, math
+from wonambi.trans import fetch
 from wonambi.attr import Annotations
 
 from turtlewave_hdEEG.extensions import ImprovedDetectKComplex
-from turtlewave_hdEEG.swprocessor import ParalSWA
+from turtlewave_hdEEG.swprocessor import ParalSWA, detrend_segment
 from turtlewave_hdEEG import dbwrite
 from turtlewave_hdEEG import event_metrics
 from turtlewave_hdEEG.extensions import detection_threshold_values
@@ -209,6 +209,14 @@ class ParalKC:
             DELETE-then-INSERT replaced in one transaction; channels not in the
             set keep the append/upsert path and are never touched. Only
             meaningful with ``write_db=True``. ``None`` (default) disables it.
+            A channel that already holds events of this scope (and reject
+            set) detected under a different scoring (staging or rejection
+            events changed since; ``detection_runs.annotation_hash``) must be
+            in this set, or the run raises
+            :class:`~turtlewave_hdEEG.dbwrite.ScoringChangedError` before
+            writing anything. Review decisions on replaced channels carry
+            over (:func:`~turtlewave_hdEEG.dbwrite.carry_over_reviews`); the
+            run's totals are in ``self.last_review_carryover``.
         n_fft_sec : int, keyword-only, default 4
             FFT window (seconds) for the batched spectral re-measurement.
         compute_figures : bool, keyword-only, default True
@@ -413,12 +421,19 @@ class ParalKC:
         db_skip = set()
         rec_start = None
         s_freq = None
+        # Review decisions moved by this run's replace_channels path
+        # (dbwrite.carry_over_reviews), summed over the replaced channels;
+        # read by the GUI after the run.
+        self.last_review_carryover = {'carried': 0, 'unmatched': 0,
+                                      'near_miss': 0,
+                                      'failed_channels': []}
         if write_db:
             # Resolve first: an unresolvable target raises here, BEFORE any
             # channel is detected, instead of silently downgrading to a run
             # whose results go nowhere.
             db_path = dbwrite.resolve_db_target(
-                db_path=db_path, output_dir=json_dir, logger=self.logger)
+                db_path=db_path, output_dir=json_dir, logger=self.logger,
+                recording=self.dataset)
             # Deliberately NOT wrapped in try/except: a database that cannot be
             # opened or migrated must abort the run, not turn it into a no-op.
             self.initialize_sqlite_database(db_path)
@@ -482,6 +497,12 @@ class ParalKC:
                     explicit=subject)
                 dbwrite.assert_single_subject(
                     db_conn, db_subject, db_path=db_path, logger=self.logger)
+                # One database per recording: refuse a recording of another
+                # length or sampling rate, then stamp the identity on a new
+                # database. After the subject guard, so a refused run never
+                # stamps a database that belongs to someone else.
+                dbwrite.enforce_recording_identity(
+                    db_conn, self.dataset, db_path=db_path, logger=self.logger)
 
                 # Refuse any write that would append a duplicate set rather
                 # than replace: the stage is part of both the uuid5 and the
@@ -495,13 +516,27 @@ class ParalKC:
                     replace_channels=replace_channels, db_path=db_path,
                     logger=self.logger, reject_types=list(reject_types))
 
+                # Refuse channels whose events of this scope were detected
+                # under another scoring (staging or rejection events changed):
+                # an ordinary re-run would keep the old events beside the new
+                # ones. Before the first write, so a refusal writes nothing.
+                dbwrite.assert_scoring_unchanged(
+                    db_conn, self.EVENT_TYPE, methods, frequency[0], frequency[1],
+                    stage_token=stages_str, channels=chan,
+                    annotations=self.annotations, annotation_file=annot_file,
+                    replace_channels=replace_channels,
+                    reject_types=list(reject_types), db_path=db_path,
+                    logger=self.logger)
+
                 dbwrite.record_run(
                     db_conn, run_id, self.EVENT_TYPE, method_db,
                     dbwrite.method_citation(method_db),
                     json.dumps(params_dict, default=str),
                     ref_chan, polar, stage, reject_types=list(reject_types),
                     subject=db_subject,
-                    interpolated_channels=interp_selected)
+                    interpolated_channels=interp_selected,
+                    annotation_file=annot_file,
+                    annotations=self.annotations)
 
                 # Density denominator: the artefact-free in-stage time this run
                 # actually analysed, so density can be derived from the database
@@ -586,9 +621,8 @@ class ParalKC:
                         # tests/test_turtlewave.py.
                         if detrend:
                             try:
-                                processed_seg['data'] = math(
-                                    processed_seg['data'],
-                                    operator='detrend', axis='time')
+                                processed_seg['data'] = detrend_segment(
+                                    processed_seg['data'])
                             except Exception as e:
                                 self.logger.error(
                                     f"Error detrending segment {i + 1}: {e}")
@@ -722,7 +756,8 @@ class ParalKC:
                         channel_db_events, batched, rec_start,
                         n_fft_sec, self.logger,
                         replace=(ch in replace_set), replace_methods=methods,
-                        thresholds=channel_thresholds)
+                        thresholds=channel_thresholds,
+                        review_counts=self.last_review_carryover)
                     self.logger.info(
                         f"Wrote {len(channel_db_events)} K-complex rows for "
                         f"channel {ch} to the database")

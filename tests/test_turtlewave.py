@@ -5586,6 +5586,194 @@ def test_kcomplex_default_criteria_follow_the_method():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+
+def test_detrend_removes_a_linear_ramp():
+    """``detrend=True`` removes a linear trend (it was a silent no-op).
+
+    Before 4.7 both processors called ``math(..., operator='detrend')``.
+    Wonambi 7.15 takes a NumPy function NAME in ``operator_name``; the string
+    in ``operator`` raised inside the callers' ``try``, was logged, and the
+    data went to the detector un-detrended. Known answer: a 5 uV/s ramp on a
+    10 Hz sine comes out with slope ~0 and the sine intact.
+    """
+    print("\n31. Testing detrend (known-answer linear ramp):")
+    import inspect
+    from wonambi.trans import math
+    from turtlewave_hdEEG import swprocessor, kcomplexprocessor
+    from turtlewave_hdEEG.swprocessor import detrend_segment
+
+    s_freq = 256.0
+    t = np.arange(int(20 * s_freq)) / s_freq
+    sine = 20.0 * np.sin(2 * np.pi * 10.0 * t)
+    data = _make_chantime(sine + 5.0 * t + 100.0, s_freq)
+
+    # The old call really failed (so the old runs were not detrended).
+    try:
+        math(data, operator='detrend', axis='time')
+        raise AssertionError("operator='detrend' unexpectedly worked")
+    except AttributeError:
+        pass
+
+    out = detrend_segment(data)
+    y = np.asarray(out.data[0][0], dtype=float)
+    slope_before = np.polyfit(t, data.data[0][0].astype(float), 1)[0]
+    slope_after = np.polyfit(t, y, 1)[0]
+    assert abs(slope_before - 5.0) < 0.05, slope_before
+    assert abs(slope_after) < 1e-3, slope_after
+    assert abs(y.mean()) < 1e-3, y.mean()
+    assert np.max(np.abs(y - sine)) < 0.5, np.max(np.abs(y - sine))
+    # the input is not modified in place
+    assert abs(np.polyfit(t, data.data[0][0].astype(float), 1)[0] - 5.0) < 0.05
+    for mod in (swprocessor, kcomplexprocessor):
+        src = inspect.getsource(mod)
+        assert "operator='detrend', axis" not in src, mod.__name__
+        assert 'detrend_segment(' in src, mod.__name__
+    print(f"[ok] slope {slope_before:.3f} -> {slope_after:.2e} uV/s, sine "
+          f"kept; both processors call detrend_segment")
+
+
+def test_annotation_hash_flags_a_rescored_xml():
+    """A re-scored XML is visible in analysed_time, detection_runs, density.
+
+    The key of analysed_time stays (subject, stage, reject_types): density
+    sums rows, so keying on the scoring file would double the denominator.
+    Instead each row and each run carries scoring_hash: a hash of the
+    rater's epochs (start, end, stage, quality) and rejection events, not of
+    the file's bytes. Asserted: hashes stored and equal on a normal run; a
+    Wonambi save / clear_cycles (new 'modified' stamp, cycle markers gone)
+    and a detector event added to the XML change nothing; store_analysed_time
+    warns when it replaces a row computed from different staging;
+    event_density warns and sets scoring_changed for the runs detected under
+    the old scoring; NULL (pre-4.7) hashes are never compared.
+    """
+    print("\n32. Testing annotation_hash (re-scored XML):")
+    import logging
+    from turtlewave_hdEEG import ParalEvents, CustomAnnotations, dbwrite
+    from turtlewave_hdEEG.density import event_density, DENSITY_COLUMNS
+
+    class _Rec(logging.Handler):
+        def __init__(self):
+            super().__init__(level=logging.DEBUG)
+            self.msgs = []
+
+        def emit(self, record):
+            self.msgs.append((record.levelno, record.getMessage()))
+
+    tmp = tempfile.mkdtemp(prefix='tw_annhash_')
+    try:
+        dataset, annot = _synthetic_recording(tmp, ('NREM2',) * 4)
+        xml = annot.xml_file
+        db = os.path.join(tmp, 'wonambi', 'neural_events.db')
+        os.makedirs(os.path.dirname(db), exist_ok=True)
+        ParalEvents(dataset, annot, log_level=logging.CRITICAL).detect_spindles(
+            method='Moelle2011', frequency=(11, 16), chan=['Cz'],
+            stage=['NREM2'], json_dir=os.path.dirname(db), db_path=db,
+            subject='sub-T', cat=(1, 1, 1, 0))
+        h1 = dbwrite.scoring_hash(xml)
+        assert h1 == dbwrite.scoring_hash(annot), "object and path disagree"
+        conn = sqlite3.connect(db)
+        at = {r[0] for r in conn.execute(
+            "SELECT annotation_hash FROM analysed_time")}
+        dr = {r[0] for r in conn.execute(
+            "SELECT annotation_hash FROM detection_runs")}
+        assert at == dr == {h1}, (at, dr, h1)
+        conn.close()
+        assert 'scoring_changed' in DENSITY_COLUMNS
+        df = event_density(db, event_type='spindle', method='Moelle2011',
+                           stage=['NREM2'])
+        assert len(df) and not df['scoring_changed'].any(), df
+        print(f"[ok] analysed_time and detection_runs carry scoring_hash "
+              f"{h1[:10]}; density scoring_changed False")
+
+        # Saves that do not touch staging or rejection events: same hash.
+        from wonambi.attr import Annotations as _WA
+        with open(xml, 'rb') as f:
+            raw1 = f.read()
+        w = _WA(xml)
+        w.clear_cycles()                       # saves; new 'modified' stamp
+        w.add_event_type('spindle')
+        w.add_event('spindle', (12.0, 13.0), chan='Cz')   # detector output
+        with open(xml, 'rb') as f:
+            assert f.read() != raw1, "fixture: the file bytes should change"
+        assert dbwrite.scoring_hash(xml) == h1
+        ParalEvents(dataset, CustomAnnotations(xml),
+                    log_level=logging.CRITICAL).detect_spindles(
+            method='Ferrarelli2007', frequency=(11, 16), chan=['Cz'],
+            stage=['NREM2'], json_dir=os.path.dirname(db), db_path=db,
+            subject='sub-T', cat=(1, 1, 1, 0))
+        df = event_density(db, event_type='spindle', stage=['NREM2'])
+        assert not df['scoring_changed'].any(), df
+        print("[ok] save + clear_cycles + a detector event change the bytes "
+              "but not scoring_hash; a second method's run is not flagged")
+
+        # A denominator row for a stage outside the run's scope, carrying
+        # another hash, is not compared: NREM2 density stays unflagged.
+        conn = sqlite3.connect(db)
+        rkey = conn.execute("SELECT reject_types FROM analysed_time "
+                            "WHERE stage = 'NREM2'").fetchone()[0]
+        dbwrite.record_analysed_time(conn, 'sub-T', 'NREM3', 30.0,
+                                     reject_types=rkey.split(',') if rkey
+                                     else [], annotation_hash='f' * 40)
+        conn.commit()
+        assert conn.execute("SELECT COUNT(*) FROM analysed_time WHERE "
+                            "stage = 'NREM3' AND reject_types = ?",
+                            (rkey,)).fetchone()[0] == 1
+        df = event_density(db, event_type='spindle', stage=['NREM2'])
+        assert not df['scoring_changed'].any(), df
+        conn.execute("DELETE FROM analysed_time WHERE stage = 'NREM3'")
+        conn.commit()
+        conn.close()
+        print("[ok] an out-of-scope stage's denominator with another hash "
+              "does not flag the NREM2 density")
+
+        # Same content stored again: no warning.
+        log = logging.getLogger('tw_test_annhash')
+        log.propagate = False
+        rec = _Rec()
+        log.addHandler(rec)
+        conn = dbwrite.open_write_connection(db)
+        dbwrite.store_analysed_time(conn, 'sub-T', annot, dataset, ['NREM2'],
+                                    annotation_file=xml, logger=log)
+        assert not [m for lv, m in rec.msgs if lv >= logging.WARNING], rec.msgs
+
+        # Re-score: one epoch to NREM3.
+        annot = CustomAnnotations(xml)
+        annot.set_stage_for_epoch(0.0, 'NREM3', save=True)
+        h2 = dbwrite.scoring_hash(annot)
+        assert h2 != h1 and h2 == dbwrite.scoring_hash(xml)
+        dbwrite.store_analysed_time(conn, 'sub-T', annot, dataset, ['NREM2'],
+                                    annotation_file=xml, logger=log)
+        warns = [m for lv, m in rec.msgs if lv == logging.WARNING]
+        assert len(warns) == 1 and 'changed since earlier runs' in warns[0], \
+            rec.msgs
+        conn.close()
+        print("[ok] store_analysed_time silent on the same content, one "
+              "WARNING after a re-score")
+
+        rec.msgs.clear()
+        df = event_density(db, event_type='spindle', method='Moelle2011',
+                           stage=['NREM2'], logger_=log)
+        assert df['scoring_changed'].all(), df
+        assert any('scoring changed' in m for lv, m in rec.msgs
+                   if lv == logging.WARNING), rec.msgs
+        print("[ok] density warns and reports scoring_changed=True for runs "
+              "detected under the old scoring")
+
+        # Pre-4.7 rows (NULL hash) are not compared.
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE detection_runs SET annotation_hash = NULL")
+        conn.commit()
+        conn.close()
+        rec.msgs.clear()
+        df = event_density(db, event_type='spindle', method='Moelle2011',
+                           stage=['NREM2'], logger_=log)
+        assert not df['scoring_changed'].any()
+        assert not any('scoring changed' in m for _, m in rec.msgs)
+        log.removeHandler(rec)
+        print("[ok] NULL hashes (pre-4.7 runs) are not compared")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
 if __name__ == "__main__":
     print("TESTING TURTLEWAVE-HDEEG PACKAGE UPDATES")
     print("=======================================")
@@ -5646,6 +5834,8 @@ if __name__ == "__main__":
     test_pac_event_band_filter_is_exact()
     test_sw_default_band_follows_the_method()
     test_kcomplex_default_criteria_follow_the_method()
+    test_detrend_removes_a_linear_ramp()
+    test_annotation_hash_flags_a_rescored_xml()
 
     print("\nAll tests completed!")
 

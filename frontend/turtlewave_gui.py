@@ -91,6 +91,223 @@ try:
 except ImportError:  # run as a script: frontend/ is on sys.path, not its parent
     from db_connect import connect_events_db
 
+# Database naming and recording identity (4.7). Optional so the module still
+# imports against an older library; the GUI then keeps the pre-4.7 name and
+# skips the identity check. Read-only use: the GUI never stamps identity.
+try:
+    from turtlewave_hdEEG.dbwrite import (DatabaseFolderConflict,
+                                          db_name_for, recording_identity,
+                                          stored_recording_identity,
+                                          check_recording_identity)
+except ImportError:
+    DatabaseFolderConflict = None
+    db_name_for = recording_identity = None
+    stored_recording_identity = check_recording_identity = None
+
+try:
+    from frontend.event_review import fmt_recording, EVENT_PLURAL
+except ImportError:  # run as a script
+    from event_review import fmt_recording, EVENT_PLURAL
+
+# Scoring changed since a scope's events were detected (4.7). Optional like
+# the identity helpers above: an older library has no check and no refusal.
+try:
+    from turtlewave_hdEEG.dbwrite import stale_scoring_channels
+except ImportError:
+    stale_scoring_channels = None
+
+
+def turtlewave_version():
+    """The installed version: ``turtlewave_hdEEG.__version__``, else
+    ``frontend.__version__``, else ``''``."""
+    import importlib
+    for name in ('turtlewave_hdEEG', 'frontend'):
+        try:
+            v = getattr(importlib.import_module(name), '__version__', '')
+        except Exception:
+            continue
+        if v:
+            return str(v)
+    return ''
+
+
+#: Status-bar tooltip of the version label.
+VERSION_TOOLTIP = 'TurtleWave hdEEG version'
+
+#: Database in the output folder belongs to another recording (spec 1a/1b).
+DB_OTHER_TITLE = 'Database belongs to another recording'
+DB_MISMATCH_TEXT = (
+    "The database in this output folder was built from a different "
+    "recording. This recording's events cannot be added to it.")
+DB_MISMATCH_INFO = (
+    "Database: {db_basename}\n"
+    "  built from {stored}\n"
+    "This recording:\n"
+    "  {current}\n"
+    "\n"
+    "Choose the output folder that belongs to this recording.")
+#: The folder holds both neural_events.db and <stem>_neural_events.db for
+#: this recording (DatabaseFolderConflict reason 'both_names').
+DB_BOTH_TITLE = 'Two databases for this recording'
+DB_BOTH_TEXT = (
+    "This output folder holds two databases for this recording. TurtleWave "
+    "will not guess which one to add events to.")
+DB_BOTH_INFO = (
+    "Found: {names}\n"
+    "\n"
+    "Move the one you do not want out of this folder, then run again. Check "
+    "which one holds your review decisions before you delete either.")
+DB_SHOW_FOLDER = 'Show folder'
+DB_BOTH_LOG = 'Blocked: {wonambi_dir} holds two databases for {set_path}: {names}.'
+
+#: Minimum width of the dialogs whose lines the user compares (sign-off C3).
+DIALOG_MIN_WIDTH = 560
+DB_CHOOSE_FOLDER = 'Choose output folder\u2026'
+DB_CLOSE = 'Close'
+DB_BLOCKED_STATUS = (
+    "Output folder holds another recording's database. Choose another "
+    "output folder before running detection.")
+DB_BOTH_STATUS = (
+    "Output folder holds two databases for this recording. Move one out of "
+    "the folder before running detection.")
+DB_SOFT_NOTE = (
+    "Note: this database was built from {stored_name}{stored_start}; this "
+    "recording is {set_basename}{start}. Length and sampling rate match, so "
+    "it is treated as the same recording.")
+#: The EEG Data File names another file than the loaded recording (browsed
+#: or typed, not loaded).
+DATA_NOT_LOADED_TITLE = 'EEG file not loaded'
+DATA_NOT_LOADED_TEXT = (
+    "The EEG Data File was changed but not loaded. Detection runs on the "
+    "recording that is loaded, not on the new file.")
+DATA_NOT_LOADED_INFO = (
+    "Loaded: {loaded_basename}\n"
+    "EEG Data File: {box_basename}\n"
+    "\n"
+    "Click Load Data to load the new file, or set the EEG Data File back to "
+    "{loaded_basename}.")
+DATA_NOT_LOADED_STATUS = (
+    "EEG Data File changed but not loaded. Click Load Data before running "
+    "detection.")
+DATA_NOT_LOADED_LOG = (
+    "Blocked: the EEG Data File {box_path} is not the loaded recording "
+    "{loaded_path}; click Load Data.")
+
+#: A Run whose scope already has events, on some of its channels, detected
+#: under another scoring file (spec Round 3, R3.2).
+SCORING_CHANGED_TITLE = "Scoring changed since these events were detected"
+SCORING_CHANGED_TEXT = (
+    "The sleep scoring has changed since {method} {event_plural} on "
+    "{n_channels} were detected. Running again would add new events beside "
+    "the old ones and count them twice.")
+SCORING_CHANGED_INFO = (
+    "{event_plural}, {method}, {band}, {stages}\n"
+    "Channels: {channels}\n"
+    "{others_line}"
+    "Database: {db_basename}\n"
+    "\n"
+    "Replace deletes the {method} {event_plural} on {these_channels} and "
+    "detects them again with the current scoring. Other channels and methods are not "
+    "changed. A review decision moves to the new event of the same method "
+    "and band that starts within 0.1 s of the old one, when there is exactly "
+    "one; otherwise it is kept in the database but no longer appears in the "
+    "review GUI.")
+#: Added to SCORING_CHANGED_INFO when stale channels exist outside the run.
+SCORING_CHANGED_OTHERS = (
+    "{k} other channels also have events from the old scoring and are not in "
+    "this run.\n")
+SCORING_CHANGED_OTHER_ONE = (
+    "1 other channel also has events from the old scoring and is not in this "
+    "run.\n")
+SCORING_CHANGED_REPLACE = 'Replace and re-run'
+SCORING_CHANGED_CANCEL = 'Cancel'
+SCORING_CHANGED_CANCEL_STATUS = (
+    "Detection not run: {method} {event_plural} on {n_channels} were "
+    "detected with a different scoring.")
+SCORING_CHANGED_REPLACE_STATUS = (
+    "Replacing {method} {event_plural} on {n_channels} with the current "
+    "scoring\u2026")
+SCORING_CHANGED_LOG = (
+    "Scoring changed since {event_type} / {method} / {band} / {stages} was "
+    "detected on {n_channels} ({channels_all}) in {db_path}; {outcome}.")
+REVIEW_CARRYOVER_LOG = (
+    "Review decisions: {moved} moved to new events, {kept} kept without a "
+    "matching event.")
+
+
+def n_channels(n):
+    """``'1 channel'`` or ``'{n} channels'``."""
+    return '1 channel' if n == 1 else f"{n} channels"
+
+
+def these_channels(n):
+    """``'this channel'`` or ``'these channels'``."""
+    return 'this channel' if n == 1 else 'these channels'
+
+
+#: Channels named in the informative text before "and {k} more".
+SCORING_CHANGED_MAX_LISTED = 12
+DB_FOUND_LOG = 'Found existing neural events database: {path}'
+DB_NEW_LOG = 'A new database will be created for this recording: {path}'
+
+#: Output Directory inside a re-run snapshot (spec 3).
+SNAPSHOT_TITLE = 'Output folder is a re-run snapshot'
+SNAPSHOT_TEXT = (
+    "This folder is a snapshot made by the review GUI's re-run package. "
+    "Detection results must go to the recording folder, not into the "
+    "snapshot.")
+SNAPSHOT_INFO = 'Use the recording folder instead?\n\n{recording_folder}'
+SNAPSHOT_NO_RECORDING_INFO = (
+    'Choose the recording folder that holds the wonambi folder.')
+SNAPSHOT_USE = 'Use recording folder'
+SNAPSHOT_CANCEL = 'Cancel'
+
+
+def _native(path):
+    """``path`` with the platform's separators, for display."""
+    return QtCore.QDir.toNativeSeparators(str(path)) if path else ''
+
+
+def _min_width(box, width=None):
+    """Keep a QMessageBox at least ``DIALOG_MIN_WIDTH`` px wide, so the
+    lines the user compares do not wrap: a spacer across the last row of its
+    grid layout."""
+    lay = box.layout()
+    if lay is None or not hasattr(lay, 'rowCount'):
+        return
+    lay.addItem(QtWidgets.QSpacerItem(width or DIALOG_MIN_WIDTH, 0,
+                                      QtWidgets.QSizePolicy.Minimum,
+                                      QtWidgets.QSizePolicy.Expanding),
+                lay.rowCount(), 0, 1, lay.columnCount())
+
+
+def snapshot_recording_folder(path):
+    """Whether ``path`` is inside a re-run snapshot, and its recording folder.
+
+    A snapshot is any folder with a ``qc_backup`` component in its path, or
+    one that directly holds ``rerun_sidecar.xml``. The recording folder is
+    the parent of the ``qc_backup`` component, and only when it holds a
+    ``wonambi`` folder.
+
+    Returns
+    -------
+    tuple
+        ``(is_snapshot, recording_folder or None)``.
+    """
+    if not path:
+        return False, None
+    p = os.path.abspath(os.path.expanduser(str(path)))
+    parts = p.split(os.sep)
+    if 'qc_backup' in parts:
+        i = parts.index('qc_backup')
+        rec = os.sep.join(parts[:i]) or os.sep
+        return True, (rec if os.path.isdir(os.path.join(rec, 'wonambi'))
+                      else None)
+    if os.path.isfile(os.path.join(p, 'rerun_sidecar.xml')):
+        return True, None
+    return False, None
+
+
 # Channel-type rule, Dataset Information text and load-failure wording, shared
 # with the review GUI. Qt-free.
 try:
@@ -467,6 +684,14 @@ class TurtleWaveGUI(QMainWindow):
         self.progress.setMaximumWidth(200)
         self.progress.setVisible(False)
         self.statusBar().addPermanentWidget(self.progress)
+
+        # Version, rightmost in the status bar (absent when unknown)
+        self.version_label = None
+        version = turtlewave_version()
+        if version:
+            self.version_label = QLabel(f"v{version}")
+            self.version_label.setToolTip(VERSION_TOOLTIP)
+            self.statusBar().addPermanentWidget(self.version_label)
         
         # Disable tabs that require data to be loaded
         self.tabs.setTabEnabled(1, False)  # Annotation tab
@@ -502,8 +727,10 @@ class TurtleWaveGUI(QMainWindow):
 
     def show_about(self):
         """Show about dialog"""
+        version = turtlewave_version()
         QMessageBox.about(self, "About TurtleWave hdEEG", 
-            "TurtleWave hdEEG - Sleep Event Detection and Coupling Suite\n\n"
+            "TurtleWave hdEEG - Sleep Event Detection and Coupling Suite\n"
+            + (f"Version {version}\n" if version else "") + "\n"
             "Documentation: https://turtlewave-hdeeg.readthedocs.io/en/latest/\n\n"
             "A comprehensive tool for hd-EEG sleep event detection and analysis.")
 
@@ -550,6 +777,7 @@ class TurtleWaveGUI(QMainWindow):
         output_layout = QHBoxLayout()
         output_layout.addWidget(QLabel("Output Directory:"))
         self.output_dir_edit = QLineEdit()
+        self.output_dir_edit.editingFinished.connect(self._on_output_dir_edited)
         output_layout.addWidget(self.output_dir_edit)
         self.browse_output_btn = QPushButton("Browse...")
         self.browse_output_btn.clicked.connect(self.browse_output_dir)
@@ -1541,6 +1769,9 @@ class TurtleWaveGUI(QMainWindow):
         if not self.dataset:
             QMessageBox.critical(self, "Error", "No dataset loaded. Please load a dataset first.")
             return
+        # this recording's database, or no run (spec 4.7 item 1)
+        if not self._db_run_gate():
+            return
 
         
         # Check if annotation file exists
@@ -1738,8 +1969,28 @@ class TurtleWaveGUI(QMainWindow):
                 self.sw_detection_params['ptp_thresh_sigma'] = ptp_thresh_sigma
     
         
+        # the scoring as it is on disk now, read once here and used by both
+        # the scoring-changed check and the run
+        annot = self._fresh_annotations()
+        if annot is None:
+            return
+        # events of this scope detected under another scoring: ask first
+        go, replace = self._scoring_gate(
+            'slow_wave', self.sw_detection_params['method'],
+            self.sw_detection_params['frequency'],
+            self.sw_detection_params['stage'],
+            self.sw_detection_params['chan'],
+            self.sw_detection_params['reject_types'], annotations=annot)
+        if not go:
+            return
+        self._sw_run_annotations = annot
+        if replace:
+            self.sw_detection_params['replace_channels'] = list(replace)
+
         # Start detection
-        self.statusBar().showMessage("Detecting slow waves...")
+        self.statusBar().showMessage(
+            self._replace_status('slow_wave', self.sw_detection_params['method'],
+                                 replace) or "Detecting slow waves...")
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)  # Indeterminate progress
         
@@ -1765,14 +2016,7 @@ class TurtleWaveGUI(QMainWindow):
             self.ensure_gui_log_handler()
 
             data = self.dataset
-            # Check if we should use existing annotations or load fresh
-            if self.annotations and os.path.isfile(self.annot_file_path):
-                annot = self.annotations  # Use existing if available
-                self.write_log("Using existing loaded annotations")
-            else:
-                annot = CustomAnnotations(self.annot_file_path)
-                self.annotations = annot  # Store for future use
-                self.write_log(f"Loaded annotation file: {self.annot_file_path}")
+            annot = self._run_annotations('_sw_run_annotations')
 
             # Create sw results directory
             json_dir = os.path.join(self.output_dir, "wonambi", "sw_results")
@@ -1837,6 +2081,8 @@ class TurtleWaveGUI(QMainWindow):
             runs_before = self.db_run_ids(db_path, 'slow_wave', params['method'])
 
             slow_waves = event_processor.detect_slow_waves(**detect_kwargs)
+            self.log_review_carryover(event_processor,
+                                      params.get('replace_channels'))
             sw_count = self.log_event_count("Slow wave", slow_waves)
 
             # The method is kept UNESCAPED for every database query: that is how
@@ -2319,6 +2565,9 @@ class TurtleWaveGUI(QMainWindow):
         if not self.dataset:
             QMessageBox.critical(self, "Error", "No dataset loaded. Please load a dataset first.")
             return
+        # this recording's database, or no run (spec 4.7 item 1)
+        if not self._db_run_gate():
+            return
 
         if not os.path.isfile(self.annot_file_path):
             response = QMessageBox.question(
@@ -2385,7 +2634,24 @@ class TurtleWaveGUI(QMainWindow):
             'stage': self.kc_selected_stages,
         }
 
-        self.statusBar().showMessage("Detecting K-complexes...")
+        annot = self._fresh_annotations()
+        if annot is None:
+            return
+        go, replace = self._scoring_gate(
+            'k_complex', self.kc_detection_params['method'],
+            self.kc_detection_params['frequency'],
+            self.kc_detection_params['stage'],
+            self.kc_detection_params['chan'],
+            self.kc_detection_params['reject_types'], annotations=annot)
+        if not go:
+            return
+        self._kc_run_annotations = annot
+        if replace:
+            self.kc_detection_params['replace_channels'] = list(replace)
+
+        self.statusBar().showMessage(
+            self._replace_status('k_complex', self.kc_detection_params['method'],
+                                 replace) or "Detecting K-complexes...")
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
         self.detect_kc_btn.setEnabled(False)
@@ -2403,13 +2669,7 @@ class TurtleWaveGUI(QMainWindow):
         try:
             self.ensure_gui_log_handler()
             data = self.dataset
-            if self.annotations and os.path.isfile(self.annot_file_path):
-                annot = self.annotations
-                self.write_log("Using existing loaded annotations")
-            else:
-                annot = CustomAnnotations(self.annot_file_path)
-                self.annotations = annot
-                self.write_log(f"Loaded annotation file: {self.annot_file_path}")
+            annot = self._run_annotations('_kc_run_annotations')
 
             json_dir = os.path.join(self.output_dir, "wonambi", "kc_results")
             if not os.path.exists(json_dir):
@@ -2443,6 +2703,8 @@ class TurtleWaveGUI(QMainWindow):
             runs_before = self.db_run_ids(db_path, 'k_complex', params['method'])
 
             kcomplexes = event_processor.detect_kcomplexes(**detect_kwargs)
+            self.log_review_carryover(event_processor,
+                                      params.get('replace_channels'))
             kc_count = self.log_event_count("K-complex", kcomplexes)
 
             # UNESCAPED method throughout: the shipped default is
@@ -3599,10 +3861,86 @@ class TurtleWaveGUI(QMainWindow):
             self.output_dir_edit.setText(default_output)
     
     def browse_output_dir(self):
+        """Pick the Output Directory. A re-run snapshot is refused (offering
+        its recording folder); after a load, the database identity check runs
+        again on the new folder.
+
+        Returns
+        -------
+        bool
+            True when the Output Directory was set.
+        """
         dir_path = QFileDialog.getExistingDirectory(self, "Select Output Directory")
-        if dir_path:
-            self.output_dir = dir_path
-            self.output_dir_edit.setText(dir_path)
+        if not dir_path:
+            return False
+        dir_path = self._vet_output_dir(dir_path)
+        if not dir_path:
+            return False
+        self.output_dir = dir_path
+        self.output_dir_edit.setText(dir_path)
+        if getattr(self, 'dataset', None):
+            self.check_db_identity(context='output')
+        return True
+
+    def _on_output_dir_edited(self):
+        """A typed Output Directory after a load: vet it and re-check the
+        database identity at once (before a load, Load Data does both)."""
+        text = self.output_dir_edit.text().strip()
+        if not getattr(self, 'dataset', None) or not text \
+                or text == (self.output_dir or '') or not os.path.isdir(text):
+            return
+        text = self._vet_output_dir(text)
+        if not text:
+            return
+        self.output_dir = text
+        self.check_db_identity(context='output')
+
+    def _exec_box(self, box):
+        """``box.exec_()``; separate so tests can drive the dialog."""
+        return box.exec_()
+
+    def _vet_output_dir(self, path):
+        """Refuse an Output Directory inside a re-run snapshot.
+
+        Returns the folder to use (``path``, or the recording folder the user
+        accepted, already set in the attribute and the text box), or ``None``
+        when refused or cancelled; the previous Output Directory is then put
+        back in the attribute and the box.
+        """
+        is_snap, rec = snapshot_recording_folder(path)
+        if not is_snap:
+            return path
+        previous = getattr(self, 'output_dir', None) or ''
+        box = QMessageBox(self)
+        box.setWindowTitle(SNAPSHOT_TITLE)
+        box.setText(SNAPSHOT_TEXT)
+        if rec is None:
+            box.setIcon(QMessageBox.Critical)
+            box.setInformativeText(SNAPSHOT_NO_RECORDING_INFO)
+            box.setStandardButtons(QMessageBox.Ok)
+            _min_width(box)
+            self._exec_box(box)
+            self.write_log(f"Refused output folder inside a re-run snapshot: "
+                           f"{path}")
+            return None
+        box.setIcon(QMessageBox.Warning)
+        box.setInformativeText(SNAPSHOT_INFO.format(
+            recording_folder=_native(rec)))
+        use = box.addButton(SNAPSHOT_USE, QMessageBox.AcceptRole)
+        cancel = box.addButton(SNAPSHOT_CANCEL, QMessageBox.RejectRole)
+        box.setDefaultButton(use)
+        box.setEscapeButton(cancel)
+        _min_width(box)
+        self._exec_box(box)
+        if box.clickedButton() is use:
+            self.output_dir = rec
+            self.output_dir_edit.setText(rec)
+            self.write_log(f"Output folder set to the recording folder {rec} "
+                           f"(not the re-run snapshot {path})")
+            return rec
+        self.output_dir = previous
+        self.output_dir_edit.setText(previous)
+        return None
     
     def browse_annot_file(self):
         file_path, _ = QFileDialog.getOpenFileName(
@@ -3614,24 +3952,36 @@ class TurtleWaveGUI(QMainWindow):
             self.annot_file_edit.setText(file_path)
             # Different file, different counts, and the cached parse is stale.
             self._reject_count_annot = None
+            self.annotations = None
             self.refresh_reject_counts()
     
     def load_data_thread(self):
         """Start data loading in a separate thread"""
+        # Read the boxes first: what is validated must be what gets loaded.
+        previous_output = self.output_dir
+        # a new load: no scoring parse from the previous recording survives
+        self.annotations = None
+        self.data_file_path = self.data_file_edit.text()
+        self.annot_file_path = self.annot_file_edit.text()
+        output_dir = self.output_dir_edit.text()
+
         # Check if file exists
         if not self.data_file_path or not os.path.isfile(self.data_file_path):
             QMessageBox.critical(self, "Error", "Please select a valid EEG data file.")
             return
         
         # Check if output directory exists
-        if not self.output_dir or not os.path.isdir(self.output_dir):
+        if not output_dir or not os.path.isdir(output_dir):
             QMessageBox.critical(self, "Error", "Please select a valid output directory.")
             return
-        
-        # Update from the UI
-        self.data_file_path = self.data_file_edit.text()
-        self.output_dir = self.output_dir_edit.text()
-        self.annot_file_path = self.annot_file_edit.text()
+
+        # Never into a re-run snapshot (_vet_output_dir restores the
+        # previous folder on Cancel)
+        self.output_dir = previous_output
+        output_dir = self._vet_output_dir(output_dir)
+        if not output_dir:
+            return
+        self.output_dir = output_dir
         
         # Disable load button
         self.load_btn.setEnabled(False)
@@ -3650,8 +4000,11 @@ class TurtleWaveGUI(QMainWindow):
     def load_data(self):
         """Load the EEG dataset (runs in a thread)"""
         try:
-            # Load dataset
+            # Open the dataset
             self.dataset = LargeDataset(self.data_file_path, create_memmap=False)
+            # the file the loaded dataset came from: runs name and check
+            # their database by it, not by the (editable) EEG Data File box
+            self.loaded_data_path = self.data_file_path
             
             # Create wonambi dir if it doesn't exist
             wonambi_dir = os.path.join(self.output_dir, "wonambi")
@@ -3742,10 +4095,10 @@ class TurtleWaveGUI(QMainWindow):
         # is ticked and there are 31 of them in this file".
         self.refresh_reject_counts()
 
-        # Check for existing database
-        db_path = os.path.join(self.output_dir, "wonambi", "neural_events.db")
-        if os.path.exists(db_path):
-            self.write_log(f"Found existing neural events database: {db_path}")
+        # Which database this recording's runs go to, and whether it is
+        # this recording's (read-only; detection stamps identity, not the GUI)
+        if self.dataset:
+            self.check_db_identity(context='load')
          
 
     
@@ -4160,8 +4513,8 @@ class TurtleWaveGUI(QMainWindow):
                 if sw_stage != spindle_stage else None)
 
             # Query database for channels that have both slow waves and spindles with these methods and stages
-            db_path = os.path.join(self.output_dir, "wonambi", "neural_events.db")
-            if not os.path.exists(db_path):
+            db_path = self._events_db_path()
+            if not db_path or not os.path.exists(db_path):
                 self.write_log_once(
                     'pac_channel_lookup',
                     "Database not found. Cannot update available channels.")
@@ -4287,8 +4640,8 @@ class TurtleWaveGUI(QMainWindow):
         if not hasattr(self, 'database_channels'):
             # Get channels from database
             try:
-                db_path = os.path.join(self.output_dir, "wonambi", "neural_events.db")
-                if os.path.exists(db_path):
+                db_path = self._events_db_path()
+                if db_path and os.path.exists(db_path):
                     # write=True: _ensure_database_indexes issues CREATE INDEX.
                     conn = connect_events_db(db_path, write=True)
                     cursor = conn.cursor()
@@ -4373,8 +4726,8 @@ class TurtleWaveGUI(QMainWindow):
 
     def populate_detection_methods(self):
         """Populate detection method lists from database with optimized queries"""
-        db_path = os.path.join(self.output_dir, "wonambi", "neural_events.db")
-        if not os.path.exists(db_path):
+        db_path = self._events_db_path()
+        if not db_path or not os.path.exists(db_path):
             # This runs on every PAC tab switch and after every detection run;
             # only report when the answer changes.
             self.write_log_once(
@@ -4515,8 +4868,11 @@ class TurtleWaveGUI(QMainWindow):
             pairing.setVisible(False)
             return
 
-        db_path = os.path.join(self.output_dir or "", "wonambi",
-                               self.DB_FILENAME)
+        db_path = self._events_db_path()
+        if not db_path:
+            pairing.setText("")
+            pairing.setVisible(False)
+            return
         sw_sets = self.db_run_reject_sets(
             db_path, 'slow_wave', method=sw_info.get('method'),
             frequency=sw_info.get('freq_range'))
@@ -4556,9 +4912,19 @@ class TurtleWaveGUI(QMainWindow):
             QMessageBox.critical(self, "Error", "No dataset loaded. Please load a dataset first.")
             return
         
+        if not self._db_run_gate():
+            return
+
+        # PAC reads self.annotations: the scoring as it is on disk now
+        if self.annot_file_path and os.path.isfile(self.annot_file_path):
+            if self._fresh_annotations() is None:
+                return
+        else:
+            self.annotations = None
+
         # Check if database exists
-        db_path = os.path.join(self.output_dir, "wonambi", "neural_events.db")
-        if not os.path.exists(db_path):
+        db_path = self._events_db_path()
+        if not db_path or not os.path.exists(db_path):
             QMessageBox.critical(self, "Error", "Database not found. Please run event detection first.")
             return
         
@@ -5080,9 +5446,8 @@ class TurtleWaveGUI(QMainWindow):
             self.write_log(f"Annotations saved to {self.annot_file_path}")
 
             # Handed to finish_annotations for the excluded-type counts.
-            # Deliberately NOT assigned to self.annotations: the detectors
-            # treat that as "already loaded" and this object was built for
-            # writing, not for a detection run.
+            # Not assigned to self.annotations: this object was built for
+            # writing; every Run reads the saved file afresh.
             self._annot_for_counts = annotations
 
             # Update UI in main thread
@@ -5131,8 +5496,10 @@ class TurtleWaveGUI(QMainWindow):
         self.generate_annot_btn.setEnabled(True)
         self.view_annot_btn.setEnabled(True)
         self.progress.setVisible(False)
-        # The file just changed, so the counts did too.
+        # The file just changed, so the counts did too, and any parse of it
+        # held from before is stale.
         self._reject_count_annot = None
+        self.annotations = None
         self.refresh_reject_counts(getattr(self, '_annot_for_counts', None))
 
         if warning:
@@ -5182,6 +5549,9 @@ class TurtleWaveGUI(QMainWindow):
         if not self.dataset:
             QMessageBox.critical(self, "Error", "No dataset loaded. Please load a dataset first.")
             return
+        # this recording's database, or no run (spec 4.7 item 1)
+        if not self._db_run_gate():
+            return
         
         # Check if annotation file exists
         if not os.path.isfile(self.annot_file_path):
@@ -5226,7 +5596,21 @@ class TurtleWaveGUI(QMainWindow):
             QMessageBox.critical(self, "Error", "No sleep stages selected. Please select at least one stage.")
             return
         
-        self.statusBar().showMessage("Detecting spindles...")
+        annot = self._fresh_annotations()
+        if annot is None:
+            return
+        go, replace = self._scoring_gate(
+            'spindle', self.spindle_method, (self.min_freq, self.max_freq),
+            selected_stages, self.selected_channels,
+            self.selected_reject_types(), annotations=annot)
+        if not go:
+            return
+        self._spindle_run_annotations = annot
+        self._spindle_replace_channels = list(replace) if replace else None
+
+        self.statusBar().showMessage(
+            self._replace_status('spindle', self.spindle_method, replace)
+            or "Detecting spindles...")
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)  # Indeterminate progress
         
@@ -5285,17 +5669,10 @@ class TurtleWaveGUI(QMainWindow):
         """
         try:
             self.ensure_gui_log_handler()
-            # Load dataset and annotation for spindle detection
+            # Open the dataset and annotation for spindle detection
             data = self.dataset
             
-            # Check if we should use existing annotations or load fresh
-            if self.annotations and os.path.isfile(self.annot_file_path):
-                annot = self.annotations  # Use existing if available
-                self.write_log("Using existing loaded annotations")
-            else:
-                annot = CustomAnnotations(self.annot_file_path)
-                self.annotations = annot  # Store for future use
-                self.write_log(f"Loaded annotation file: {self.annot_file_path}")
+            annot = self._run_annotations('_spindle_run_annotations')
 
             # Create spindle results directory
             json_dir = os.path.join(self.output_dir, "wonambi", "spindle_results")
@@ -5395,6 +5772,11 @@ class TurtleWaveGUI(QMainWindow):
             runs_before = self.db_run_ids(db_path, 'spindle',
                                           self.spindle_method)
 
+            # the channels the user agreed to replace (scoring changed)
+            replace = getattr(self, '_spindle_replace_channels', None)
+            replace_kwargs = ({'replace_channels': list(replace)}
+                              if replace else {})
+
             # Detect spindles. write_db is left at its default (None = the
             # database), so no per-channel JSON is written.
             spindles = event_processor.detect_spindles(
@@ -5413,8 +5795,11 @@ class TurtleWaveGUI(QMainWindow):
                 json_dir=json_dir,
                 db_path=db_path,
                 subject=subject,
+                **replace_kwargs,
                 **custom_params
             )
+            self.log_review_carryover(event_processor,
+                                      replace_kwargs.get('replace_channels'))
             spindle_count = self.log_event_count("Spindle", spindles)
 
             # The method is used UNESCAPED for every database query, which is
@@ -5727,15 +6112,476 @@ class TurtleWaveGUI(QMainWindow):
         detected - so an unusable output directory costs a dialog rather than
         an hour of detection whose results have nowhere to go.
 
+        The database is named after the recording (``<stem>_neural_events.db``)
+        unless the folder already holds ``neural_events.db``. The identity
+        check is repeated here, and a database of another recording raises:
+        the Run handlers check first on the GUI thread (``_db_run_gate``) and
+        show the dialog, so this raise is only the fallback.
+
         Returns
         -------
         str
             Absolute path of the database file.
+
+        Raises
+        ------
+        ValueError
+            When no database can be written, or the folder holds another
+            recording's database (or two for this one).
         """
-        db_path = resolve_db_target(
-            db_path=os.path.join(self.output_dir, "wonambi", self.DB_FILENAME))
+        stale = self._unloaded_data_file()
+        if stale:
+            raise ValueError(
+                f"The EEG Data File ({stale}) is not the loaded recording "
+                f"({self._loaded_path()}). Click Load Data first.")
+        state = self.db_identity_state()
+        if state['kind'] in ('mismatch', 'both_names', 'error'):
+            raise ValueError(state['message'])
+        folder = self._wonambi_dir()
+        os.makedirs(folder, exist_ok=True)
+        db_path = resolve_db_target(db_path=folder,
+                                    recording=self._loaded_path())
         self.write_log(f"Results for this run go to the database: {db_path}")
         return db_path
+
+    # ---- database naming and recording identity (4.7) --------------------
+    def _wonambi_dir(self):
+        return os.path.join(self.output_dir or "", "wonambi")
+
+    def _loaded_path(self):
+        """Path of the recording the loaded dataset came from: captured when
+        the load succeeded, else the dataset's ``filename``, else (a dataset
+        that names no file) the EEG Data File path. ``None`` with nothing."""
+        ds = getattr(self, 'dataset', None)
+        p = getattr(self, 'loaded_data_path', None) if ds else None
+        if not p and ds is not None:
+            fn = getattr(ds, 'filename', None)
+            p = str(fn) if isinstance(fn, (str, os.PathLike)) and fn else None
+        return p or (getattr(self, 'data_file_path', None) or None)
+
+    def _unloaded_data_file(self):
+        """The EEG Data File (attribute or box) when it names another file
+        than the loaded recording -- browsed or typed but not loaded --
+        else ``None``. Detection would run on the loaded dataset, so its
+        events must not go to the other file's database."""
+        ds = getattr(self, 'dataset', None)
+        if not ds:
+            return None
+        loaded = getattr(self, 'loaded_data_path', None)
+        if not loaded:
+            fn = getattr(ds, 'filename', None)
+            loaded = str(fn) if isinstance(fn, (str, os.PathLike)) and fn \
+                else None
+        if not loaded:
+            return None
+
+        def norm(x):
+            return os.path.normcase(os.path.abspath(os.path.expanduser(
+                str(x).strip())))
+        edit = getattr(self, 'data_file_edit', None)
+        for cand in (getattr(self, 'data_file_path', None),
+                     edit.text() if edit is not None else None):
+            if cand and str(cand).strip() and norm(cand) != norm(loaded):
+                return str(cand).strip()
+        return None
+
+    def _current_identity(self):
+        """Identity of the loaded recording (dataset header, file name from
+        the path), or ``None`` when nothing is loaded or the library is
+        older than 4.7."""
+        if recording_identity is None or not getattr(self, 'dataset', None):
+            return None
+        try:
+            ident = recording_identity(self.dataset)
+        except Exception:
+            return None
+        loaded = self._loaded_path()
+        if loaded:
+            ident['recording_file'] = os.path.basename(loaded)
+        return ident
+
+    def db_identity_state(self):
+        """Which database this recording's runs use, and whether it is this
+        recording's. Read-only: never creates a folder or writes ``db_meta``.
+
+        Returns
+        -------
+        dict
+            ``kind``: ``'new'`` (no database yet), ``'legacy'`` (no identity
+            stored), ``'ok'``, ``'soft'`` (only name or start time differ),
+            ``'mismatch'`` (length or rate differ), ``'both_names'``
+            (folder holds two databases for this recording) or ``'error'``.
+            Other recordings' named databases in the same folder are not a
+            conflict: each recording has its own. ``path``
+            (database path or ``None``); ``message`` (plain-text reason for a
+            blocked state); plus ``stored`` / ``current`` identities and
+            ``mismatches`` or ``existing`` where they apply.
+        """
+        folder = self._wonambi_dir()
+        rec = self._loaded_path()
+        out = {'kind': 'new', 'path': None, 'message': ''}
+        try:
+            if os.path.isdir(folder):
+                path = resolve_db_target(db_path=folder, recording=rec)
+            elif rec and db_name_for is not None:
+                path = os.path.join(os.path.abspath(folder), db_name_for(rec))
+            else:
+                path = os.path.join(os.path.abspath(folder), self.DB_FILENAME)
+        except Exception as e:
+            if DatabaseFolderConflict is not None and \
+                    isinstance(e, DatabaseFolderConflict):
+                # the only conflict left: neural_events.db and this
+                # recording's <stem>_neural_events.db in one folder
+                # (.reason 'both_names'; absent on an older library)
+                if getattr(e, 'reason', 'both_names') == 'both_names':
+                    existing = list(getattr(e, 'existing', []) or [])
+                    names = sorted(set(existing) | {self.DB_FILENAME})
+                    out.update(kind='both_names', existing=names, message=(
+                        f"{folder} holds two databases for this recording "
+                        f"({', '.join(names)}). Keep one of them."))
+                    return out
+            out.update(kind='error', message=str(e))
+            return out
+            out.update(kind='error', message=str(e))
+            return out
+        out['path'] = path
+        if not os.path.isfile(path):
+            return out
+        out['kind'] = 'legacy'
+        if stored_recording_identity is None:
+            return out
+        try:
+            conn = connect_events_db(path)
+            try:
+                stored = stored_recording_identity(conn)
+                current = self._current_identity()
+                mism = (check_recording_identity(conn, current)
+                        if stored and current else [])
+            finally:
+                conn.close()
+        except Exception as e:
+            self.write_log(f"Could not read the recording identity of {path}: {e}")
+            return out
+        if not stored:
+            return out
+        out.update(stored=stored, current=current, mismatches=mism)
+        if any(m['fatal'] for m in mism):
+            out.update(kind='mismatch', message=(
+                f"{path} was built from "
+                f"{fmt_recording(stored.get('recording_file'), stored.get('recording_n_samples'), stored.get('recording_s_freq'))}"
+                f"; this recording is "
+                f"{fmt_recording(current.get('recording_file'), current.get('recording_n_samples'), current.get('recording_s_freq'))}"
+                f". Its events cannot be added to that database. Choose the "
+                f"output folder that belongs to this recording."))
+        elif mism:
+            out['kind'] = 'soft'
+        else:
+            out['kind'] = 'ok'
+        return out
+
+    def check_db_identity(self, context='load'):
+        """Run the identity check and tell the user.
+
+        ``context`` is ``'load'`` (after the dataset loaded), ``'output'``
+        (the Output Directory changed) or ``'run'`` (a Run button). Sets
+        ``self.db_blocked``. Returns True when runs are blocked.
+        """
+        stale = self._unloaded_data_file()
+        if stale:
+            self.db_blocked = True
+            loaded = self._loaded_path() or ''
+            self.statusBar().showMessage(DATA_NOT_LOADED_STATUS)
+            self.write_log(DATA_NOT_LOADED_LOG.format(box_path=stale,
+                                                      loaded_path=loaded))
+            if context == 'run':
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Warning)
+                box.setWindowTitle(DATA_NOT_LOADED_TITLE)
+                box.setText(DATA_NOT_LOADED_TEXT)
+                box.setInformativeText(DATA_NOT_LOADED_INFO.format(
+                    loaded_basename=os.path.basename(loaded),
+                    box_basename=os.path.basename(stale)))
+                box.setDetailedText(f"Loaded: {_native(loaded)}\n"
+                                    f"EEG Data File: {_native(stale)}")
+                close = box.addButton(DB_CLOSE, QMessageBox.RejectRole)
+                box.setDefaultButton(close)
+                box.setEscapeButton(close)
+                _min_width(box)
+                self._exec_box(box)
+            return True
+        state = self.db_identity_state()
+        kind = state['kind']
+        blocked = kind in ('mismatch', 'both_names')
+        self.db_blocked = blocked
+        path = state.get('path')
+        if blocked:
+            status = DB_BOTH_STATUS if kind == 'both_names' else DB_BLOCKED_STATUS
+            self.statusBar().showMessage(status)
+            if kind == 'both_names':
+                self.write_log(DB_BOTH_LOG.format(
+                    wonambi_dir=_native(os.path.abspath(self._wonambi_dir())),
+                    set_path=_native(self._loaded_path() or ''),
+                    names=', '.join(state.get('existing') or [])))
+            else:
+                self.write_log(
+                    f"Blocked: database {path or self._wonambi_dir()} does not "
+                    f"belong to the recording {self._loaded_path()}. "
+                    f"{state['message']}")
+            self._show_db_identity_dialog(state)
+            # a Run never starts from here, even when a new folder was just
+            # chosen: the user clicks Run again on the folder they now see
+            return True if context == 'run' else bool(self.db_blocked)
+        if kind == 'soft':
+            stored, cur = state['stored'], state['current']
+            keys = {m['key'] for m in state['mismatches']}
+            start_diff = 'recording_start_time' in keys
+            note = DB_SOFT_NOTE.format(
+                stored_name=stored.get('recording_file') or 'unknown file',
+                stored_start=(f", start time {stored.get('recording_start_time')}"
+                              if start_diff else ''),
+                set_basename=os.path.basename(self._loaded_path() or '')
+                or 'unknown file',
+                start=(f", start time {cur.get('recording_start_time')}"
+                       if start_diff else ''))
+            self.write_log_once('db_identity', note)
+            self.statusBar().showMessage(note, 10000)
+        elif kind == 'new' and path:
+            self.write_log_once('db_identity', DB_NEW_LOG.format(path=path))
+        elif kind in ('legacy', 'ok') and context == 'load':
+            self.write_log(DB_FOUND_LOG.format(path=path))
+        elif kind == 'error' and context != 'load':
+            self.write_log(state['message'])
+        return False
+
+    def _show_db_identity_dialog(self, state):
+        """Spec 1a dialog (another recording's database) or the
+        two-databases dialog. ``Choose output folder…`` re-runs the check on
+        the new folder (the EEG stays loaded); ``Show folder`` opens it."""
+        kind = state['kind']
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        path = state.get('path')
+        set_path = self._loaded_path() or ''
+        set_base = os.path.basename(set_path) or 'unknown file'
+        if kind == 'mismatch':
+            stored, cur = state['stored'], state['current']
+            box.setWindowTitle(DB_OTHER_TITLE)
+            box.setText(DB_MISMATCH_TEXT)
+            box.setInformativeText(DB_MISMATCH_INFO.format(
+                db_basename=os.path.basename(path),
+                stored=fmt_recording(stored.get('recording_file'),
+                                     stored.get('recording_n_samples'),
+                                     stored.get('recording_s_freq')),
+                current=fmt_recording(set_base,
+                                      cur.get('recording_n_samples'),
+                                      cur.get('recording_s_freq'))))
+            box.setDetailedText(f"Database: {_native(path)}\n"
+                                f"Recording: {_native(set_path)}")
+        else:
+            box.setWindowTitle(DB_BOTH_TITLE)
+            box.setText(DB_BOTH_TEXT)
+            box.setInformativeText(DB_BOTH_INFO.format(
+                names=', '.join(state.get('existing') or [])))
+            box.setDetailedText(
+                "Folder: " + _native(os.path.abspath(self._wonambi_dir()))
+                + f"\nRecording: {_native(set_path)}")
+        if kind == 'both_names':
+            # the folder is this recording's: the fix is inside it
+            choose = box.addButton(DB_SHOW_FOLDER, QMessageBox.AcceptRole)
+        else:
+            choose = box.addButton(DB_CHOOSE_FOLDER, QMessageBox.AcceptRole)
+        close = box.addButton(DB_CLOSE, QMessageBox.RejectRole)
+        box.setDefaultButton(choose)
+        box.setEscapeButton(close)
+        _min_width(box)
+        self._exec_box(box)
+        if box.clickedButton() is not choose:
+            return
+        if kind == 'both_names':
+            self._show_folder(os.path.abspath(self._wonambi_dir()))
+        else:
+            # browse_output_dir re-runs check_db_identity on a new folder
+            self.browse_output_dir()
+
+    def _show_folder(self, folder):
+        """Open ``folder`` in Finder / Explorer; separate so tests can
+        replace it."""
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(folder))
+
+    def _db_run_gate(self):
+        """GUI-thread check every Run handler makes before starting its
+        thread. Returns True when the run may start."""
+        if not getattr(self, 'dataset', None):
+            return True
+        return not self.check_db_identity(context='run')
+
+    # ---- scoring changed since a scope's events were detected (4.7) ------
+    def _fresh_annotations(self):
+        """Read the annotation file now, on the GUI thread, as the scoring
+        for one run. Also kept as ``self.annotations`` (PAC and the
+        excluded-type counts read it). ``None``, after an error dialog, when
+        the file cannot be read.
+
+        Read on every Run, never reused from an earlier one: a cached parse
+        would detect a newly loaded recording with the previous one's
+        staging, ignore a re-score or Generate Annotations, and hide a
+        changed scoring from the scoring-changed check.
+        """
+        path = self.annot_file_path
+        try:
+            annot = CustomAnnotations(path)
+        except Exception as e:
+            self.write_log(f"Could not read the annotation file {path}: {e}")
+            QMessageBox.critical(
+                self, "Error",
+                f"Could not read the annotation file "
+                f"{os.path.basename(str(path or ''))}: {e}")
+            return None
+        self.annotations = annot
+        self.write_log(f"Loaded annotation file: {path}")
+        return annot
+
+    def _run_annotations(self, attr):
+        """The scoring the Run handler read for this run (worker thread);
+        read from the file only when the worker is entered directly."""
+        annot = getattr(self, attr, None)
+        setattr(self, attr, None)
+        if annot is None:
+            annot = CustomAnnotations(self.annot_file_path)
+            self.write_log(f"Loaded annotation file: {self.annot_file_path}")
+        return annot
+
+    def _stale_channels(self, event_type, method, frequency, stages,
+                        channels, reject_types, annotations=None):
+        """``(db_path, stale in this run, stale anywhere)`` for the scope, read
+        on a read-only connection; ``(None, [], [])`` when there is nothing
+        to compare (no database, no scoring file, an older library)."""
+        if stale_scoring_channels is None:
+            return None, [], []
+        annot = getattr(self, 'annot_file_path', None)
+        if not annot or not os.path.isfile(annot):
+            return None, [], []
+        db_path = self._events_db_path()
+        if not db_path or not os.path.isfile(db_path):
+            return None, [], []
+        lo, hi = (frequency or (None, None))[:2]
+        try:
+            conn = connect_events_db(db_path)
+            try:
+                # the same scoring object the run will get (its active
+                # rater), so both hash one rater; the file only when the
+                # caller has none
+                kw = (dict(annotations=annotations) if annotations is not None
+                      else dict(annotation_file=annot))
+                kw['reject_types'] = (list(reject_types)
+                                      if reject_types is not None else None)
+                run = stale_scoring_channels(conn, event_type, method, lo, hi,
+                                             list(stages or []),
+                                             channels=list(channels or []),
+                                             **kw)
+                everywhere = stale_scoring_channels(conn, event_type, method,
+                                                    lo, hi, list(stages or []),
+                                                    **kw)
+            finally:
+                conn.close()
+        except Exception as e:
+            # the library refuses the run itself if this check cannot run
+            self.write_log(f"Could not check whether the scoring changed "
+                           f"since earlier runs ({e}).")
+            return None, [], []
+        return db_path, list(run), list(everywhere)
+
+    def _scoring_gate(self, event_type, method, frequency, stages, channels,
+                      reject_types, annotations=None):
+        """GUI-thread check before a run thread starts (spec R3.2).
+
+        Returns
+        -------
+        tuple
+            ``(go, replace_channels)``: ``(True, None)`` when no channel of
+            the run holds events from another scoring; ``(True, channels)``
+            when the user chose Replace and re-run; ``(False, None)`` on
+            Cancel (nothing starts).
+        """
+        db_path, stale, everywhere = self._stale_channels(
+            event_type, method, frequency, stages, channels, reject_types,
+            annotations=annotations)
+        if not stale:
+            return True, None
+        n = len(stale)
+        plural = EVENT_PLURAL.get(event_type, event_type)
+        lo, hi = (frequency or (None, None))[:2]
+        band = (f"{float(lo):g}\u2013{float(hi):g} Hz"
+                if lo is not None and hi is not None else 'no band')
+        stage_txt = '+'.join(str(x) for x in (stages or [])) or 'all'
+        listed = stale[:SCORING_CHANGED_MAX_LISTED]
+        chan_txt = ', '.join(listed)
+        if n > len(listed):
+            chan_txt += f" and {n - len(listed)} more"
+        others = [c for c in everywhere if c not in set(stale)]
+        others_line = ('' if not others else SCORING_CHANGED_OTHER_ONE
+                       if len(others) == 1
+                       else SCORING_CHANGED_OTHERS.format(k=len(others)))
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle(SCORING_CHANGED_TITLE)
+        box.setText(SCORING_CHANGED_TEXT.format(
+            method=method, event_plural=plural, n_channels=n_channels(n)))
+        box.setInformativeText(SCORING_CHANGED_INFO.format(
+            event_plural=plural, method=method, band=band, stages=stage_txt,
+            channels=chan_txt, others_line=others_line,
+            these_channels=these_channels(n),
+            db_basename=os.path.basename(db_path)))
+        box.setDetailedText(f"Channels: {', '.join(stale)}\n"
+                            f"Database: {_native(db_path)}")
+        replace = box.addButton(SCORING_CHANGED_REPLACE,
+                                QMessageBox.DestructiveRole)
+        cancel = box.addButton(SCORING_CHANGED_CANCEL, QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        _min_width(box)
+        self._exec_box(box)
+        go = box.clickedButton() is replace
+        self.write_log(SCORING_CHANGED_LOG.format(
+            event_type=event_type, method=method, band=band, stages=stage_txt,
+            n_channels=n_channels(n), channels_all=', '.join(stale),
+            db_path=db_path,
+            outcome='replacing them' if go else 'run cancelled'))
+        if not go:
+            self.statusBar().showMessage(SCORING_CHANGED_CANCEL_STATUS.format(
+                n_channels=n_channels(n), method=method,
+                event_plural=plural))
+            return False, None
+        return True, list(stale)
+
+    def _replace_status(self, event_type, method, replace):
+        """Status-bar text of a replace run, or ``None`` for a plain run."""
+        if not replace:
+            return None
+        return SCORING_CHANGED_REPLACE_STATUS.format(
+            method=method, event_plural=EVENT_PLURAL.get(event_type, event_type),
+            n_channels=n_channels(len(replace)))
+
+    def log_review_carryover(self, processor, replace):
+        """After a replace run: how many review decisions moved to new
+        events. Nothing when the run replaced nothing or the library gives
+        no counts."""
+        if not replace:
+            return
+        info = getattr(processor, 'last_review_carryover', None)
+        if not isinstance(info, dict) or 'carried' not in info:
+            return
+        self.write_log(REVIEW_CARRYOVER_LOG.format(
+            moved=info.get('carried', 0), kept=info.get('unmatched', 0)))
+
+    def _events_db_path(self):
+        """The database to read for this output folder, or ``None`` when the
+        folder's database belongs to another recording (nothing is read from
+        it). Read-only; may name a file that does not exist yet."""
+        state = self.db_identity_state()
+        if state['kind'] in ('mismatch', 'both_names', 'error'):
+            return None
+        return state['path']
 
     def db_run_ids(self, db_path, event_type, method):
         """The ``detection_runs`` ids already recorded for one scope.
@@ -6081,8 +6927,8 @@ class TurtleWaveGUI(QMainWindow):
         state, and reporting it as an error sends the reader looking for a
         failure that did not happen.
         """
-        db_path = os.path.join(self.output_dir or "", "wonambi",
-                               self.DB_FILENAME)
+        db_path = (self._events_db_path()
+                   or os.path.join(self._wonambi_dir(), self.DB_FILENAME))
         return (
             "No CSV files here - and that is expected. Detection writes its "
             "results to the database:\n\n"
@@ -6269,10 +7115,10 @@ class TurtleWaveGUI(QMainWindow):
 
         scope = (getattr(self, '_last_run_scope', None) or {}).get(label)
         if scope is None:
+            if not self._db_run_gate():
+                return
             try:
-                db_path = resolve_db_target(
-                    db_path=os.path.join(self.output_dir, "wonambi",
-                                         self.DB_FILENAME))
+                db_path = self.run_db_path()
             except ValueError as e:
                 QMessageBox.critical(self, "No database", str(e))
                 return

@@ -40,6 +40,7 @@ import csv
 import uuid
 import logging
 import sqlite3
+import urllib.parse
 import subprocess
 import datetime
 from collections import namedtuple
@@ -769,10 +770,213 @@ def set_journal_mode(db_path, mode='DELETE', logger=None):
 
 
 #: Default basename of the store of record. One database per recording/subject.
+#: Kept for folders that already hold one; a new database for a known
+#: recording is named by :func:`db_name_for` instead.
 DEFAULT_DB_NAME = 'neural_events.db'
 
+#: Suffix of a database named after its recording (4.7):
+#: ``<recording stem>_neural_events.db``.
+DB_NAME_SUFFIX = '_neural_events.db'
 
-def resolve_db_target(db_path=None, output_dir=None, logger=None):
+
+class DatabaseFolderConflict(ValueError):
+    """A folder holds two databases that could both be this recording's.
+
+    Raised by :func:`resolve_db_target` when a folder holds both
+    ``neural_events.db`` and this recording's ``<stem>_neural_events.db``,
+    so it cannot tell which one the run belongs to. Other recordings'
+    ``<stem>_neural_events.db`` files are not a conflict: named databases of
+    several recordings may sit side by side in one folder.
+
+    Attributes
+    ----------
+    reason : {'both_names'}
+        Always ``'both_names'`` since 4.7.0. (A draft of 4.7 also used
+        ``'other_recording'`` for a folder holding only other recordings'
+        databases; that case now creates this recording's own database.)
+    folder : str
+        The folder searched.
+    existing : list of str
+        Base names of the two conflicting database files.
+    recording : str
+        Base name of the recording the run is for.
+    """
+
+    def __init__(self, message, folder, existing, recording, reason):
+        super().__init__(message)
+        self.reason = reason
+        self.folder = folder
+        self.existing = list(existing)
+        self.recording = recording
+
+
+def _recording_path(recording):
+    """File path of ``recording``: a path, a Dataset/LargeDataset or MNE Raw.
+
+    Returns ``None`` when no path can be found.
+    """
+    if recording is None:
+        return None
+    if isinstance(recording, (str, os.PathLike)):
+        text = str(recording).strip()
+        return text or None
+    fname = getattr(recording, 'filename', None)
+    if fname:
+        return str(fname)
+    fnames = getattr(recording, 'filenames', None)   # mne.io.Raw
+    if fnames:
+        first = fnames[0]
+        return None if first is None else str(first)
+    return None
+
+
+def _recording_stem(recording):
+    """File name of ``recording`` without its extension; ``None`` if empty.
+
+    A name starting with a dot (``'.set'``) has no usable stem: naming a
+    database after it would create a hidden ``.set_neural_events.db``.
+    """
+    path = _recording_path(recording)
+    if not path:
+        return None
+    base = os.path.basename(path.rstrip('/\\'))
+    if not base or base.startswith('.'):
+        return None
+    return os.path.splitext(base)[0] or None
+
+
+def db_name_for(recording):
+    """Database file name for a recording: ``<stem>_neural_events.db``.
+
+    Parameters
+    ----------
+    recording : str, path-like, Dataset or mne.io.Raw
+        The recording, or its path. Only the file name is used.
+
+    Returns
+    -------
+    str
+        For ``/data/sub-01/MCI042_BL.set``, ``'MCI042_BL_neural_events.db'``.
+
+    Raises
+    ------
+    ValueError
+        If no file name can be taken from ``recording``, or it starts with a
+        dot (``'.set'`` would name a hidden ``.set_neural_events.db``).
+    """
+    stem = _recording_stem(recording)
+    if not stem:
+        raise ValueError(f"Cannot name a database after {recording!r}: it has "
+                         f"no usable file name (empty, or starting with a "
+                         f"dot). Nothing was renamed or created.")
+    return stem + DB_NAME_SUFFIX
+
+
+def is_database_name(name):
+    """True for ``neural_events.db`` and ``<stem>_neural_events.db``."""
+    base = os.path.basename(str(name))
+    return base == DEFAULT_DB_NAME or (base.endswith(DB_NAME_SUFFIX)
+                                       and len(base) > len(DB_NAME_SUFFIX))
+
+
+def _stored_recording_file(db_path):
+    """``db_meta['recording_file']`` of a database, read-only; ``None`` when
+    absent or unreadable."""
+    try:
+        uri = 'file:' + urllib.parse.quote(os.path.abspath(db_path)) + '?mode=ro'
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+    except sqlite3.Error:
+        return None
+    try:
+        row = conn.execute("SELECT value FROM db_meta WHERE key = "
+                           "'recording_file'").fetchone()
+        return None if row is None or row[0] is None else str(row[0])
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def _db_in_folder(folder, recording=None):
+    """The database a run for ``recording`` uses in ``folder``.
+
+    Order: an existing ``neural_events.db`` (unless its stored
+    ``recording_file`` names a recording with another stem that still exists
+    beside this one, i.e. another recording in the same folder); an existing
+    ``<stem>_neural_events.db``; a new ``<stem>_neural_events.db`` when
+    ``recording`` is given; else ``neural_events.db``. Other recordings'
+    ``<other stem>_neural_events.db`` files in the folder are ignored, so a
+    folder holding several recordings gets one database per recording.
+    Raises :class:`DatabaseFolderConflict` when the folder holds both a
+    legacy and a named database for this recording.
+    """
+    legacy = os.path.join(folder, DEFAULT_DB_NAME)
+    stem = _recording_stem(recording)
+    if stem is None:
+        return legacy
+    own = os.path.join(folder, stem + DB_NAME_SUFFIX)
+    have_legacy, have_own = os.path.isfile(legacy), os.path.isfile(own)
+    if have_legacy:
+        # A legacy database stamped with another recording that still sits
+        # beside this one belongs to that recording (several recordings flat
+        # in one folder): leave it alone and give this recording its own.
+        # If the stamped recording is gone, this one is most likely it,
+        # renamed: keep using the legacy database (the identity check warns,
+        # and refuses another length or rate). An unstamped one is used too.
+        stored = _stored_recording_file(legacy)
+        if stored is not None:
+            stored_base = os.path.basename(stored)
+            # abspath: a bare 'B.set' means the current directory; strip a
+            # trailing separator first so an .mff folder's parent is used.
+            rec_path = (_recording_path(recording) or '').rstrip('/\\')
+            rec_dir = (os.path.dirname(os.path.abspath(rec_path))
+                       if rec_path else '')
+            if (os.path.splitext(stored_base)[0] != stem and rec_dir
+                    and os.path.exists(os.path.join(rec_dir, stored_base))):
+                have_legacy = False
+    if have_legacy and have_own:
+        raise DatabaseFolderConflict(
+            f"{folder!r} holds both {DEFAULT_DB_NAME} and "
+            f"{os.path.basename(own)}. Refusing to guess which one this run "
+            f"belongs to -- remove or move one, or pass db_path explicitly.",
+            folder, sorted([DEFAULT_DB_NAME, os.path.basename(own)]),
+            os.path.basename(_recording_path(recording)), 'both_names')
+    if have_legacy:
+        return legacy
+    return own
+
+
+def existing_db_in(folder):
+    """The one existing database in ``folder``, for callers with no recording.
+
+    Parameters
+    ----------
+    folder : str
+
+    Returns
+    -------
+    str or None
+        ``<folder>/neural_events.db`` when it exists, else the single
+        ``<folder>/*_neural_events.db``, else ``None``.
+
+    Raises
+    ------
+    ValueError
+        When the folder holds several databases (one database per
+        recording is the rule; which one is meant cannot be guessed).
+    """
+    if not folder or not os.path.isdir(folder):
+        return None
+    found = sorted(f for f in os.listdir(folder) if is_database_name(f)
+                   and os.path.isfile(os.path.join(folder, f)))
+    if len(found) > 1:
+        raise ValueError(f"{folder!r} holds several databases ({', '.join(found)}); "
+                         f"name the one you mean.")
+    return os.path.join(folder, found[0]) if found else None
+
+
+def resolve_db_target(db_path=None, output_dir=None, logger=None,
+                      recording=None):
     """Resolve the SQLite file a detection run writes its events to.
 
     Single source of truth for "which database?", shared by every detector so
@@ -780,14 +984,30 @@ def resolve_db_target(db_path=None, output_dir=None, logger=None):
     resolution order is:
 
     1. an explicit ``db_path`` -- a file path is used as given; a path that is
-       an existing *directory* becomes ``<db_path>/neural_events.db``;
-    2. ``output_dir`` -- ``<output_dir>/neural_events.db`` when that file
-       already exists (never create a second database beside one that is
-       already there), otherwise the sibling
-       ``<parent of output_dir>/neural_events.db``, which is the deployment
-       shape in use (``.../<subject>/wonambi/neural_events.db`` beside
-       ``.../<subject>/wonambi/<results dir>/``);
-    3. ``./neural_events.db`` in the current working directory.
+       an existing *directory* becomes a database in that directory (below);
+    2. ``output_dir`` -- a database in the parent of ``output_dir``, which is
+       the deployment shape in use (``.../<subject>/wonambi/<db>`` beside
+       ``.../<subject>/wonambi/<results dir>/``). If ``output_dir`` itself
+       already holds a database this run could mean (``neural_events.db``,
+       or this recording's ``<stem>_neural_events.db``), the target is
+       ambiguous and a ``ValueError`` is raised; that database is never used
+       and nothing is created in the parent. Other recordings' databases
+       inside ``output_dir`` are ignored;
+    3. a database in the current working directory.
+
+    Within a folder the file is, in order: an existing ``neural_events.db``
+    (folders from before 4.7 keep it), unless its stored ``recording_file``
+    names another recording that still exists beside this one, in which
+    case it is that recording's and is skipped (if that file is gone, this
+    recording is taken to be it renamed, and the identity check decides);
+    an existing
+    ``<stem>_neural_events.db``; a new ``<stem>_neural_events.db`` when
+    ``recording`` is given; otherwise ``neural_events.db``. One database per
+    recording: other recordings' ``<other stem>_neural_events.db`` files in
+    the same folder are left alone and this recording gets its own, so
+    several recordings kept flat in one folder each get a database. A folder
+    holding both ``neural_events.db`` and this recording's named database
+    raises :class:`DatabaseFolderConflict`.
 
     Unlike the code this replaces, an unresolvable target **raises**. The old
     behaviour -- log an error, set ``write_db = False`` and carry on -- turned
@@ -797,13 +1017,17 @@ def resolve_db_target(db_path=None, output_dir=None, logger=None):
     Parameters
     ----------
     db_path : str or None, optional
-        Explicit database file, or a directory to place ``neural_events.db``
-        in. Default ``None``.
+        Explicit database file, or a directory to place the database in.
+        Default ``None``.
     output_dir : str or None, optional
         Results directory of the run, used to locate the database when
         ``db_path`` is not given. Default ``None``.
     logger : logging.Logger or None, optional
         Logger for the one-line resolution message. Default ``None``.
+    recording : str, path-like, Dataset or mne.io.Raw, optional
+        The recording the run is for. Names a new database after it
+        (:func:`db_name_for`). ``None`` (default) keeps the pre-4.7 name
+        ``neural_events.db``.
 
     Returns
     -------
@@ -813,10 +1037,14 @@ def resolve_db_target(db_path=None, output_dir=None, logger=None):
 
     Raises
     ------
+    DatabaseFolderConflict
+        If the folder holds both ``neural_events.db`` and this recording's
+        ``<stem>_neural_events.db`` (a ``ValueError``).
     ValueError
-        If ``db_path`` is given but blank, if the resolved path is an existing
-        directory, or if the parent directory does not exist and cannot be
-        created. Every one of these means "a database write was asked for and
+        If ``db_path`` is given but blank, if ``output_dir`` already holds
+        ``neural_events.db`` or this recording's database, if the resolved path is an existing directory, or if the
+        parent directory does not exist and cannot be created. Every one of
+        these means "a database write was asked for and
         no database can be written", which must never be downgraded to a
         no-op.
 
@@ -824,6 +1052,9 @@ def resolve_db_target(db_path=None, output_dir=None, logger=None):
     --------
     >>> resolve_db_target(db_path='/data/sub-01/wonambi/neural_events.db')
     '/data/sub-01/wonambi/neural_events.db'
+    >>> resolve_db_target(output_dir='/data/sub-01/wonambi/results',
+    ...                   recording='/data/sub-01/S01.set')   # doctest: +SKIP
+    '/data/sub-01/wonambi/S01_neural_events.db'
     """
     source = None
     resolved = None
@@ -833,31 +1064,43 @@ def resolve_db_target(db_path=None, output_dir=None, logger=None):
             raise ValueError(
                 "A database write was requested but db_path is an empty "
                 "string. Pass a database file, a directory to create "
-                f"{DEFAULT_DB_NAME} in, or None to resolve one automatically.")
+                f"the database in, or None to resolve one automatically.")
         candidate = os.path.abspath(os.path.expanduser(str(db_path).strip()))
         if os.path.isdir(candidate):
-            resolved = os.path.join(candidate, DEFAULT_DB_NAME)
+            resolved = _db_in_folder(candidate, recording)
             source = 'explicit db_path (directory)'
         else:
             resolved = candidate
             source = 'explicit db_path'
     elif output_dir is not None and str(output_dir).strip():
         out = os.path.abspath(os.path.expanduser(str(output_dir).strip()))
-        inside = os.path.join(out, DEFAULT_DB_NAME)
-        resolved = os.path.join(os.path.dirname(out) or out, DEFAULT_DB_NAME)
-        source = 'sibling of the output directory'
-        # The rule is fixed, never "whichever file happens to exist": two
-        # invocations of one command must resolve to one database. When a
-        # second candidate exists inside the output directory the situation is
-        # genuinely ambiguous, so refuse rather than pick.
-        if os.path.isfile(inside) and os.path.abspath(inside) != resolved:
+        parent = os.path.dirname(out) or out
+        # The rule is fixed, never "whichever file happens to exist": the
+        # database is the sibling (in the parent of the output directory), so
+        # two invocations of one command resolve to one database. A database
+        # INSIDE the output directory that this run could mean --
+        # neural_events.db, or this recording's <stem>_neural_events.db --
+        # makes the target ambiguous, so it is refused before the sibling is
+        # resolved rather than silently ignored. Other recordings' databases
+        # inside it are not this run's and do not block it.
+        stem = _recording_stem(recording)
+        candidates = {DEFAULT_DB_NAME}
+        if stem:
+            candidates.add(stem + DB_NAME_SUFFIX)
+        inside = sorted(
+            f for f in (os.listdir(out) if os.path.isdir(out) else [])
+            if f in candidates and os.path.isfile(os.path.join(out, f)))
+        if inside:
             raise ValueError(
-                f"Two candidate databases for output_dir {out!r}: "
-                f"{inside!r} (inside it) and {resolved!r} (its sibling, which "
-                f"is the rule). Refusing to guess which one this run belongs "
-                f"to -- pass db_path explicitly.")
+                f"Output directory {out!r} already holds a database "
+                f"({', '.join(inside)}), but the rule puts the database in "
+                f"its parent {parent!r}. Refusing to guess which one this run "
+                f"belongs to -- pass db_path explicitly, or move the database "
+                f"to the parent folder.")
+        resolved = _db_in_folder(parent, recording)
+        source = 'sibling of the output directory'
     else:
-        resolved = os.path.abspath(os.path.join(os.getcwd(), DEFAULT_DB_NAME))
+        resolved = os.path.abspath(_db_in_folder(os.getcwd(), recording))
         source = 'current working directory'
 
     if os.path.isdir(resolved):
@@ -880,6 +1123,375 @@ def resolve_db_target(db_path=None, output_dir=None, logger=None):
     if logger is not None:
         logger.info(f"Database target resolved to {resolved} ({source})")
     return resolved
+
+
+#: ``db_meta`` keys holding the identity of the recording a database was
+#: built from. Stamped by detection (:func:`stamp_recording_identity`), read
+#: by :func:`check_recording_identity`.
+RECORDING_IDENTITY_KEYS = ('recording_file', 'recording_n_samples',
+                           'recording_s_freq', 'recording_start_time')
+
+#: Identity keys whose mismatch means "another recording" (fatal for a write).
+#: A different file name or start time alone is a renamed or re-exported
+#: file and only warrants a warning.
+_FATAL_IDENTITY_KEYS = ('recording_n_samples', 'recording_s_freq')
+
+
+class RecordingIdentityError(ValueError):
+    """The database was built from a recording of another length or rate.
+
+    Attributes
+    ----------
+    mismatches : list of dict
+        As returned by :func:`check_recording_identity`.
+    """
+
+    def __init__(self, message, mismatches):
+        super().__init__(message)
+        self.mismatches = list(mismatches)
+
+
+def recording_identity(recording):
+    """Identity values of a recording, as stored in ``db_meta``.
+
+    Parameters
+    ----------
+    recording : Dataset, LargeDataset, mne.io.Raw or dict
+        A Wonambi ``Dataset`` / :class:`turtlewave_hdEEG.LargeDataset`
+        (``filename`` and ``header['n_samples' | 's_freq' | 'start_time']``),
+        an MNE ``Raw`` (``filenames[0]``, ``n_times``, ``info['sfreq']``,
+        ``info['meas_date']``), or a dict already keyed by
+        :data:`RECORDING_IDENTITY_KEYS` (returned normalised).
+
+    Returns
+    -------
+    dict
+        ``{'recording_file': str or None,      # base name, e.g. 'S01.set'
+        'recording_n_samples': int or None,
+        'recording_s_freq': float or None,
+        'recording_start_time': str or None}``  -- ISO 8601; ``None`` when
+        unknown or when it is EEGLAB's ``2000-01-01`` placeholder
+        (``wonambi.ioeeg.utils.DEFAULT_DATETIME``), which says nothing.
+    """
+    if isinstance(recording, dict):
+        raw = {k: recording.get(k) for k in RECORDING_IDENTITY_KEYS}
+    else:
+        header = getattr(recording, 'header', None)
+        n = s_freq = start = None
+        if isinstance(header, dict):
+            n, s_freq, start = (header.get('n_samples'), header.get('s_freq'),
+                                header.get('start_time'))
+        elif hasattr(recording, 'n_times'):              # mne.io.Raw
+            info = getattr(recording, 'info', None) or {}
+            n, s_freq, start = (recording.n_times, info.get('sfreq'),
+                                info.get('meas_date'))
+        path = _recording_path(recording)
+        raw = {'recording_file': path, 'recording_n_samples': n,
+               'recording_s_freq': s_freq, 'recording_start_time': start}
+
+    out = dict.fromkeys(RECORDING_IDENTITY_KEYS)
+    f = raw.get('recording_file')
+    if f not in (None, ''):
+        out['recording_file'] = os.path.basename(str(f).rstrip('/\\'))
+    try:
+        if raw.get('recording_n_samples') not in (None, ''):
+            out['recording_n_samples'] = int(float(raw['recording_n_samples']))
+    except (TypeError, ValueError):
+        pass
+    try:
+        if raw.get('recording_s_freq') not in (None, ''):
+            out['recording_s_freq'] = float(raw['recording_s_freq'])
+    except (TypeError, ValueError):
+        pass
+    out['recording_start_time'] = _identity_start_text(
+        raw.get('recording_start_time'))
+    return out
+
+
+def _identity_start_text(value):
+    """ISO text of a start time; ``None`` for absent or the EEGLAB placeholder."""
+    if value in (None, ''):
+        return None
+    try:
+        from wonambi.ioeeg.utils import DEFAULT_DATETIME
+    except Exception:          # pragma: no cover - wonambi is a hard dependency
+        DEFAULT_DATETIME = datetime.datetime(2000, 1, 1)
+    if isinstance(value, datetime.datetime):
+        if value.replace(tzinfo=None) == DEFAULT_DATETIME:
+            return None
+        return value.isoformat()
+    text = str(value)
+    if text.startswith(DEFAULT_DATETIME.isoformat()):
+        return None
+    return text
+
+
+def stored_recording_identity(conn):
+    """The recording identity stamped in ``db_meta``, or ``None``.
+
+    Read-only: safe on a connection a GUI opened for reading, and on a
+    database with no ``db_meta`` table.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+
+    Returns
+    -------
+    dict or None
+        Same shape as :func:`recording_identity`, or ``None`` when the
+        database carries no identity (written before 4.7, or never by
+        detection).
+    """
+    stored = {k: get_db_meta(conn, k) for k in RECORDING_IDENTITY_KEYS}
+    if all(v is None for v in stored.values()):
+        return None
+    return recording_identity(stored)
+
+
+def check_recording_identity(conn, recording):
+    """Compare a recording with the identity stamped in the database.
+
+    Read-only, so the GUIs may call it on any connection. Keys missing on
+    either side are not compared.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+    recording : Dataset, LargeDataset, mne.io.Raw or dict
+        Anything :func:`recording_identity` accepts.
+
+    Returns
+    -------
+    list of dict
+        One dict per differing key, empty when everything compared matches
+        or the database has no identity (use
+        :func:`stored_recording_identity` to tell those apart)::
+
+            {'key': 'recording_n_samples',   # a RECORDING_IDENTITY_KEYS name
+             'stored': 14155500,             # value in the database
+             'current': 14155501,            # value of `recording`
+             'fatal': True}                  # n_samples / s_freq differ
+
+        ``fatal`` is True for ``recording_n_samples`` and
+        ``recording_s_freq`` (another recording: never write into it, unload
+        it), False for ``recording_file`` and ``recording_start_time`` (a
+        renamed or re-exported file).
+    """
+    stored = stored_recording_identity(conn)
+    if stored is None:
+        return []
+    current = recording_identity(recording)
+    out = []
+    for key in RECORDING_IDENTITY_KEYS:
+        a, b = stored[key], current[key]
+        if a is None or b is None:
+            continue
+        if key == 'recording_s_freq':
+            same = abs(a - b) <= 1e-6 * max(abs(a), abs(b), 1.0)
+        else:
+            same = a == b
+        if not same:
+            out.append({'key': key, 'stored': a, 'current': b,
+                        'fatal': key in _FATAL_IDENTITY_KEYS})
+    return out
+
+
+def stamp_recording_identity(conn, recording):
+    """Write the recording's identity keys that the database lacks.
+
+    Never overwrites a stored key; call :func:`check_recording_identity`
+    first. Detection only -- the GUIs never stamp.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open write connection. Commits.
+    recording : Dataset, LargeDataset, mne.io.Raw or dict
+
+    Returns
+    -------
+    list of str
+        The keys written.
+    """
+    ensure_db_meta_schema(conn)
+    current = recording_identity(recording)
+    written = []
+    for key in RECORDING_IDENTITY_KEYS:
+        if current[key] is not None and get_db_meta(conn, key) is None:
+            set_db_meta(conn, key, current[key])
+            written.append(key)
+    return written
+
+
+def enforce_recording_identity(conn, recording, db_path=None, logger=None,
+                               stamp=True):
+    """Refuse a write into another recording's database; stamp a new one.
+
+    Called by every detector after the subject guard and before the first
+    row is written. A different length or sampling rate raises; a different
+    file name or start time only warns (a renamed file). Absent keys are
+    then stamped.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open write connection.
+    recording : Dataset, LargeDataset, mne.io.Raw or dict
+    db_path : str or None, optional
+        For the messages.
+    logger : logging.Logger or None, optional
+    stamp : bool, optional
+        Write the absent identity keys afterwards. Default True; False makes
+        this a pure check (PAC, which reads events detection wrote).
+
+    Returns
+    -------
+    list of dict
+        The non-fatal mismatches (see :func:`check_recording_identity`).
+
+    Raises
+    ------
+    RecordingIdentityError
+        On an ``n_samples`` or ``s_freq`` mismatch. Nothing is written.
+    """
+    mism = check_recording_identity(conn, recording)
+    where = db_path or 'this database'
+    fatal = [m for m in mism if m['fatal']]
+    if fatal:
+        stored = stored_recording_identity(conn) or {}
+        cur = recording_identity(recording)
+        raise RecordingIdentityError(
+            f"{where} was built from {stored.get('recording_file')} "
+            f"({stored.get('recording_n_samples')} samples at "
+            f"{stored.get('recording_s_freq')} Hz); this recording is "
+            f"{cur.get('recording_file')} ({cur.get('recording_n_samples')} "
+            f"samples at {cur.get('recording_s_freq')} Hz). Its events cannot "
+            f"be added to that database. Choose the output folder that "
+            f"belongs to this recording.", mism)
+    if mism and logger is not None:
+        logger.warning(
+            "%s was built from a recording with %s; this recording has %s. "
+            "Length and sampling rate match, so it is treated as the same "
+            "recording.", where,
+            ", ".join(f"{m['key']}={m['stored']}" for m in mism),
+            ", ".join(f"{m['key']}={m['current']}" for m in mism))
+    if stamp:
+        stamp_recording_identity(conn, recording)
+    return mism
+
+
+class DatabaseInUseError(PermissionError):
+    """Another program holds the database (raised by
+    :func:`rename_db_to_recording`). A ``PermissionError`` raised by the file
+    system itself is NOT this class."""
+
+
+#: SQLite files that travel with a database.
+_DB_SIDECAR_SUFFIXES = ('-journal', '-wal', '-shm')
+
+
+def rename_db_to_recording(db_path, recording):
+    """Rename a database to ``<stem>_neural_events.db`` beside it.
+
+    Moves the ``-journal``, ``-wal`` and ``-shm`` files with it.
+
+    **Close every GUI and script that has the database open first.** This
+    function cannot detect every open connection. It refuses when the
+    database is locked (a write in progress) and when ``-wal``/``-shm``
+    files outlive its own probe connection (a WAL database another program
+    holds open), but an idle connection to a database in DELETE (the
+    default), TRUNCATE or PERSIST journal mode leaves no trace: the rename
+    then succeeds and that program's next write fails (SQLite reports
+    "attempt to write a readonly database"); it has to reopen the database
+    under its new name. A ``-journal`` file is moved, not taken as a sign of another
+    connection: TRUNCATE and PERSIST keep it between transactions.
+
+    Parameters
+    ----------
+    db_path : str
+        The database to rename.
+    recording : str, path-like, Dataset or mne.io.Raw
+        The recording it belongs to; only its file name is used.
+
+    Returns
+    -------
+    dict
+        ``{'old': str, 'new': str, 'moved': list of str (sidecar base names
+        moved), 'skipped': bool}``. ``skipped`` is True, and nothing is
+        moved, when the database already has the target name.
+
+    Raises
+    ------
+    FileNotFoundError
+        ``db_path`` does not exist.
+    IsADirectoryError
+        ``db_path`` is a folder.
+    FileExistsError
+        The target name already exists in the folder.
+    ValueError
+        No database name can be made from ``recording`` (empty, or a name
+        starting with a dot such as ``'.set'``), or the database's stored
+        ``recording_file`` names a recording with another stem.
+    DatabaseInUseError
+        (a ``PermissionError``) The database is locked, or its
+        ``-wal``/``-shm`` files outlived this function's own connection.
+    sqlite3.DatabaseError
+        ``db_path`` is not a SQLite database (an empty file included).
+    OSError
+        The file system refused a move. If it refused the database itself,
+        nothing moved; if it refused a sidecar, the database is under its new
+        name and that sidecar under the old one (after the clean close above a
+        leftover ``-journal`` holds no pending transaction).
+    """
+    db_path = os.path.abspath(str(db_path))
+    if os.path.isdir(db_path):
+        raise IsADirectoryError(f"{db_path} is a folder, not a database file.")
+    if not os.path.isfile(db_path):
+        raise FileNotFoundError(f"No such file: {db_path}")
+    new = os.path.join(os.path.dirname(db_path), db_name_for(recording))
+    if os.path.getsize(db_path) == 0:
+        # SQLite would open an empty file as a new, empty database.
+        raise sqlite3.DatabaseError(f"{db_path} is empty, not a database.")
+    if os.path.abspath(new) == db_path:
+        return {'old': db_path, 'new': new, 'moved': [], 'skipped': True}
+    if os.path.exists(new):
+        raise FileExistsError(
+            f"{os.path.basename(new)} already exists in this folder. Nothing "
+            f"was renamed.")
+    locked = DatabaseInUseError(
+        "The database is open in another program (a GUI or a running "
+        "detection). Close it and try again.")
+    conn = sqlite3.connect(db_path, timeout=0)
+    try:
+        # Reads the header: raises sqlite3.DatabaseError on a non-database.
+        conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+        stored = get_db_meta(conn, 'recording_file')
+        if (stored is not None and os.path.splitext(stored)[0]
+                != _recording_stem(recording)):
+            raise ValueError(
+                f"This database was built from {stored}, not "
+                f"{os.path.basename(_recording_path(recording))}. Nothing was "
+                f"renamed.")
+        try:
+            conn.execute('BEGIN EXCLUSIVE')
+            conn.rollback()
+        except sqlite3.OperationalError as e:
+            raise locked from e
+    finally:
+        conn.close()
+    # Closing the last connection to a WAL database checkpoints it and
+    # removes -wal/-shm, so if they survive our probe another program holds
+    # the database open (an idle WAL reader that BEGIN EXCLUSIVE cannot see).
+    if any(os.path.exists(db_path + suf) for suf in ('-wal', '-shm')):
+        raise locked
+    os.rename(db_path, new)
+    moved = []
+    for suf in _DB_SIDECAR_SUFFIXES:
+        if os.path.exists(db_path + suf):
+            os.rename(db_path + suf, new + suf)
+            moved.append(os.path.basename(new + suf))
+    return {'old': db_path, 'new': new, 'moved': moved, 'skipped': False}
 
 
 #: Subject-bearing tables consulted by :func:`assert_single_subject`.
@@ -1462,6 +2074,100 @@ def ensure_pac_schema(conn):
     conn.commit()
 
 
+def scoring_hash(source):
+    """SHA-1 of the scoring content that drives the density denominator.
+
+    Stored in ``analysed_time.annotation_hash`` and
+    ``detection_runs.annotation_hash`` so a re-scored XML is visible: the
+    density denominator and the events of a run must come from one scoring.
+
+    The hash covers only what the denominator depends on, for ONE rater:
+
+    * every epoch as ``(start, end, stage, quality)``, sorted;
+    * every event of a rejection type
+      (:data:`turtlewave_hdEEG.utils.KNOWN_REJECT_TYPES`) as
+      ``(type, name, start, end, chan)``, sorted.
+
+    XML formatting, the rater's ``created``/``modified`` stamps, cycle
+    markers, bookmarks, other raters and detector events (spindles, slow
+    waves written back into the file) do not change it, so a Wonambi
+    ``save()`` or ``clear_cycles()`` is not mistaken for a re-score. Reject
+    events under a custom name outside ``KNOWN_REJECT_TYPES`` are not
+    covered.
+
+    Parameters
+    ----------
+    source : Annotations, CustomAnnotations, str or None
+        An annotations object (its current rater, as the detector used it) or
+        an XML path (its first rater, which is what Wonambi opens as
+        current).
+
+    Returns
+    -------
+    str or None
+        40-character hex digest; ``None`` when nothing can be read.
+    """
+    import hashlib
+    import json as _json
+    import xml.etree.ElementTree as ET
+    from .utils import KNOWN_REJECT_TYPES
+
+    if source is None:
+        return None
+    rater = None
+    if not isinstance(source, (str, os.PathLike)):
+        try:
+            rater = source.rater
+        except Exception:
+            rater = None
+        if rater is None or not hasattr(rater, 'find'):
+            rater = None
+            source = (getattr(source, 'xml_file', None)
+                      or getattr(source, 'annot_file', None))
+            if source is None:
+                return None
+    if rater is None:
+        try:
+            rater = ET.parse(str(source)).getroot().find('rater')
+        except (OSError, ET.ParseError):
+            return None
+        if rater is None:
+            return None
+
+    def _txt(el, tag):
+        child = el.find(tag)
+        return '' if child is None or child.text is None else child.text.strip()
+
+    def _num(text):
+        try:
+            return repr(round(float(text), 6))
+        except ValueError:
+            return text
+
+    epochs = []
+    stages = rater.find('stages')
+    if stages is not None:
+        for ep in stages.iter('epoch'):
+            epochs.append((_num(_txt(ep, 'epoch_start')),
+                           _num(_txt(ep, 'epoch_end')),
+                           _txt(ep, 'stage'), _txt(ep, 'quality')))
+    events = []
+    ev_root = rater.find('events')
+    if ev_root is not None:
+        for et in ev_root.iter('event_type'):
+            etype = et.get('type')
+            if etype not in KNOWN_REJECT_TYPES:
+                continue
+            for ev in et.iter('event'):
+                events.append((etype, _txt(ev, 'event_name'),
+                               _num(_txt(ev, 'event_start')),
+                               _num(_txt(ev, 'event_end')),
+                               _txt(ev, 'event_chan')))
+    payload = _json.dumps({'epochs': sorted(epochs), 'events': sorted(events)},
+                          separators=(',', ':'))
+    return hashlib.sha1(payload.encode('utf-8')).hexdigest()
+
+
 def ensure_analysed_time_schema(conn, logger=None):
     """Create the ``analysed_time`` table if absent, and migrate a pre-4.4 one.
 
@@ -1519,6 +2225,7 @@ def ensure_analysed_time_schema(conn, logger=None):
         annotation_file TEXT,
         turtlewave_version TEXT,
         processing_timestamp TEXT,
+        annotation_hash TEXT,             -- scoring_hash of the scoring (4.7)
 
         PRIMARY KEY (subject, stage, reject_types)
     )''')
@@ -1612,6 +2319,14 @@ def ensure_analysed_time_schema(conn, logger=None):
         for src in had_views:
             ensure_density_view(conn, source=src)
 
+    # 4.7: which scoring the denominator came from. Additive; older rows
+    # stay NULL and are never compared.
+    if 'annotation_hash' not in _table_columns(conn, 'analysed_time'):
+        conn.execute("ALTER TABLE analysed_time ADD COLUMN annotation_hash TEXT")
+        if logger is not None:
+            logger.info("Migrated analysed_time table: added column "
+                        "annotation_hash")
+
     conn.execute('CREATE INDEX IF NOT EXISTS idx_analysed_time_subject '
                  'ON analysed_time(subject)')
 
@@ -1646,7 +2361,7 @@ def record_analysed_time(conn, subject, stage, analysed_seconds,
                          artefact_seconds_excluded=None, reject_artifacts=None,
                          reject_arousals=None, epoch_length=30,
                          source='detection', annotation_file=None,
-                         reject_types=None):
+                         reject_types=None, annotation_hash=None):
     """Insert-or-replace one ``analysed_time`` row (one stage).
 
     Parameters
@@ -1679,6 +2394,8 @@ def record_analysed_time(conn, subject, stage, analysed_seconds,
         key, stored as :func:`turtlewave_hdEEG.utils.reject_key`. ``None`` with
         both booleans ``None`` resolves to
         :data:`turtlewave_hdEEG.utils.DEFAULT_REJECT_TYPES`. Default ``None``.
+    annotation_hash : str or None, optional
+        :func:`scoring_hash` of the scoring. Default ``None``.
 
     Returns
     -------
@@ -1698,8 +2415,9 @@ def record_analysed_time(conn, subject, stage, analysed_seconds,
     INSERT OR REPLACE INTO analysed_time
         (subject, stage, reject_types, reject_artifacts, reject_arousals,
          analysed_seconds, artefact_seconds_excluded, epoch_length, source,
-         annotation_file, turtlewave_version, processing_timestamp)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         annotation_file, turtlewave_version, processing_timestamp,
+         annotation_hash)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ''', (
         str(normalize_subject(subject)), str(stage), reject_key(resolved),
         1 if 'Artefact' in resolved else 0, 1 if 'Arousal' in resolved else 0,
@@ -1709,6 +2427,7 @@ def record_analysed_time(conn, subject, stage, analysed_seconds,
         source, annotation_file,
         provenance()['turtlewave_version'],
         datetime.datetime.now().isoformat(),
+        annotation_hash,
     ))
 
 
@@ -1808,6 +2527,27 @@ def store_analysed_time(conn, subject, annotations, dataset, stages,
 
     written = {}
     ensure_analysed_time_schema(conn, logger=logger)
+
+    # A re-scored XML replaces the denominator rows of this key, but the
+    # events of channels detected under the old scoring stay. Say so.
+    from .utils import normalize_subject, reject_key
+    ann_hash = scoring_hash(annotations if annotations is not None
+                            else annotation_file)
+    if ann_hash is not None:
+        old = {r[0] for r in conn.execute(
+            "SELECT DISTINCT annotation_hash FROM analysed_time WHERE "
+            "subject = ? AND reject_types = ? AND annotation_hash IS NOT NULL",
+            (str(normalize_subject(subject)), reject_key(resolved)))}
+        if old - {ann_hash}:
+            (logger or logging.getLogger('turtlewave_hdEEG.dbwrite')).warning(
+                "The scoring file %s changed since earlier runs on subject "
+                "'%s' (its staging or rejection events differ from the ones "
+                "their density denominator was computed from). The "
+                "denominator is replaced with this scoring's. Events other "
+                "methods or channels detected under the old scoring stay, and "
+                "their densities mix two scorings (density column "
+                "scoring_changed). %s", annotation_file, subject,
+                SCORING_CHANGED_ADVICE)
     # All-or-nothing: a partial denominator is worse than none, because a
     # stage whose row was written before the failure looks complete on read.
     # A plain `return {}` would leave those rows pending in the connection's
@@ -1825,7 +2565,7 @@ def store_analysed_time(conn, subject, annotations, dataset, stages,
                 artefact_seconds_excluded=artefact_sec,
                 reject_types=list(resolved),
                 epoch_length=epoch_length, source=source,
-                annotation_file=annotation_file)
+                annotation_file=annotation_file, annotation_hash=ann_hash)
             written[stg] = clean_sec
     except Exception as e:
         try:
@@ -2821,7 +3561,8 @@ def ensure_direct_write_schema(conn, logger=None):
         numpy_version TEXT,
         git_sha TEXT,
         timestamp TEXT,
-        interpolated_channels TEXT -- JSON list; NULL = run predates 4.5
+        interpolated_channels TEXT, -- JSON list; NULL = run predates 4.5
+        annotation_hash TEXT       -- scoring_hash of the scoring; NULL pre-4.7
     )''')
 
     # (2a) detection_runs.subject: added so a run is attributable to a
@@ -2851,6 +3592,13 @@ def ensure_direct_write_schema(conn, logger=None):
         if logger is not None:
             logger.info("Migrated detection_runs table: added column "
                         "interpolated_channels")
+    # (2a4) detection_runs.annotation_hash: the scoring the run used, so
+    # density can tell when its events and the denominator disagree.
+    if dr_cols and 'annotation_hash' not in dr_cols:
+        cur.execute("ALTER TABLE detection_runs ADD COLUMN annotation_hash TEXT")
+        if logger is not None:
+            logger.info("Migrated detection_runs table: added column "
+                        "annotation_hash")
     if dr_cols:
         conn.execute('''
         UPDATE detection_runs SET reject_types = CASE
@@ -3251,13 +3999,22 @@ REVIEW_COLUMNS = (
     'uuid', 'reviewer', 'run_id', 'subject', 'event_type', 'channel',
     'start_time', 'method', 'freq_lower', 'freq_upper',
     'decision', 'reason', 'comment', 'reviewed_at', 'turtlewave_version',
+    'sample_id', 'blind',
 )
 
-# Columns added after event_reviews first existed (pre-release 4.6 tables),
-# with their types, for the additive ALTER in ensure_event_reviews_schema.
+# Columns added after event_reviews first existed (pre-release 4.6 tables;
+# sample_id and blind in 4.7), with their types, for the additive ALTER in
+# ensure_event_reviews_schema.
 _REVIEW_ADDED_COLUMNS = (
     ('method', 'TEXT'), ('freq_lower', 'REAL'), ('freq_upper', 'REAL'),
+    ('sample_id', 'TEXT'), ('blind', 'INTEGER'),
 )
+
+#: ``db_meta`` key: when ``event_reviews`` gained ``sample_id`` and ``blind``
+#: (ISO 8601 with UTC offset). A decision with NULL ``sample_id`` reviewed
+#: before this time is a legacy row whose context was never recorded; one
+#: reviewed after it was made outside sample mode.
+REVIEW_CONTEXT_SINCE_KEY = 'review_context_since'
 
 
 def _sql_in_list(values):
@@ -3320,6 +4077,12 @@ def ensure_event_reviews_schema(conn, logger=None):
     if existed:
         _rebuild_event_reviews_if_stale(conn, logger=logger)
     conn.execute(_event_reviews_ddl('event_reviews'))
+    if not existed or 'sample_id' not in cols:
+        # From now on a decision's sample context is recorded. Only the
+        # first time: a later call must not move the boundary.
+        ensure_db_meta_schema(conn)
+        if get_db_meta(conn, REVIEW_CONTEXT_SINCE_KEY) is None:
+            set_db_meta(conn, REVIEW_CONTEXT_SINCE_KEY, _reviewed_at_now())
     present = _table_columns(conn, 'event_reviews')
     added = []
     for col, col_type in _REVIEW_ADDED_COLUMNS:
@@ -3394,6 +4157,8 @@ def _event_reviews_ddl(name):
         comment TEXT,
         reviewed_at TEXT,            -- ISO 8601 with UTC offset
         turtlewave_version TEXT,
+        sample_id TEXT,              -- review sample decided in; NULL = not
+        blind INTEGER,               -- 1 others' decisions hidden, 0 shown
         PRIMARY KEY (uuid, reviewer)
     )'''
 
@@ -3531,7 +4296,8 @@ def store_event_review(conn, uuid, decision, reviewer, reason=None,
                        comment=None, event_type=None, channel=None,
                        start_time=None, run_id=None, subject=None,
                        reviewed_at=None, commit=True, method=None,
-                       freq_lower=None, freq_upper=None):
+                       freq_lower=None, freq_upper=None, sample_id=None,
+                       blind=None):
     """Store one reviewer's decision on one event.
 
     Writes with ``INSERT OR REPLACE`` on ``(uuid, reviewer)``: a reviewer who
@@ -3571,6 +4337,13 @@ def store_event_review(conn, uuid, decision, reviewer, reason=None,
         The event's own detecting method (``events.method``, never a run's
         joined method set) and band, copied from ``events`` when not given.
         :func:`rematch_orphaned_reviews` matches only on these.
+    sample_id : str or None, optional
+        The review sample the decision was made in (sample mode, event in
+        the sample). ``None`` (default) for a decision made while browsing;
+        such a decision does not count toward a sample's precision.
+    blind : bool or None, optional
+        True when other reviewers' decisions were hidden, False when shown.
+        Stored as 1/0; ``None`` (default) stores NULL (not recorded).
 
     Returns
     -------
@@ -3651,6 +4424,8 @@ def store_event_review(conn, uuid, decision, reviewer, reason=None,
         'decision': decision, 'reason': reason, 'comment': comment,
         'reviewed_at': reviewed_at or _reviewed_at_now(),
         'turtlewave_version': provenance()['turtlewave_version'],
+        'sample_id': None if sample_id is None else str(sample_id),
+        'blind': None if blind is None else int(bool(blind)),
     }
     conn.execute(
         f"INSERT OR REPLACE INTO event_reviews ({', '.join(REVIEW_COLUMNS)}) "
@@ -3760,7 +4535,12 @@ def read_event_reviews(db, uuid=None, reviewer=None, decision=None,
         if not include_orphaned:
             where.append(f"NOT {orphan_sql}")
         clause = (" WHERE " + " AND ".join(where)) if where else ""
-        sql = (f"SELECT {', '.join('r.' + c for c in REVIEW_COLUMNS)}, "
+        # A database a read-only GUI opened may predate a column; read it
+        # as NULL rather than fail.
+        have = _table_columns(conn, 'event_reviews')
+        cols_sql = ', '.join(f"r.{c}" if c in have else f"NULL AS {c}"
+                             for c in REVIEW_COLUMNS)
+        sql = (f"SELECT {cols_sql}, "
                f"{orphan_sql} AS orphaned FROM event_reviews r{clause} "
                f"ORDER BY r.channel, r.start_time, r.reviewer")
         df = pd.read_sql_query(sql, conn, params=params)
@@ -4181,7 +4961,8 @@ def carry_over_reviews(conn, event_type, channels, tolerance_s=0.1,
 def record_run(conn, run_id, event_type, method, citation, params_json,
                ref_chan, polar, stages, reject_artifacts=None,
                reject_arousals=None, subject=None, reject_types=None,
-               interpolated_channels=None):
+               interpolated_channels=None, annotation_file=None,
+               annotations=None):
     """Write one ``detection_runs`` provenance row for an invocation.
 
     Parameters
@@ -4220,6 +5001,13 @@ def record_run(conn, run_id, event_type, method, citation, params_json,
         (:func:`turtlewave_hdEEG.utils.interpolated_channels`). Stored as a
         JSON list, ``'[]'`` when there are none. ``None`` (default) stores
         NULL, meaning "not checked", which is how pre-4.5 rows read.
+    annotation_file : str or None, optional
+        Scoring file of the run, used for ``annotation_hash`` when
+        ``annotations`` is not given. Default ``None``.
+    annotations : Annotations or None, optional
+        The scoring object the run used; its :func:`scoring_hash` (current
+        rater) is stored in ``annotation_hash``. Default ``None``; with
+        neither given the column is NULL.
     """
     import json
     from .utils import reject_key, resolve_reject_types
@@ -4231,8 +5019,8 @@ def record_run(conn, run_id, event_type, method, citation, params_json,
         (run_id, subject, event_type, method, citation, params_json, ref_chan,
          polar, stages, reject_types, reject_artifacts, reject_arousals,
          turtlewave_version, wonambi_version, numpy_version, git_sha, timestamp,
-         interpolated_channels)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         interpolated_channels, annotation_hash)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ''', (
         run_id, (None if subject is None else str(subject)),
         event_type, method, citation, params_json,
@@ -4242,6 +5030,8 @@ def record_run(conn, run_id, event_type, method, citation, params_json,
         prov['numpy_version'], git_sha(), datetime.datetime.now().isoformat(),
         (None if interpolated_channels is None
          else json.dumps([str(c) for c in interpolated_channels])),
+        scoring_hash(annotations if annotations is not None
+                     else annotation_file),
     ))
     conn.commit()
 
@@ -4949,7 +5739,8 @@ def write_channel_events(conn, run_id, event_type, channel, method,
                          freq_lower, freq_upper, stage_key, events, batched,
                          recording_start_time, n_fft_sec, logger=None,
                          replace=False, replace_methods=None,
-                         thresholds=None, carry_reviews=True):
+                         thresholds=None, carry_reviews=True,
+                         review_counts=None):
     """Write one channel's events + status in a single transaction.
 
     Opens an explicit transaction, ``INSERT OR REPLACE`` s every event row
@@ -5037,6 +5828,11 @@ def write_channel_events(conn, run_id, event_type, channel, method,
         transaction. Default True; False leaves them orphaned for a later
         :func:`rematch_orphaned_reviews`. Ignored unless ``replace`` is True.
         A failure there is logged, never raised.
+    review_counts : dict or None, optional
+        When given, the carry-over counts of this channel are added to it:
+        keys ``'carried'``, ``'unmatched'``, ``'near_miss'`` (see
+        :func:`carry_over_reviews`), and the channel is appended to
+        ``'failed_channels'`` when the carry-over failed. Default ``None``.
 
     Returns
     -------
@@ -5151,7 +5947,15 @@ def write_channel_events(conn, run_id, event_type, channel, method,
         # After the commit, never inside it: a failure here must not undo
         # the channel's events (carry_over_reviews rolls back only its own
         # updates and does not raise).
-        carry_over_reviews(conn, event_type, [channel], logger=logger)
+        counts = carry_over_reviews(conn, event_type, [channel],
+                                    logger=logger)
+        if review_counts is not None:
+            if counts is None:
+                review_counts.setdefault('failed_channels', []).append(
+                    str(channel))
+            else:
+                for key, val in counts.items():
+                    review_counts[key] = review_counts.get(key, 0) + val
     return len(events)
 
 
@@ -6576,6 +7380,219 @@ def assert_stage_format_compatible(conn, event_type, methods, freq_lower,
         f"db_meta.{STAGE_FORMAT_KEY}='{STAGE_FORMAT_JOINT}', and is a "
         f"near-no-op on a database whose rows already carry that token. "
         f"{how_to_proceed}")
+
+
+#: Closing sentence of every "scoring changed" message (detection refusal,
+#: store_analysed_time and density warnings). Message spec 4.7.0, section 3.
+SCORING_CHANGED_ADVICE = (
+    "To fix this, re-detect the affected channels with "
+    "replace_channels=<those channels> (or run examples/rerun_detection.py "
+    "from the source repository); their old events are replaced and review "
+    "decisions carry over to matching new events.")
+
+
+class ScoringChangedError(ValueError):
+    """Channels already hold events detected under a different scoring.
+
+    Raised by :func:`assert_scoring_unchanged` before a detection run writes
+    anything. Re-detecting those channels without replacing them would keep
+    the old rows the new scoring no longer finds (events in a newly rejected
+    window, or in a re-staged epoch) beside the new ones, and the density
+    numerator would then count both scorings.
+
+    Attributes
+    ----------
+    event_type : str
+        Event type of the refused scope.
+    method : str
+        Method label(s) of the refused scope (``'_'``-joined for a
+        multi-method run).
+    channels : list of str
+        Channels to re-run with ``replace_channels``, sorted.
+    db_path : str or None
+        The database.
+    """
+
+    def __init__(self, message, event_type, method, channels, db_path):
+        super().__init__(message)
+        self.event_type = event_type
+        self.method = method
+        self.channels = list(channels)
+        self.db_path = db_path
+
+
+def stale_scoring_channels(conn, event_type, methods, freq_lower, freq_upper,
+                           stages, annotations=None, annotation_file=None,
+                           reject_types=None, channels=None):
+    """Channels holding events of a scope detected under another scoring.
+
+    Read-only: safe on a GUI thread before a run starts, and on a database
+    opened read-only. A channel is listed when the database holds events of
+    ``event_type``, one of ``methods`` (any spelling), the band and the stage
+    scope on it, whose run's ``annotation_hash`` differs from the
+    :func:`scoring_hash` of the scoring given. A NULL stored hash (a run from
+    before 4.7) is never compared.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open connection.
+    event_type : str
+        ``'spindle'``, ``'slow_wave'`` or ``'k_complex'``.
+    methods : str or sequence of str
+        Per-event method(s) as stored in ``events.method``, e.g.
+        ``'Moelle2011'`` or ``['Moelle2011', 'Wamsley2012']``. Not the
+        ``'_'``-joined run label.
+    freq_lower, freq_upper : float or None
+        Band. Matched NULL-safe.
+    stages : str or sequence of str or None
+        The run's stage list or its joined token; ``None`` or empty is the
+        unscoped token ``'all'``.
+    annotations : Annotations or None, optional
+        The scoring to compare with (its current rater).
+    annotation_file : str or None, optional
+        Scoring XML, used when ``annotations`` is ``None``.
+    reject_types : iterable of str or None, optional
+        The run's resolved reject set. ``None`` (default) matches runs under
+        any reject set.
+    channels : sequence of str or None, optional
+        Only these channels. ``None`` (default) checks every channel, which
+        also lists stale channels outside a planned run.
+
+    Returns
+    -------
+    list of str
+        Sorted channel names; empty when nothing is stale, when the scoring
+        cannot be read, or when the database predates the hash columns.
+    """
+    current = scoring_hash(annotations if annotations is not None
+                           else annotation_file)
+    if current is None:
+        return []
+    if 'annotation_hash' not in (_table_columns(conn, 'detection_runs') or ()) \
+            or 'run_id' not in (_table_columns(conn, 'events') or ()):
+        return []
+
+    def _as_list(value):
+        if value is None:
+            return []
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return [str(v) for v in value]
+        return [str(value)]
+
+    method_list = [m for m in _as_list(methods) if m.strip()]
+    if not method_list:
+        return []
+    token = join_stage_token(stages) if stages else ''
+    token = token or 'all'
+    lookup = []
+    for m in method_list:
+        for spelling in method_spellings(m):
+            if spelling not in lookup:
+                lookup.append(spelling)
+    where = ["e.event_type = ?",
+             "e.method IN (%s)" % ",".join("?" * len(lookup)),
+             "e.freq_lower IS ?", "e.freq_upper IS ?", "e.stage = ?",
+             "d.annotation_hash IS NOT NULL", "d.annotation_hash != ?"]
+    params = [str(event_type)] + lookup + [
+        None if freq_lower is None else float(freq_lower),
+        None if freq_upper is None else float(freq_upper),
+        token, current]
+    if reject_types is not None and 'reject_types' in (
+            _table_columns(conn, 'detection_runs') or ()):
+        from .utils import reject_key
+        where.append("d.reject_types = ?")
+        params.append(reject_key(reject_types))
+    sql = ("SELECT DISTINCT e.channel FROM events e JOIN detection_runs d "
+           "ON d.run_id = e.run_id WHERE " + " AND ".join(where))
+    if channels is None:
+        return sorted(str(r[0]) for r in conn.execute(sql, params))
+    check = sorted(set(_as_list(channels)))
+    hit = set()
+    for i in range(0, len(check), 500):
+        chunk = check[i:i + 500]
+        hit.update(str(r[0]) for r in conn.execute(
+            sql + " AND e.channel IN (%s)" % ",".join("?" * len(chunk)),
+            params + chunk))
+    return sorted(hit)
+
+
+def assert_scoring_unchanged(conn, event_type, methods, freq_lower,
+                             freq_upper, *, stage_token, channels,
+                             annotations=None, annotation_file=None,
+                             replace_channels=None, reject_types=None,
+                             db_path=None, logger=None):
+    """Refuse a run onto channels detected under a different scoring.
+
+    The channels of the run that are not in ``replace_channels`` are checked
+    with :func:`stale_scoring_channels`; any hit refuses the run. Call it
+    before the run's first write (``record_run``, ``store_analysed_time``)
+    so a refusal writes nothing.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open connection.
+    event_type : str
+        Event type about to be written.
+    methods : str or sequence of str
+        The run's per-event method(s), as stored in ``events.method``.
+    freq_lower, freq_upper : float or None
+        Band of the run.
+    stage_token : str, keyword-only
+        The stage token this run writes (:func:`join_stage_token`, or
+        ``'all'``).
+    channels : sequence of str, keyword-only
+        Channels this run will detect.
+    annotations : Annotations or None, optional
+        The scoring the run uses.
+    annotation_file : str or None, optional
+        Used when ``annotations`` is ``None``.
+    replace_channels : sequence of str or None, optional
+        Channels whose rows this run deletes first; never refused.
+    reject_types : iterable of str or None, optional
+        The run's resolved reject set.
+    db_path : str or None, optional
+        Named in the message.
+    logger : logging.Logger or None, optional
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ScoringChangedError
+        Some channels hold events of this scope detected under a different
+        scoring. Re-run them with ``replace_channels=err.channels``.
+    """
+    reps = {str(c) for c in (replace_channels or ())}
+    check = [str(c) for c in (channels or ()) if str(c) not in reps]
+    if not check:
+        return
+    chans = stale_scoring_channels(
+        conn, event_type, methods, freq_lower, freq_upper, stage_token,
+        annotations=annotations, annotation_file=annotation_file,
+        reject_types=reject_types, channels=check)
+    label = "_".join(str(m) for m in (
+        methods if isinstance(methods, (list, tuple)) else [methods]))
+    if not chans:
+        if logger is not None:
+            logger.debug("Scoring check passed for %s / %s: no channel holds "
+                         "events detected under another scoring.",
+                         event_type, label)
+        return
+    shown = ", ".join(chans[:12]) + (
+        f", ... ({len(chans)} channels)" if len(chans) > 12 else "")
+    band = f"{freq_lower}-{freq_upper} Hz"
+    raise ScoringChangedError(
+        f"The scoring changed since {len(chans)} channel(s) were detected for "
+        f"{event_type} / {label} / {band} / {stage_token}: {shown}. Its "
+        f"staging or rejection events differ from the ones those events were "
+        f"detected under, so running them again without replacing would keep "
+        f"the old events beside the new ones. Nothing was written to "
+        f"{db_path or 'the database'}. {SCORING_CHANGED_ADVICE}",
+        event_type, label, chans, db_path)
 
 
 def _fmt_freq_component(value):

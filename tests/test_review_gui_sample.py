@@ -451,14 +451,14 @@ check('17e', "drawing again keeps the old sample; the dialog said so and "
       and 'decisions from JS (1) and TK (120)' in seen['existing'],
       repr((kept, seen['existing'])))
 check('wording', "flag note and column tooltip state the library's flag "
-      "definition; Show-others text promises no recording",
+      "definition; Show-others text says decisions are recorded as made "
+      "with others visible, and claims no exclusion",
       'amplitude under 2× background or missing' in sr.FLAGGED_NOTE
       and 'duration floor does not flag' in sr.FLAGGED_NOTE
       and seen['dlg'].table.horizontalHeaderItem(3).toolTip()
       == sr.FLAG_DEFINITION
-      and rg.SHOW_OTHERS_WARNING.endswith('This is not recorded '
-                                          'automatically.')
-      and 'recorded as not' not in rg.SHOW_OTHERS_WARNING
+      and 'recorded as made with others visible' in rg.SHOW_OTHERS_WARNING
+      and 'exclude' not in rg.SHOW_OTHERS_WARNING
       and sr.stratum_text({'region': 'parietal', 'stage': 'NREM2',
                            'flagged': 1, 'cell': 'parietal|NREM2|F',
                            'flag_components': 'low_amp_ratio'})
@@ -534,7 +534,9 @@ for cell, decs in plan.items():
         if d == 'reject':
             reason = reasons[ri]
             ri += 1
-        dbwrite.store_event_review(con, u, d, 'TK', reason=reason)
+        # decided in the sample: only these count toward its precision (4.7)
+        dbwrite.store_event_review(con, u, d, 'TK', reason=reason,
+                                   sample_id=sid, blind=1)
         tk[u] = d
 both = list(tk)
 assert len(both) == 40
@@ -545,7 +547,8 @@ for u in both:
         d = 'reject' if d == 'accept' else 'accept'
     dbwrite.store_event_review(con, u, d, 'JS',
                                reason='other' if d == 'reject' else None,
-                               comment='x' if d == 'reject' else None)
+                               comment='x' if d == 'reject' else None,
+                               sample_id=sid, blind=1)
 con.commit()
 before = con.execute("SELECT COUNT(*) FROM review_precision WHERE "
                      "sample_id = ?", (sid,)).fetchone()[0]
@@ -809,7 +812,8 @@ check('50e', "export status names the reviewers and the path",
 # TK finishes the sample: agreement appears, the picker unlocks [176]
 for u in rows:
     if u not in tk:
-        dbwrite.store_event_review(con, u, 'accept', 'TK')
+        dbwrite.store_event_review(con, u, 'accept', 'TK', sample_id=sid,
+                                   blind=1)
 con.commit()
 dlg.refresh()
 app.processEvents()

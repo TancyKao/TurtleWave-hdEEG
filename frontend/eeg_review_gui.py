@@ -148,6 +148,25 @@ def _review_backend():
     return None
 
 
+def _review_context_kwargs(dw, sample_id=None, blind=None):
+    """``sample_id`` / ``blind`` keywords for ``dw.store_event_review``.
+
+    Empty when the library predates the 4.7 review-context columns, so a GUI
+    run against an older library still saves the decision itself.
+    """
+    import inspect
+    try:
+        params = inspect.signature(dw.store_event_review).parameters
+    except (TypeError, ValueError):
+        return {}
+    out = {}
+    if 'sample_id' in params:
+        out['sample_id'] = sample_id
+    if 'blind' in params:
+        out['blind'] = None if blind is None else int(bool(blind))
+    return out
+
+
 def _sqlite_columns(conn, table):
     """Column names of ``table`` on ``conn``; empty when it does not exist."""
     try:
@@ -835,7 +854,7 @@ class EventDatabase:
         return pd.read_sql_query(query, self.conn, params=params)
     
     def add_review(self, uuid, decision, reviewer="", comments="", reason=None,
-                   reviewed_at=None):
+                   reviewed_at=None, sample_id=None, blind=None):
         """Store one reviewer's decision on one event in ``event_reviews``.
 
         A wrapper over ``turtlewave_hdEEG.dbwrite.store_event_review``; a
@@ -852,6 +871,12 @@ class EventDatabase:
             Free text, stored as the review's ``comment``.
         reason : str or None, optional
             One of ``REVIEW_REASONS``.
+        sample_id : str or None, optional
+            The review sample the decision was made in; ``None`` when made
+            while browsing. Only sample decisions count toward that sample's
+            precision.
+        blind : bool or None, optional
+            True when other reviewers' decisions were hidden.
 
         Returns
         -------
@@ -865,7 +890,8 @@ class EventDatabase:
         dw.store_event_review(self.conn, str(uuid), decision,
                               reviewer or '', reason=reason,
                               comment=comments or None,
-                              reviewed_at=reviewed_at)
+                              reviewed_at=reviewed_at,
+                              **_review_context_kwargs(dw, sample_id, blind))
         self.conn.commit()
         return True
 
@@ -967,10 +993,13 @@ class EventDatabase:
             ok = dw.delete_event_review(self.conn, str(uuid), reviewer)
             self.conn.commit()
             return bool(ok)
+        blind = before.get('blind')
         dw.store_event_review(
             self.conn, str(uuid), before['decision'], reviewer,
             reason=before.get('reason'), comment=before.get('comment'),
-            reviewed_at=before.get('reviewed_at'))
+            reviewed_at=before.get('reviewed_at'),
+            **_review_context_kwargs(dw, before.get('sample_id'),
+                                     None if blind is None else int(blind)))
         self.conn.commit()
         return True
 
@@ -7406,13 +7435,85 @@ def qc_density_stage_scope(event_stages, wake_stages=None):
     return sorted(scope) or None
 
 
-#: Confirmation text of Review > Show other reviewers. Nothing records that
-#: a decision was made with others visible (event_reviews has no ``blind``
-#: column yet), so the text says so rather than promising it.
+#: Confirmation text of Review > Show other reviewers. Each decision stores
+#: ``blind`` (1 = others hidden). The text does not claim the agreement or
+#: precision report excludes non-blind decisions: it only counts them. Update
+#: it if a report starts excluding them.
 SHOW_OTHERS_WARNING = (
     "Decisions you make while other reviewers' choices are visible are not "
-    "independent and should not be used for inter-rater agreement. This is "
-    "not recorded automatically.")
+    "independent. Each one is recorded as made with others visible, and "
+    "should not be used for inter-rater agreement.")
+
+#: Status message when the loaded EEG differs in length or sampling rate
+#: from the recording the database's ``db_meta`` identity names. ``current``
+#: and ``stored`` are ``event_review.fmt_recording`` lines.
+EEG_IDENTITY_UNLOADED = (
+    "EEG file unloaded: {eeg_stem} is not the recording this database was "
+    "built from ({current}; database: {stored}). Load {stored_name}.")
+
+#: Status note when only the EEG file's name differs from the database's
+#: recording (a renamed file): it stays loaded.
+EEG_IDENTITY_RENAMED_NOTE = (
+    "{eeg_stem} has a different name from the recording this database was "
+    "built from ({stored_name}). Length and sampling rate match, so it is "
+    "kept.")
+
+#: Status tips of the File menu's three open actions.
+OPEN_EEG_TIP = ("The recording the events were detected on (.set, .edf, "
+                ".bdf, .fif). Needed to see waveforms.")
+OPEN_DATABASE_TIP = ("The events database detection wrote, in the recording's "
+                     "wonambi folder ({recording}_neural_events.db or "
+                     "neural_events.db).")
+OPEN_ANNOTATION_TIP = ("The scorer's sleep staging file (.xml), not the "
+                       "_review-qc copy.")
+
+#: File > Open Annotation File… picked a TurtleWave copy of the scoring
+#: (``*_review-qc.xml`` or a re-run package's ``rerun_sidecar.xml``).
+NOT_SCORER_TITLE = "This is not the scorer's file"
+NOT_SCORER_REVIEW_QC_TEXT = (
+    "{basename} is the review GUI's own copy of the sleep scoring, with your "
+    "excluded time ranges added. Review against the scorer's file instead, "
+    "or the exclusions are counted twice and a second copy is made of the "
+    "copy.")
+NOT_SCORER_SIDECAR_TEXT = (
+    "{basename} is the scoring copy inside a re-run snapshot, with excluded "
+    "time ranges added as artefacts. It is meant for re-running detection, "
+    "not for review. Review against the scorer's file instead.")
+NOT_SCORER_FOUND_INFO = "Scorer's file: {scorer_basename}"
+NOT_SCORER_MISSING_REVIEW_QC_INFO = "The scorer's file was not found next to it."
+NOT_SCORER_MISSING_SIDECAR_INFO = (
+    "No single scorer's file was found in {recording_folder}.")
+NOT_SCORER_OPEN = "Open scorer's file"
+NOT_SCORER_CHOOSE = "Choose scorer's file\u2026"
+NOT_SCORER_CONTINUE = "Continue anyway"
+NOT_SCORER_CANCEL = "Cancel"
+ANNOT_LOADED = "Annotations loaded: {basename}"
+ANNOT_LOADED_NOT_SCORER = "Annotations loaded: {basename} (not the scorer's file)"
+
+#: A decision, undo or clear the database refused to store. Shown as a
+#: dialog: a status line alone is replaced by the next message unseen.
+DECISION_NOT_SAVED_TITLE = 'Decision not saved'
+UNDO_NOT_SAVED_TITLE = 'Undo not saved'
+CLEAR_NOT_SAVED_TITLE = 'Clear not saved'
+WRITE_FAILED_INFO = (
+    "The database did not save the change. It may have been moved or "
+    "renamed, be read-only, or be open in another program. Reopen it with "
+    "File \u25b8 Open Database\u2026 and try again. Show Details\u2026 has "
+    "the database's own message.")
+
+#: Asked when a reviewer, outside sample mode, decides an event they already
+#: labelled in a review sample. Saving would replace that label with a
+#: browsing decision (one row per uuid and reviewer), which drops it from the
+#: sample's precision estimate. Cancel is the default.
+DECIDE_OUTSIDE_SAMPLE_TITLE = 'Event is in the review sample'
+DECIDE_OUTSIDE_SAMPLE_TEXT = (
+    "You labelled this event in the review sample. Change it here?")
+DECIDE_OUTSIDE_SAMPLE_INFO = (
+    "A change made outside the sample replaces your sample label, and the "
+    "event stops counting toward the sample's precision. To keep it in the "
+    "estimate, change it in the sample (Review \u25b8 Resume review sample).")
+DECIDE_OUTSIDE_SAMPLE_CANCEL = 'Cancel'
+DECIDE_OUTSIDE_SAMPLE_ANYWAY = 'Change anyway'
 
 
 class CheatSheetDialog(QtWidgets.QDialog):
@@ -7682,12 +7783,16 @@ class EventReviewGUI(QMainWindow):
         mb = self.menuBar()
 
         m_file = mb.addMenu('&File')
-        for text, slot in (
-                ('Open Database…', self.open_database),
-                ('Open EEG File…', self.open_eeg_file),
-                ('Open Annotation File…', self.open_annotation_file)):
+        # the recording, then what was detected on it, then the scoring: the
+        # order the identity and subject checks reason in
+        for text, slot, tip in (
+                ('Open EEG File…', self.open_eeg_file, OPEN_EEG_TIP),
+                ('Open Database…', self.open_database, OPEN_DATABASE_TIP),
+                ('Open Annotation File…', self.open_annotation_file,
+                 OPEN_ANNOTATION_TIP)):
             a = QAction(text, self)
-            a.triggered.connect(slot)
+            a.setStatusTip(tip)
+            a.triggered.connect(lambda _=False, f=slot: f())
             m_file.addAction(a)
         m_file.addSeparator()
         a = QAction('Export re-run package…', self)
@@ -9301,6 +9406,57 @@ class EventReviewGUI(QMainWindow):
             self._refresh_current_line()
 
     # ---- writing and undo ------------------------------------------------
+    def _decision_context(self, uuid, decision, reason, before):
+        """``(sample_id, blind)`` to store with a decision on ``uuid``.
+
+        ``sample_id`` is the open sample's id when sample mode is on and the
+        event is in it, else ``None``. ``blind`` is 1 when other reviewers'
+        decisions are hidden. Re-saving the same decision (a comment edit)
+        keeps the stored context: the call itself was made then.
+        """
+        if before and (before.get('decision'), before.get('reason')) == (
+                decision, reason) and before.get('sample_id'):
+            b = before.get('blind')
+            return before['sample_id'], (None if b is None else int(b))
+        sample_id = None
+        if self._sample_active and self._sample is not None and \
+                uuid in self._sample['rows']:
+            sample_id = self._sample['id']
+        return sample_id, int(not self._show_others)
+
+    def _report_write_failure(self, title, err):
+        """A decision write the database refused (moved, renamed, read-only,
+        locked): a dialog the user must dismiss, not only a status line that
+        the next message replaces."""
+        self.status_bar.showMessage(f"{title}: {err}")
+        logger.error(f"{title}: {err}")
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle(title)
+        box.setText(f"{title}.")
+        box.setInformativeText(WRITE_FAILED_INFO)
+        db_path = getattr(self.db, 'db_path', '') if self.db else ''
+        box.setDetailedText(f"{err}\n\nDatabase: {db_path}")
+        box.setStandardButtons(QtWidgets.QMessageBox.Ok)
+        self._exec_dialog(box)
+
+    def _confirm_decide_outside_sample(self):
+        """Ask before a browsing decision replaces this reviewer's sample
+        label (the replaced row would drop out of the sample's precision)."""
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle(DECIDE_OUTSIDE_SAMPLE_TITLE)
+        box.setText(DECIDE_OUTSIDE_SAMPLE_TEXT)
+        box.setInformativeText(DECIDE_OUTSIDE_SAMPLE_INFO)
+        cancel = box.addButton(DECIDE_OUTSIDE_SAMPLE_CANCEL,
+                               QtWidgets.QMessageBox.RejectRole)
+        anyway = box.addButton(DECIDE_OUTSIDE_SAMPLE_ANYWAY,
+                               QtWidgets.QMessageBox.AcceptRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        self._exec_dialog(box)
+        return box.clickedButton() is anyway
+
     def _write_decision(self, decision, reason, advance=True):
         """Store ``decision`` for the selected event; push undo; advance."""
         uuid = self.selected_event_uuid
@@ -9323,12 +9479,24 @@ class EventReviewGUI(QMainWindow):
             return False
         who = self.reviewer_name
         before = self.db.get_review(uuid, who)
+        sample_id, blind = self._decision_context(uuid, decision, reason,
+                                                  before)
+        if before and before.get('sample_id') and sample_id is None:
+            if not self._confirm_decide_outside_sample():
+                self._disarm()
+                self.status_bar.showMessage(
+                    'Decision not changed. Open the review sample to '
+                    'change it there.')
+                return False
         try:
             self.db.add_review(uuid, decision, reviewer=who,
-                               comments=comment or '', reason=reason)
+                               comments=comment or '', reason=reason,
+                               sample_id=sample_id, blind=blind)
         except Exception as err:
             self._disarm()
-            self.status_bar.showMessage(f"Decision not saved: {err}")
+            self._report_write_failure(DECISION_NOT_SAVED_TITLE, err)
+            # the list and buttons show what is stored, not what failed
+            self._rerender_selected()
             return False
         row, _run = self._selected_row()
         row = row or {}
@@ -9403,7 +9571,8 @@ class EventReviewGUI(QMainWindow):
         try:
             self.db.restore_review(ent['uuid'], ent['reviewer'], ent['before'])
         except Exception as err:
-            self.status_bar.showMessage(f"Undo failed: {err}")
+            self._undo_stack.append(ent)        # still undoable once fixed
+            self._report_write_failure(UNDO_NOT_SAVED_TITLE, err)
             return
         ep = self.epochs_panel
         if ent['channel'] is not None and ent['channel'] != ep._channel:
@@ -9436,7 +9605,11 @@ class EventReviewGUI(QMainWindow):
         if before is None:
             self.status_bar.showMessage('Nothing to clear.')
             return
-        self.db.restore_review(uuid, self.reviewer_name, None)
+        try:
+            self.db.restore_review(uuid, self.reviewer_name, None)
+        except Exception as err:
+            self._report_write_failure(CLEAR_NOT_SAVED_TITLE, err)
+            return
         row, _run = self._selected_row()
         row = row or {}
         self._undo_stack.append({
@@ -10984,6 +11157,56 @@ class EventReviewGUI(QMainWindow):
         return (os.path.basename(self.db.db_path) if self.db is not None
                 else 'this database')
 
+    def _eeg_identity_verdict(self):
+        """Compare the loaded EEG with the recording identity in the
+        database's ``db_meta`` (read-only; the GUI never stamps it).
+
+        Returns
+        -------
+        tuple or None
+            ``('fatal', status text)`` when length or sampling rate differ,
+            ``('renamed', note)`` when only the file name differs,
+            ``('match', '')`` when they agree; ``None`` when the database
+            has no identity (pre-4.7) or it cannot be read, so the caller
+            falls back to the subject-name check.
+        """
+        if self.db is None or self.eeg_data is None:
+            return None
+        try:
+            from turtlewave_hdEEG.dbwrite import (recording_identity,
+                                                  stored_recording_identity)
+        except ImportError:
+            return None
+        try:
+            stored = stored_recording_identity(self.db.conn)
+        except sqlite3.Error:
+            return None
+        if not stored or stored.get('recording_n_samples') is None \
+                or stored.get('recording_s_freq') is None:
+            return None
+        cur = recording_identity(self.eeg_data)
+        path = getattr(self, 'eeg_file_path', None)
+        if path:
+            cur['recording_file'] = os.path.basename(path)
+        if cur['recording_n_samples'] is None or cur['recording_s_freq'] is None:
+            return None
+        s_n, s_f = stored['recording_n_samples'], stored['recording_s_freq']
+        c_n, c_f = cur['recording_n_samples'], cur['recording_s_freq']
+        stored_name = stored.get('recording_file') or 'unknown file'
+        eeg_name = cur.get('recording_file') or 'unknown file'
+        eeg_stem = os.path.splitext(eeg_name)[0]
+        if s_n != c_n or abs(s_f - c_f) > 1e-6 * max(abs(s_f), abs(c_f), 1.0):
+            return 'fatal', EEG_IDENTITY_UNLOADED.format(
+                eeg_stem=eeg_stem,
+                current=_er.fmt_recording(eeg_name, c_n, c_f),
+                stored=_er.fmt_recording(stored_name, s_n, s_f),
+                stored_name=stored_name)
+        if stored.get('recording_file') and \
+                stored['recording_file'] != eeg_name:
+            return 'renamed', EEG_IDENTITY_RENAMED_NOTE.format(
+                eeg_stem=eeg_stem, stored_name=stored_name)
+        return 'match', ''
+
     def _check_recording_files(self):
         """Unload an annotation or EEG file that provably belongs to another
         recording than the open database's (its recorded subject id is not in
@@ -10996,8 +11219,15 @@ class EventReviewGUI(QMainWindow):
         msgs, notes = [], []
         ap = getattr(self, 'annot_file_path', None)
         ep_path = getattr(self, 'eeg_file_path', None)
+        # A database stamped with its recording's identity (4.7) decides the
+        # EEG file by length and rate, not by subject name.
+        verdict = self._eeg_identity_verdict() if ep_path else None
+        if verdict is not None:
+            kind, text = verdict
+            if kind == 'renamed':
+                notes.append(text)
         # no subject recorded: nothing to compare; keep the file, say so
-        for p in (ap, ep_path):
+        for p in (ap, None if verdict is not None else ep_path):
             if p and _er.file_belongs(p, subs) is None:
                 notes.append(f"Cannot check that "
                              f"{os.path.splitext(os.path.basename(p))[0]} "
@@ -11011,7 +11241,9 @@ class EventReviewGUI(QMainWindow):
             msgs.append(f"Annotation file unloaded: it belongs to "
                         f"{os.path.splitext(os.path.basename(ap))[0]}. Load "
                         f"the annotation for {self._recording_name()}.")
-        if ep_path and _er.file_belongs(ep_path, subs) is False:
+        if ep_path and ((verdict is not None and verdict[0] == 'fatal') or
+                        (verdict is None
+                         and _er.file_belongs(ep_path, subs) is False)):
             self.eeg_data = None
             self.eeg_file_path = None
             self._unit_cache = None
@@ -11019,9 +11251,13 @@ class EventReviewGUI(QMainWindow):
                 self._refresh_physio_channels()
             except Exception:
                 pass
-            msgs.append(f"EEG file unloaded: it belongs to "
-                        f"{os.path.splitext(os.path.basename(ep_path))[0]}. "
-                        f"Load the EEG file for {self._recording_name()}.")
+            if verdict is not None:
+                msgs.append(verdict[1])
+            else:
+                msgs.append(
+                    f"EEG file unloaded: it belongs to "
+                    f"{os.path.splitext(os.path.basename(ep_path))[0]}. "
+                    f"Load the EEG file for {self._recording_name()}.")
         if msgs or notes:
             self._unload_msg = ' '.join(msgs + notes)
             self.status_bar.showMessage(self._unload_msg)
@@ -11219,12 +11455,75 @@ class EventReviewGUI(QMainWindow):
         return True
 
     def open_annotation_file(self):
-        """Open annotation file"""
+        """Ask for an annotation file and load it. A TurtleWave copy of the
+        scoring (``*_review-qc.xml``, ``rerun_sidecar.xml``) is questioned
+        first (``_confirm_scorer_file``)."""
         file_path, _ = QFileDialog.getOpenFileName(
             self, "Select Annotation File", "",
             "XML Files (*.xml);;All Files (*)"
         )
-        
+        if not file_path:
+            return
+        choice = self._confirm_scorer_file(file_path)
+        if choice is None:
+            return
+        path, not_scorer = choice
+        self.load_annotation_file(path, not_scorer=not_scorer)
+
+    def _confirm_scorer_file(self, file_path):
+        """Warn when ``file_path`` is the review copy or a re-run sidecar.
+
+        Returns
+        -------
+        tuple or None
+            ``(path to load, not_scorer)``; ``None`` to load nothing.
+        """
+        kind, scorer, folder = _er.scorer_file_for(file_path)
+        if kind is None:
+            return file_path, False
+        base = os.path.basename(file_path)
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle(NOT_SCORER_TITLE)
+        box.setText((NOT_SCORER_REVIEW_QC_TEXT if kind == 'review-qc'
+                     else NOT_SCORER_SIDECAR_TEXT).format(basename=base))
+        if scorer:
+            box.setInformativeText(NOT_SCORER_FOUND_INFO.format(
+                scorer_basename=os.path.basename(scorer)))
+            primary = box.addButton(NOT_SCORER_OPEN,
+                                    QtWidgets.QMessageBox.AcceptRole)
+        else:
+            box.setInformativeText(
+                NOT_SCORER_MISSING_REVIEW_QC_INFO if kind == 'review-qc'
+                else NOT_SCORER_MISSING_SIDECAR_INFO.format(
+                    recording_folder=folder))
+            primary = box.addButton(NOT_SCORER_CHOOSE,
+                                    QtWidgets.QMessageBox.AcceptRole)
+        anyway = box.addButton(NOT_SCORER_CONTINUE,
+                               QtWidgets.QMessageBox.DestructiveRole)
+        cancel = box.addButton(NOT_SCORER_CANCEL,
+                               QtWidgets.QMessageBox.RejectRole)
+        box.setDefaultButton(primary if scorer else cancel)
+        box.setEscapeButton(cancel)
+        self._exec_dialog(box)
+        hit = box.clickedButton()
+        if hit is anyway:
+            return file_path, True
+        if hit is primary:
+            if scorer:
+                return scorer, False
+            picked, _ = QFileDialog.getOpenFileName(
+                self, "Select the scorer's file", folder or "",
+                "XML Files (*.xml);;All Files (*)")
+            return self._confirm_scorer_file(picked) if picked else None
+        return None
+
+    def load_annotation_file(self, file_path, not_scorer=False):
+        """Load ``file_path`` as the annotation (sleep scoring) file.
+
+        ``not_scorer`` marks a TurtleWave copy the user chose to keep
+        anyway; the status bar says so.
+        """
         if file_path:
             try:
                 self.annotations = CustomAnnotations(file_path)
@@ -11235,7 +11534,10 @@ class EventReviewGUI(QMainWindow):
                     self.recording_start_time = self.annotations.wonb_annot.start_time
 
                 self._review_qc_sidecar = None
-                self.status_bar.showMessage(f"Annotations loaded: {os.path.basename(file_path)}")
+                self.status_bar.showMessage(
+                    (ANNOT_LOADED_NOT_SCORER if not_scorer
+                     else ANNOT_LOADED).format(
+                        basename=os.path.basename(file_path)))
                 self._check_recording_files()
 
                 self._refresh_chrome()

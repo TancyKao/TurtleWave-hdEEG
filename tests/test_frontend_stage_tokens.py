@@ -94,9 +94,18 @@ def _fake_gui(output_dir=None, sw_info=None, sp_info=None):
         count_db_events = TurtleWaveGUI.count_db_events
         update_pac_available_channels = TurtleWaveGUI.update_pac_available_channels
         write_log_once = TurtleWaveGUI.write_log_once
+        # 4.7: the database is found through the recording-aware resolver
+        _events_db_path = TurtleWaveGUI._events_db_path
+        db_identity_state = TurtleWaveGUI.db_identity_state
+        _wonambi_dir = TurtleWaveGUI._wonambi_dir
+        _current_identity = TurtleWaveGUI._current_identity
+        _loaded_path = TurtleWaveGUI._loaded_path
+        DB_FILENAME = TurtleWaveGUI.DB_FILENAME
 
         def __init__(self):
             self.output_dir = output_dir
+            self.data_file_path = None
+            self.dataset = None
             self.pac_method_combo = _Combo("SW-Spindle")
             self.sw_method_pac_combo = _Combo("SW")
             self.spindle_method_pac_combo = _Combo("SP")

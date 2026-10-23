@@ -338,7 +338,8 @@ def _label_all(conn, sid, reviewer, rule, uuids=None):
         dec = rule(r)
         dbwrite.store_event_review(
             conn, r['uuid'], dec, reviewer,
-            reason='artefact' if dec == 'reject' else None, commit=False)
+            reason='artefact' if dec == 'reject' else None, commit=False,
+            sample_id=sid)
     conn.commit()
     return rows
 
@@ -377,7 +378,7 @@ def test_precision_from_reviews():
     shared = [r for r in rows if r['is_shared']]
     for r in shared:
         dbwrite.store_event_review(conn, r['uuid'], 'accept', 'consensus',
-                                   commit=False)
+                                   commit=False, sample_id=sid)
     conn.commit()
     dc = rs.compute_review_precision(conn, sid, reviewer='alice',
                                      label_source='consensus')
@@ -662,7 +663,7 @@ def test_read_sample_labels():
     sid = rs.draw_review_sample(conn, run_id='run-B', seed=8)
     rows = _label_all(conn, sid, 'alice', lambda r: 'accept')
     dbwrite.store_event_review(conn, rows[5]['uuid'], 'reject', 'bob',
-                               reason='artefact')
+                               reason='artefact', sample_id=sid)
     moved, gone = rows[0]['uuid'], rows[1]['uuid']
     conn.execute("UPDATE events SET end_time = end_time + 0.2 WHERE uuid = ?",
                  (moved,))
@@ -685,6 +686,161 @@ def test_read_sample_labels():
           f"moved end -> end_moved, deleted -> missing: OK")
 
 
+def test_sample_context_rule():
+    """4.7: only decisions made in the sample (or legacy ones) count.
+
+    A decision with NULL sample_id made after db_meta review_context_since
+    was made while browsing and is void ('not_in_sample'); one made before
+    it is a legacy row and counts. A decision made in another sample still
+    counts when that sample stored the same end time. n_nonblind counts the
+    labels made with others' decisions visible (blind = 0).
+    """
+    conn = make_db(tmpdb())
+    sid = rs.draw_review_sample(conn, run_id='run-B', seed=5)
+    rows = rs._sample_rows(conn, sid)
+    since = dbwrite.get_db_meta(conn, dbwrite.REVIEW_CONTEXT_SINCE_KEY)
+    if since is None:      # table not created yet by the fixture
+        dbwrite.ensure_event_reviews_schema(conn)
+        since = dbwrite.get_db_meta(conn, dbwrite.REVIEW_CONTEXT_SINCE_KEY)
+    assert since
+    u = [r['uuid'] for r in rows]
+    # in the sample: blind, not blind, unknown
+    dbwrite.store_event_review(conn, u[0], 'accept', 'alice', sample_id=sid,
+                               blind=True)
+    dbwrite.store_event_review(conn, u[1], 'reject', 'alice', sample_id=sid,
+                               blind=False, reason='artefact')
+    dbwrite.store_event_review(conn, u[2], 'accept', 'alice', sample_id=sid)
+    # browsing, after the boundary: void
+    dbwrite.store_event_review(conn, u[3], 'reject', 'alice',
+                               reason='artefact', blind=False)
+    # legacy: no sample_id, reviewed long before the boundary
+    dbwrite.store_event_review(conn, u[4], 'accept', 'alice',
+                               reviewed_at='2020-01-01T09:00:00+10:00')
+    # another sample of the same events (same end times): counts
+    conn.execute("INSERT INTO review_samples (sample_id, uuid, end_time) "
+                 "SELECT 'OTHER', uuid, end_time FROM review_samples "
+                 "WHERE sample_id = ? AND uuid = ?", (sid, u[5]))
+    dbwrite.store_event_review(conn, u[5], 'accept', 'alice',
+                               sample_id='OTHER', blind=False)
+    conn.commit()
+
+    df = rs.read_sample_labels(conn, sid, reviewer='alice')
+    why = dict(zip(df.uuid, df.void_reason))
+    valid = dict(zip(df.uuid, df.valid))
+    assert why[u[3]] == 'not_in_sample' and not valid[u[3]], why
+    for k in (0, 1, 2, 4, 5):
+        assert valid[u[k]], (k, why.get(u[k]))
+    prog = rs.sample_progress(conn, sid, reviewer='alice')
+    assert prog['n_reviewed'] == 5, prog['n_reviewed']
+    est = rs.compute_review_precision(conn, sid, reviewer='alice', write=True)
+    scope = est[est.domain_type == 'scope'].iloc[0]
+    assert scope.n_reviewed == 5 and scope.n_nonblind == 2, \
+        (scope.n_reviewed, scope.n_nonblind)
+    stored = conn.execute(
+        "SELECT n_nonblind FROM review_precision WHERE sample_id = ? AND "
+        "domain_type = 'scope'", (sid,)).fetchone()[0]
+    assert stored == 2, stored
+    conn.close()
+    print("  sample context: browsing decision void (not_in_sample), legacy "
+          "and same-sample and matching other-sample labels count; "
+          "n_nonblind 2 of 5, stored: OK")
+
+
+def test_pre47_reviews_still_count():
+    """A real pre-4.7 event_reviews table (no sample_id/blind, rows in it)
+    is migrated; its rows predate review_context_since and still count, also
+    when stamped in another UTC offset or with no offset at all."""
+    conn = make_db(tmpdb())
+    sid = rs.draw_review_sample(conn, run_id='run-B', seed=5)
+    rows = rs._sample_rows(conn, sid)
+    u = [r['uuid'] for r in rows]
+    # Rebuild event_reviews as 4.6 shipped it and fill it the 4.6 way.
+    conn.execute("DROP VIEW IF EXISTS v_event_density_reviewed")
+    conn.execute("DROP VIEW IF EXISTS events_reviewed")
+    conn.execute("DROP TABLE IF EXISTS event_reviews")
+    dbwrite.ensure_db_meta_schema(conn)
+    conn.execute("DELETE FROM db_meta WHERE key = ?",
+                 (dbwrite.REVIEW_CONTEXT_SINCE_KEY,))
+    ddl46 = "\n".join(
+        line for line in dbwrite._event_reviews_ddl('event_reviews').splitlines()
+        if 'sample_id TEXT' not in line and 'blind INTEGER' not in line)
+    conn.execute(ddl46)
+    stamps = ['2026-10-01T09:00:00+10:00',      # local offset
+              '2026-09-30T23:00:00+00:00',      # UTC
+              '2026-10-01T05:00:00-04:00',      # another zone
+              '2026-10-01T09:00:00']            # no offset (read as local)
+    for k, at in enumerate(stamps):
+        conn.execute("INSERT INTO event_reviews (uuid, reviewer, decision, "
+                     "reviewed_at) VALUES (?, 'alice', 'accept', ?)",
+                     (u[k], at))
+    conn.commit()
+    assert 'sample_id' not in rs._cols(conn, 'event_reviews')
+    # Before migration (old table, read-only use): legacy, all count.
+    assert rs.sample_progress(conn, sid, reviewer='alice')['n_reviewed'] == 4
+    dbwrite.ensure_event_reviews_schema(conn)
+    assert 'sample_id' in rs._cols(conn, 'event_reviews')
+    assert dbwrite.get_db_meta(conn, dbwrite.REVIEW_CONTEXT_SINCE_KEY)
+    # After migration: still legacy (reviewed before the boundary), count.
+    assert rs.sample_progress(conn, sid, reviewer='alice')['n_reviewed'] == 4
+    # A new browsing decision after the boundary does not.
+    dbwrite.store_event_review(conn, u[4], 'accept', 'alice')
+    df = rs.read_sample_labels(conn, sid, reviewer='alice')
+    why = dict(zip(df.uuid, df.void_reason))
+    assert why[u[4]] == 'not_in_sample' and all(
+        why[x] is None for x in u[:4]), why
+    # The comparison is in absolute (UTC) time. Boundary 05:00Z: the two
+    # stamps at 23:00Z the day before are legacy; 05:00-04:00 (= 09:00Z) is
+    # after it, although its wall-clock text reads 05:00. (The naive stamp
+    # depends on this machine's zone and is not asserted here.)
+    dbwrite.set_db_meta(conn, dbwrite.REVIEW_CONTEXT_SINCE_KEY,
+                        '2026-10-01T15:00:00+10:00')   # = 05:00Z
+    df = rs.read_sample_labels(conn, sid, reviewer='alice')
+    why = dict(zip(df.uuid, df.void_reason))
+    assert why[u[0]] is None and why[u[1]] is None, why
+    assert why[u[2]] == 'not_in_sample', why
+    # The naive stamp is read as local time. Pin the zone (POSIX only) so it
+    # is deterministic: in UTC+10 '09:00' is 23:00Z the day before (legacy);
+    # in UTC-10 it is 19:00Z (after the 05:00Z boundary, void).
+    if hasattr(time, 'tzset'):
+        old_tz = os.environ.get('TZ')
+        try:
+            for tz, expect in (('Etc/GMT-10', None),
+                               ('Etc/GMT+10', 'not_in_sample')):
+                os.environ['TZ'] = tz
+                time.tzset()
+                df = rs.read_sample_labels(conn, sid, reviewer='alice')
+                why = dict(zip(df.uuid, df.void_reason))
+                assert why[u[3]] == expect, (tz, why[u[3]])
+        finally:
+            if old_tz is None:
+                os.environ.pop('TZ', None)
+            else:
+                os.environ['TZ'] = old_tz
+            time.tzset()
+    conn.close()
+    print("  pre-4.7 table migrated: its 4 legacy rows (mixed UTC offsets) "
+          "still count; a later browsing decision is void; boundary compared "
+          "in UTC: OK")
+
+
+def test_precision_column_migration():
+    """An existing review_precision gains n_nonblind without data loss."""
+    conn = make_db(tmpdb())
+    rs.ensure_review_sampling_schema(conn)
+    conn.execute("ALTER TABLE review_precision DROP COLUMN n_nonblind")
+    conn.execute("INSERT INTO review_precision (sample_id, reviewer, "
+                 "label_source, domain_type, domain, p_hat) VALUES "
+                 "('S', 'r', 'primary', 'scope', 'all', 0.9)")
+    conn.commit()
+    assert 'n_nonblind' not in rs._cols(conn, 'review_precision')
+    assert rs.ensure_review_sampling_schema(conn) is False
+    assert 'n_nonblind' in rs._cols(conn, 'review_precision')
+    assert conn.execute("SELECT p_hat FROM review_precision").fetchone()[0] \
+        == 0.9
+    conn.close()
+    print("  review_precision gains n_nonblind additively: OK")
+
+
 TESTS = [
     test_allocation,
     test_srswor,
@@ -701,6 +857,9 @@ TESTS = [
     test_preview_matches_draw,
     test_prepared_preview_and_small_total,
     test_read_sample_labels,
+    test_sample_context_rule,
+    test_pre47_reviews_still_count,
+    test_precision_column_migration,
     test_label_agreement,
     test_qt_free,
 ]

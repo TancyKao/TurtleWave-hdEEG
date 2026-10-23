@@ -133,6 +133,7 @@ import sys
 import traceback
 
 from turtlewave_hdEEG import CustomAnnotations, finalize_cycles_and_durations
+from turtlewave_hdEEG import existing_db_in
 from turtlewave_hdEEG.utils import derive_subject as _derive_subject
 
 # ===========================================================================
@@ -181,14 +182,19 @@ def discover_subjects(root):
     Returns
     -------
     list of str
-        Sorted folder names that contain ``wonambi/neural_events.db``.
+        Sorted folder names whose ``wonambi/`` holds ``neural_events.db``
+        or ``<recording>_neural_events.db``.
     """
     found = []
     for name in sorted(os.listdir(root)):
         subj_dir = os.path.join(root, name)
         if not os.path.isdir(subj_dir):
             continue
-        if os.path.isfile(os.path.join(subj_dir, "wonambi", "neural_events.db")):
+        try:
+            has_db = existing_db_in(os.path.join(subj_dir, "wonambi"))
+        except ValueError:
+            has_db = True   # several databases: resolve_paths reports it
+        if has_db:
             found.append(name)
     return found
 
@@ -204,7 +210,7 @@ def resolve_paths(subj_dir):
     Returns
     -------
     db_path : str
-        Path to ``neural_events.db``.
+        Path to ``neural_events.db`` or ``<recording>_neural_events.db``.
     xml_path : str
         Path to the chosen ``sub-*.xml`` annotation file.
 
@@ -212,11 +218,14 @@ def resolve_paths(subj_dir):
     ------
     FileNotFoundError
         If the database or no annotation XML is present.
+    ValueError
+        If ``wonambi/`` holds more than one database.
     """
     wonambi_dir = os.path.join(subj_dir, "wonambi")
-    db_path = os.path.join(wonambi_dir, "neural_events.db")
-    if not os.path.isfile(db_path):
-        raise FileNotFoundError(f"no neural_events.db in {wonambi_dir}")
+    db_path = existing_db_in(wonambi_dir)
+    if db_path is None:
+        raise FileNotFoundError(f"no neural_events.db or "
+                                f"*_neural_events.db in {wonambi_dir}")
 
     xmls = sorted(glob.glob(os.path.join(wonambi_dir, "sub-*.xml")))
     if not xmls:

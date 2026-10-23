@@ -37,6 +37,7 @@ import os
 import sys
 import glob
 from turtlewave_hdEEG import ParalSWA
+from turtlewave_hdEEG import existing_db_in
 import logging
 
 # CSV file patterns for each event type
@@ -49,6 +50,14 @@ class DummyDataset:
 
     def __init__(self):
         self.header = {'s_freq': 500}  # default hdEEG sampling rate
+
+
+def _subject_db(subject_dir):
+    """The subject's existing database (neural_events.db or
+    <recording>_neural_events.db), else a new wonambi/neural_events.db."""
+    wonambi_dir = os.path.join(subject_dir, "wonambi")
+    return (existing_db_in(wonambi_dir)
+            or os.path.join(wonambi_dir, "neural_events.db"))
 
 
 def parse_args(argv=None):
@@ -85,7 +94,7 @@ def main(argv=None):
     print()
     print("These databases will be created or appended to:")
     for folder in subject_folders:
-        print(f"  {os.path.join(root_dir, folder, 'wonambi', 'neural_events.db')}")
+        print(f"  {_subject_db(os.path.join(root_dir, folder))}")
     if args.dry_run:
         print("Dry run: nothing was modified.")
         return
@@ -122,7 +131,7 @@ def main(argv=None):
     
         # Define paths for this subject
         subject_dir = os.path.join(root_dir, subject_folder)
-        db_path = os.path.join(subject_dir, "wonambi", "neural_events.db")
+        db_path = _subject_db(subject_dir)
         sw_csv_dir = os.path.join(subject_dir, "wonambi", "sw_results")
         spindle_csv_dir = os.path.join(subject_dir, "wonambi", "spindle_results")
     

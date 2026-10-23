@@ -553,11 +553,21 @@ class ParalPAC:
         db_path = dbwrite.resolve_db_target(
             db_path=(db_path if db_path is not None
                      else os.path.join(self.rootpath, "wonambi")),
-            logger=logger)
+            logger=logger, recording=self.dataset)
 
         if not os.path.exists(db_path):
             logger.error(f"Database file not found: {db_path}")
             return None
+
+        # The events PAC reads must come from this recording. Checked only:
+        # PAC runs no subject guard, so it leaves stamping to detection.
+        _id_conn = sqlite3.connect(db_path, timeout=60.0)
+        try:
+            dbwrite.enforce_recording_identity(
+                _id_conn, self.dataset, db_path=db_path, logger=logger,
+                stamp=False)
+        finally:
+            _id_conn.close()
         
         # 5. Begin channel processing
         for c, ch in enumerate(chan):

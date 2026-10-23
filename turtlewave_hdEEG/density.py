@@ -48,7 +48,7 @@ DENSITY_COLUMNS = (
     'n_events', 'analysed_minutes', 'density_per_min',
     'artefact_minutes_excluded', 'mean_duration_sec',
     'reject_types', 'reject_artifacts', 'reject_arousals',
-    'denominator_source',
+    'denominator_source', 'scoring_changed',
 )
 
 
@@ -447,6 +447,65 @@ def _identity_scope_tokens(observed, run_components, has_other_tokens,
     return list(dict.fromkeys(str(s) for s in run_components))
 
 
+def _scoring_changed_identities(conn, subject, reject_key_used, base_where,
+                                base_params, scope_by_identity, log):
+    """(event_type, method) pairs whose density mixes two scorings.
+
+    Per identity, over its stage scope only: the ``annotation_hash`` of the
+    runs that wrote its in-scope events (``detection_runs``) is compared with
+    the ``annotation_hash`` of the ``analysed_time`` rows for the stages of
+    that scope. The identity is flagged when a run's hash is not the
+    denominator's, or when those denominator rows themselves carry more than
+    one hash. NULL hashes (pre-4.7) are never compared. Logs one warning
+    naming the flagged pairs.
+    """
+    from .dbwrite import _table_columns, SCORING_CHANGED_ADVICE
+    if (subject is None
+            or 'annotation_hash' not in (_table_columns(conn, 'analysed_time')
+                                         or ())
+            or 'annotation_hash' not in (_table_columns(conn, 'detection_runs')
+                                         or ())
+            or 'run_id' not in (_table_columns(conn, 'events') or ())):
+        return set()
+    changed = set()
+    for (et, m), tokens in scope_by_identity.items():
+        tokens = [str(t) for t in tokens or ()]
+        stages = sorted({c for t in tokens for c in _components(t)})
+        if not stages:
+            continue
+        denom_hashes = {r[0] for r in conn.execute(
+            "SELECT DISTINCT annotation_hash FROM analysed_time WHERE "
+            "subject = ? AND reject_types = ? AND annotation_hash IS NOT NULL "
+            "AND stage IN (%s)" % ",".join("?" * len(stages)),
+            [subject, reject_key_used] + stages)}
+        if not denom_hashes:
+            continue
+        where = list(base_where) + [
+            "event_type = ?", "method = ?",
+            "stage IN (%s)" % ",".join("?" * len(tokens))]
+        params = list(base_params) + [et, m] + tokens
+        run_hashes = {r[0] for r in conn.execute(
+            "SELECT DISTINCT d.annotation_hash FROM (SELECT DISTINCT run_id "
+            "FROM events WHERE " + " AND ".join(where) + ") ev "
+            "JOIN detection_runs d ON d.run_id = ev.run_id "
+            "WHERE d.annotation_hash IS NOT NULL", params)}
+        if not run_hashes:
+            continue
+        if run_hashes - denom_hashes or len(denom_hashes) > 1:
+            changed.add((str(et), str(m)))
+    if changed:
+        log.warning(
+            "The scoring changed between detection runs for subject %s: for "
+            "%s, the staging or rejection events the events were detected "
+            "under differ from those the stored denominator for the same "
+            "stages was computed from (or that denominator mixes two "
+            "scorings across its stages). These densities mix two scorings "
+            "(column scoring_changed). %s",
+            subject, ", ".join(f"{et}/{m}" for et, m in sorted(changed)),
+            SCORING_CHANGED_ADVICE)
+    return changed
+
+
 def event_density(db_path, event_type=None, method=None, stage=None,
                   channel=None, freq_lower=None, freq_upper=None,
                   subject=None, reject_artifacts=None, reject_arousals=None,
@@ -556,7 +615,14 @@ def event_density(db_path, event_type=None, method=None, stage=None,
         ``stage``, ``n_events``, ``analysed_minutes``, ``density_per_min``,
         ``artefact_minutes_excluded``, ``mean_duration_sec``,
         ``reject_types``, ``reject_artifacts``, ``reject_arousals``,
-        ``denominator_source``.
+        ``denominator_source``, ``scoring_changed``. ``scoring_changed`` is
+        True when the runs whose events this identity counts in scope used a
+        scoring whose staging or rejection events
+        (``detection_runs.annotation_hash``) differ from those the
+        denominator rows for the same stages were computed from
+        (``analysed_time``), so the density mixes two scorings; a warning
+        names the identities. Rows
+        written before 4.7 carry no hash and read False.
         Empty (with those columns) when no event matches the scope and no
         channel was processed. Rows whose ``stage`` is ``None`` are events the
         detector could not attribute to a scored epoch; they carry
@@ -958,6 +1024,10 @@ def event_density(db_path, event_type=None, method=None, stage=None,
             if scope_by_identity[ident]:
                 log.debug("Stage token scope for %s/%s: %s", et, m,
                           scope_by_identity[ident])
+
+        scoring_changed = _scoring_changed_identities(
+            conn, resolved_subject, reject_key_used, base_where, base_params,
+            scope_by_identity, log)
     finally:
         conn.close()
 
@@ -1148,6 +1218,9 @@ def event_density(db_path, event_type=None, method=None, stage=None,
     rows['reject_types'] = reject_key_used
     rows['reject_artifacts'] = 'Artefact' in reject_types_used
     rows['reject_arousals'] = 'Arousal' in reject_types_used
+    rows['scoring_changed'] = [
+        (str(et), str(m)) in scoring_changed
+        for et, m in zip(rows['event_type'], rows['method'])]
 
     rows = rows[list(DENSITY_COLUMNS)].sort_values(
         ['event_type', 'method', 'stage', 'channel']).reset_index(drop=True)

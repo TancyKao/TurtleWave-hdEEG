@@ -1104,6 +1104,74 @@ def shell_quote(path, windows=None):
     return shlex.quote(text)
 
 
+def scorer_file_for(path):
+    """Whether ``path`` is a TurtleWave copy of the scoring, and the
+    scorer's file it was made from.
+
+    * ``X_review-qc.xml`` (the review GUI's sidecar): the scorer's file is
+      ``X.xml`` in the same folder, when it exists.
+    * ``rerun_sidecar.xml`` (inside ``R/qc_backup/<timestamp>/``): the
+      scorer's file is the one ``.xml`` in ``R``, the folder two levels up,
+      ignoring ``*_review-qc.xml``; when ``R`` holds none, ``R/wonambi`` is
+      searched the same way. None or several: no single scorer's file.
+
+    Returns
+    -------
+    tuple
+        ``(kind, scorer, folder)``: ``kind`` is ``None`` (an ordinary file;
+        the other two are then ``None``), ``'review-qc'`` or
+        ``'rerun_sidecar'``; ``scorer`` the scorer file's path or ``None``;
+        ``folder`` where it was expected (for a file picker to start in).
+    """
+    import os as _os
+    if not path:
+        return None, None, None
+    p = _os.path.abspath(str(path))
+    base = _os.path.basename(p)
+    folder = _os.path.dirname(p)
+    low = base.lower()
+    if low.endswith('_review-qc.xml'):
+        cand = _os.path.join(folder, base[:-len('_review-qc.xml')] + '.xml')
+        return 'review-qc', (cand if _os.path.isfile(cand) else None), folder
+    if low == 'rerun_sidecar.xml':
+        rec = _os.path.dirname(_os.path.dirname(folder))
+        for where in (rec, _os.path.join(rec, 'wonambi')):
+            if not _os.path.isdir(where):
+                continue
+            found = sorted(
+                f for f in _os.listdir(where)
+                if f.lower().endswith('.xml')
+                and not f.lower().endswith('_review-qc.xml')
+                and _os.path.isfile(_os.path.join(where, f)))
+            if len(found) == 1:
+                return 'rerun_sidecar', _os.path.join(where, found[0]), rec
+            if found:
+                return 'rerun_sidecar', None, rec
+        return 'rerun_sidecar', None, rec
+    return None, None, None
+
+
+def fmt_recording(name, n_samples, s_freq):
+    """One line naming a recording by file, length and sampling rate.
+
+    ``'MCI042_BL.set: 14,155,500 samples at 500 Hz (7 h 51 min)'``. A
+    researcher recognises the duration faster than a sample count, so all
+    three are given. ``name`` falls back to ``unknown file``; a missing
+    length or rate leaves that part out.
+    """
+    name = str(name) if name else 'unknown file'
+    parts = []
+    if n_samples is not None:
+        parts.append(f"{int(n_samples):,} samples")
+    if s_freq:
+        parts.append(f"at {float(s_freq):g} Hz")
+    text = f"{name}: {' '.join(parts)}" if parts else name
+    if n_samples is not None and s_freq:
+        secs = int(n_samples) / float(s_freq)
+        text += f" ({int(secs // 3600)} h {int((secs % 3600) // 60):02d} min)"
+    return text
+
+
 def file_belongs(path, subjects):
     """Whether a file belongs to the recording of ``subjects`` (the subject
     ids the database records).
@@ -1111,11 +1179,15 @@ def file_belongs(path, subjects):
     Each subject is normalised (a leading ``sub-`` stripped, compared
     without case; empty ids and ``unknown_subject`` ignored). It matches
     when it appears, with a non-alphanumeric character or the end of the
-    text on both sides, in the file's name or in the name of its parent or
-    grandparent folder (cut layouts keep the subject in the folder, e.g.
-    ``MCI042_BL/…``). In a name that carries a BIDS ``sub-`` label only
-    that label is compared, so ``sub-1`` matches neither ``sub-10_…`` nor
-    the ``ses-1`` of ``sub-10_ses-1_eeg.set``.
+    text on both sides, in the file's name or in the label of the nearest
+    folder above it that carries a BIDS ``sub-`` label (``sub-01/ses-1/eeg/
+    x.set`` is three levels deep; the folders in between are not compared),
+    or, when no folder above carries one, in the name of the parent or
+    grandparent (cut layouts keep the subject in the folder, e.g.
+    ``MCI042_BL/…``). In a
+    name that carries a BIDS ``sub-`` label only that label is compared, so
+    ``sub-1`` matches neither ``sub-10_…`` nor the ``ses-1`` of
+    ``sub-10_ses-1_eeg.set``.
 
     Returns
     -------
@@ -1134,10 +1206,26 @@ def file_belongs(path, subjects):
     if not path or not cores:
         return None
     p = _os.path.abspath(str(path))
-    parent = _os.path.dirname(p)
-    names = [_os.path.basename(p), _os.path.basename(parent),
-             _os.path.basename(_os.path.dirname(parent))]
     entity = re.compile(r'(?<![A-Za-z0-9])sub-', re.IGNORECASE)
+    folders, cur = [], _os.path.dirname(p)
+    while True:
+        name = _os.path.basename(cur)
+        if not name:
+            break
+        folders.append(name)
+        if entity.search(name):
+            break
+        nxt = _os.path.dirname(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    if folders and entity.search(folders[-1]):
+        # a BIDS tree: the subject is its sub- folder; session, run and
+        # modality folders in between (ses-1, BL/1, eeg) are not compared
+        folders = folders[-1:]
+    else:
+        folders = folders[:2]          # no sub- folder: parent, grandparent
+    names = [_os.path.basename(p)] + folders
     for core in cores:
         after = re.compile(re.escape(core) + r'(?![A-Za-z0-9])', re.IGNORECASE)
         pat = re.compile(r'(?<![A-Za-z0-9])' + re.escape(core)

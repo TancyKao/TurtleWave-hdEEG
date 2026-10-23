@@ -212,7 +212,9 @@ tmpdir = tempfile.mkdtemp(prefix='reject_gui_')
 win.output_dir = tmpdir
 win.annot_file_path = os.path.join(tmpdir, 'annot.xml')
 open(win.annot_file_path, 'w').write('<annotations/>')
-win.annotations = object()          # truthy: skip the CustomAnnotations load
+# every Run reads the scoring file on the GUI thread (4.7); this stub
+# file is not a scoring, so the read is replaced by a stand-in object
+tg.CustomAnnotations = lambda path: object()
 win.dataset = object()
 win.selected_channels = ['E1']
 win.pac_selected_channels = ['E1']

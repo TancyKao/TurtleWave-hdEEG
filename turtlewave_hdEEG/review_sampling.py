@@ -79,7 +79,7 @@ PRECISION_COLUMNS = (
     'n_sampled', 'n_reviewed', 'n_accept', 'n_reject', 'n_unsure',
     'n_decided', 'p_hat', 'ci_lo', 'ci_hi', 'n_eff', 'unsure_rate',
     'p_lo_bound', 'p_hi_bound', 'reason_counts', 'census', 'note', 'verdict',
-    'computed_at', 'turtlewave_version', 'design_hash',
+    'computed_at', 'turtlewave_version', 'design_hash', 'n_nonblind',
 )
 
 _SAMPLE_COLUMNS = (
@@ -156,6 +156,7 @@ _DDL = (
         reason_counts TEXT,          -- JSON {reason: n} over rejects
         census INTEGER, note TEXT, verdict TEXT,
         computed_at TEXT, turtlewave_version TEXT, design_hash TEXT,
+        n_nonblind INTEGER,          -- decisions made with others' visible
         PRIMARY KEY (sample_id, reviewer, label_source, domain_type, domain)
     )''',
 )
@@ -559,18 +560,24 @@ def ensure_review_sampling_schema(conn, logger=None):
         "SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")}
     needed = {'review_sample_designs', 'review_samples', 'review_precision',
               'idx_review_samples_cell'}
-    if needed <= have:
-        if 'n_no_figures' not in _cols(conn, 'review_sample_designs'):
-            conn.execute("ALTER TABLE review_sample_designs "
-                         "ADD COLUMN n_no_figures TEXT")
-            conn.commit()
-        return False
-    for ddl in _DDL:
-        conn.execute(ddl)
-    conn.commit()
-    (logger or globals()['logger']).info(
-        "Created review sampling tables: %s", sorted(needed - have))
-    return True
+    created = not needed <= have
+    if created:
+        for ddl in _DDL:
+            conn.execute(ddl)
+    # Columns added after the tables first shipped.
+    altered = False
+    for table, col, col_type in (
+            ('review_sample_designs', 'n_no_figures', 'TEXT'),
+            ('review_precision', 'n_nonblind', 'INTEGER')):
+        if col not in _cols(conn, table):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}")
+            altered = True
+    if created or altered:
+        conn.commit()
+    if created:
+        (logger or globals()['logger']).info(
+            "Created review sampling tables: %s", sorted(needed - have))
+    return created
 
 
 # ---------------------------------------------------------------------------
@@ -1198,12 +1205,34 @@ def top_up_region(conn, sample_id, region, n=TOP_UP_N, logger=None):
 # Labels, progress and precision
 # ---------------------------------------------------------------------------
 
-def _labels(conn, sample_id, rows, reviewer=None, voided=None):
+def _as_utc(text):
+    """ISO text -> UTC-aware datetime; None if unparseable.
+
+    A naive value is read as local time (how ``reviewed_at`` was stamped
+    before it carried an offset). Comparing in UTC keeps the order right
+    across an offset change (daylight saving, another machine's zone).
+    """
+    try:
+        t = datetime.datetime.fromisoformat(str(text))
+    except (TypeError, ValueError):
+        return None
+    return t.astimezone(datetime.timezone.utc)
+
+
+def _labels(conn, sample_id, rows, reviewer=None, voided=None, blind=None):
     """Valid labels on the sample's events.
 
     When ``voided`` is a list, every label that does NOT count is appended
     to it as ``(uuid, reviewer, decision, reason, reviewed_at, why)`` with
-    ``why`` in ``'missing'``, ``'end_moved'``, ``'other_sample_end'``.
+    ``why`` in ``'missing'``, ``'end_moved'``, ``'other_sample_end'``,
+    ``'not_in_sample'``. When ``blind`` is a dict it is filled with
+    ``{(reviewer, uuid): event_reviews.blind}`` (1, 0 or None) for every
+    counted label.
+
+    A decision with no ``sample_id`` was made outside sample mode (browsing)
+    and does not count (``'not_in_sample'``), unless it is a legacy row:
+    reviewed before ``db_meta['review_context_since']``, when the column did
+    not yet exist, or on a table that still lacks the column.
 
     Returns ``(labels, stale, missing)``: ``labels[reviewer][uuid] =
     (decision, reason, reviewed_at)``; ``stale`` uuids whose current end time
@@ -1231,7 +1260,10 @@ def _labels(conn, sample_id, rows, reviewer=None, voided=None):
         return labels, stale, missing
     has_sid = 'sample_id' in rev_cols
     sel = ("uuid, reviewer, decision, reason, reviewed_at, "
-           + ("sample_id" if has_sid else "NULL"))
+           + ("sample_id" if has_sid else "NULL") + ", "
+           + ("blind" if 'blind' in rev_cols else "NULL"))
+    since = (_as_utc(dbwrite.get_db_meta(
+        conn, dbwrite.REVIEW_CONTEXT_SINCE_KEY)) if has_sid else None)
     other_end = {}
     for i in range(0, len(uuids), 900):
         chunk = uuids[i:i + 900]
@@ -1241,9 +1273,13 @@ def _labels(conn, sample_id, rows, reviewer=None, voided=None):
         if reviewer is not None:
             sql += " AND reviewer = ?"
             params.append(reviewer)
-        for uid, rv, dec, reason, at, sid in conn.execute(sql, params):
+        for uid, rv, dec, reason, at, sid, bl in conn.execute(sql, params):
             why = ('missing' if uid in missing
                    else 'end_moved' if uid in stale else None)
+            if why is None and sid is None and since is not None:
+                at_t = _as_utc(at) if at else None
+                if at_t is None or at_t >= since:
+                    why = 'not_in_sample'
             if sid is not None and sid != sample_id:
                 if (sid, uid) not in other_end:
                     hit = conn.execute(
@@ -1260,6 +1296,8 @@ def _labels(conn, sample_id, rows, reviewer=None, voided=None):
                     voided.append((uid, rv, dec, reason, at, why))
                 continue
             labels[rv][uid] = (dec, reason, at)
+            if blind is not None:
+                blind[(rv, uid)] = bl
     return labels, stale, missing
 
 
@@ -1316,8 +1354,10 @@ def sample_progress(conn, sample_id, reviewer=None, shared_only=False):
         by_cell[r['cell']]['reviewed'] += r['uuid'] in merged
     dec = Counter(v[0] for v in merged.values())
     gaps = None
-    times = sorted(datetime.datetime.fromisoformat(v[2])
-                   for v in merged.values() if v[2])
+    # UTC: stamps with and without an offset (pre-4.6 rows) cannot be
+    # compared as they are, and offsets may differ between sessions.
+    times = sorted(t for t in (_as_utc(v[2]) for v in merged.values()
+                               if v[2]) if t is not None)
     if len(times) >= 2:
         diffs = [(b - a).total_seconds() for a, b in zip(times, times[1:])]
         diffs = [d for d in diffs if d <= 300]
@@ -1350,9 +1390,10 @@ def read_sample_labels(conn, sample_id, reviewer=None):
 
     A label is void (``valid`` False) when its event is no longer in
     ``events`` (``void_reason`` ``'missing'``), when the event's end time
-    moved more than 0.05 s since the draw (``'end_moved'``), or when it was
+    moved more than 0.05 s since the draw (``'end_moved'``), when it was
     made in another sample whose stored end time differs by more than that
-    (``'other_sample_end'``). These are the rules
+    (``'other_sample_end'``), or when it was made outside sample mode after
+    the database started recording the sample (``'not_in_sample'``). These are the rules
     :func:`compute_review_precision` and :func:`sample_progress` use, so the
     valid labels of one reviewer number exactly ``sample_progress(...,
     reviewer)['n_reviewed']``.
@@ -1473,7 +1514,10 @@ def compute_review_precision(conn, sample_id, reviewer=None,
         Columns :data:`PRECISION_COLUMNS`. ``verdict``: scope
         ``TRUSTWORTHY`` / ``NOT_TRUSTWORTHY``; region ``IN`` / ``EXCLUDE`` /
         ``TOP_UP``; any domain ``INCOMPLETE`` when a sub-cell has no label,
-        ``NO_DATA`` when nothing was decided.
+        ``NO_DATA`` when nothing was decided. ``n_nonblind``: how many of the
+        domain's counted labels were made with other reviewers' decisions
+        visible (``event_reviews.blind = 0``); labels with ``blind`` not
+        recorded are not counted in it. Counted, not excluded.
 
     Raises
     ------
@@ -1489,7 +1533,8 @@ def compute_review_precision(conn, sample_id, reviewer=None,
         raise ValueError("label_source must be 'primary' or 'consensus'")
     des = _design_row(conn, sample_id)
     rows = _sample_rows(conn, sample_id)
-    labels, stale, missing = _labels(conn, sample_id, rows)
+    blind = {}
+    labels, stale, missing = _labels(conn, sample_id, rows, blind=blind)
     if stale or missing:
         log.warning("Sample %s: %d stale and %d missing events carry no "
                     "valid label (re-review or draw anew).", sample_id,
@@ -1497,8 +1542,10 @@ def compute_review_precision(conn, sample_id, reviewer=None,
     if reviewer is None:
         reviewer = _resolve_primary(labels, rows)
     lab = dict(labels.get(reviewer, {}))
+    label_by = dict.fromkeys(lab, reviewer)
     if label_source == 'consensus':
         lab.update(labels.get('consensus', {}))
+        label_by.update(dict.fromkeys(labels.get('consensus', {}), 'consensus'))
     top_ups = json.loads(des['top_ups'] or '{}')
 
     by_cell = defaultdict(list)
@@ -1520,6 +1567,9 @@ def compute_review_precision(conn, sample_id, reviewer=None,
         est = _domain_row(rl, strata, m_k)
         est.update(domain_type=name_type, domain=name,
                    n_sampled=len(members))
+        est['n_nonblind'] = sum(
+            1 for r, _ in rl
+            if blind.get((label_by[r['uuid']], r['uuid'])) == 0)
         est['census'] = int(all(r['n_k'] >= r['pop_k'] for r in members))
         n_pop = {}
         for r in members:

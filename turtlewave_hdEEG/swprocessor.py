@@ -27,6 +27,27 @@ import uuid as _uuid_mod
 NON_EVENT_JSON_PREFIXES = ('detection_summary_', 'redetect_request')
 
 
+def detrend_segment(data):
+    """Remove the linear trend from every channel of a segment.
+
+    Wonambi 7.15's ``math`` takes a NumPy function name in
+    ``operator_name``; ``operator`` expects a callable. Passing
+    ``operator='detrend'`` raised inside the callers' ``try`` and left the
+    data untouched, so ``detrend=True`` was a no-op before 4.7.0.
+
+    Parameters
+    ----------
+    data : wonambi.datatype.ChanTime
+        Segment data as returned by ``wonambi.trans.fetch``.
+
+    Returns
+    -------
+    wonambi.datatype.ChanTime
+        A new ChanTime with the linear trend removed along time.
+    """
+    return math(data, operator_name='detrend', axis='time')
+
+
 class ParalSWA:
     """
     A class for parallel detection and analysis of slow wave activity (SWA)
@@ -283,6 +304,14 @@ class ParalSWA:
             DELETE-then-INSERT replaced in one transaction; channels not in the
             set keep the append/upsert path and are never touched. Only
             meaningful with ``write_db=True``. ``None`` (default) disables it.
+            A channel that already holds events of this scope (and reject
+            set) detected under a different scoring (staging or rejection
+            events changed since; ``detection_runs.annotation_hash``) must be
+            in this set, or the run raises
+            :class:`~turtlewave_hdEEG.dbwrite.ScoringChangedError` before
+            writing anything. Review decisions on replaced channels carry
+            over (:func:`~turtlewave_hdEEG.dbwrite.carry_over_reviews`); the
+            run's totals are in ``self.last_review_carryover``.
         event_type : str, keyword-only, default 'slow_wave'
             Event type label used for DB rows / scope (``'k_complex'`` when a KC
             caller delegates here).
@@ -471,12 +500,19 @@ class ParalSWA:
         db_skip = set()
         rec_start = None
         s_freq = None
+        # Review decisions moved by this run's replace_channels path
+        # (dbwrite.carry_over_reviews), summed over the replaced channels;
+        # read by the GUI after the run.
+        self.last_review_carryover = {'carried': 0, 'unmatched': 0,
+                                      'near_miss': 0,
+                                      'failed_channels': []}
         if write_db:
             # Resolve first: an unresolvable target raises here, BEFORE the
             # connection is opened and before any channel is detected, instead
             # of silently downgrading to a run whose results go nowhere.
             db_path = dbwrite.resolve_db_target(
-                db_path=db_path, output_dir=json_dir, logger=self.logger)
+                db_path=db_path, output_dir=json_dir, logger=self.logger,
+                recording=self.dataset)
             # Deliberately NOT downgraded to a no-op: a database that cannot be
             # opened or migrated must abort the run. Everything after the open
             # is wrapped so an abort closes the connection instead of leaving
@@ -535,6 +571,12 @@ class ParalSWA:
                     explicit=subject)
                 dbwrite.assert_single_subject(
                     db_conn, db_subject, db_path=db_path, logger=self.logger)
+                # One database per recording: refuse a recording of another
+                # length or sampling rate, then stamp the identity on a new
+                # database. After the subject guard, so a refused run never
+                # stamps a database that belongs to someone else.
+                dbwrite.enforce_recording_identity(
+                    db_conn, self.dataset, db_path=db_path, logger=self.logger)
 
                 # Refuse any write that would append a duplicate set rather
                 # than replace: the stage is part of both the uuid5 and the
@@ -549,12 +591,26 @@ class ParalSWA:
                     db_path=db_path, logger=self.logger,
                     reject_types=list(reject_types))
 
+                # Refuse channels whose events of this scope were detected
+                # under another scoring (staging or rejection events changed):
+                # an ordinary re-run would keep the old events beside the new
+                # ones. Before the first write, so a refusal writes nothing.
+                dbwrite.assert_scoring_unchanged(
+                    db_conn, event_type, method, frequency[0], frequency[1],
+                    stage_token=stages_key, channels=chan,
+                    annotations=self.annotations, annotation_file=annot_file,
+                    replace_channels=replace_channels,
+                    reject_types=list(reject_types), db_path=db_path,
+                    logger=self.logger)
+
                 dbwrite.record_run(
                     db_conn, run_id, event_type, method_db, run_citation,
                     json.dumps(params_dict, default=str),
                     ref_chan, polar, stage, reject_types=list(reject_types),
                     subject=db_subject,
-                    interpolated_channels=interp_selected)
+                    interpolated_channels=interp_selected,
+                    annotation_file=annot_file,
+                    annotations=self.annotations)
 
                 # Density denominator: the artefact-free in-stage time this run
                 # actually analysed, so density can be derived from the database
@@ -705,7 +761,7 @@ class ParalSWA:
                             if detrend:
                                 self.logger.debug(f'Applying detrend to segment {i + 1}')
                                 try:
-                                    processed_seg['data'] = math(processed_seg['data'], operator='detrend', axis='time')
+                                    processed_seg['data'] = detrend_segment(processed_seg['data'])
                                 except Exception as e:
                                     self.logger.error(f"Error detrending data: {e}")
 
@@ -903,7 +959,8 @@ class ParalSWA:
                             channel_db_events, batched, rec_start,
                             n_fft_sec, self.logger,
                             replace=(ch in replace_set), replace_methods=method,
-                            thresholds=channel_thresholds)
+                            thresholds=channel_thresholds,
+                            review_counts=self.last_review_carryover)
                         self.logger.info(
                             f"Wrote {len(channel_db_events)} {event_type} rows for "
                             f"channel {ch} to the database")
@@ -1838,9 +1895,11 @@ class ParalSWA:
             import sqlite3
             import os
 
-            # If db_path is a directory, append the default filename
+            # A directory resolves like every detector's target: an existing
+            # database there, else one named after this recording.
             if os.path.isdir(db_path):
-                db_path = os.path.join(db_path, 'neural_events.db')
+                db_path = dbwrite.resolve_db_target(
+                    db_path=db_path, recording=self.dataset)
                 self.logger.info(f"Database path was a directory, using: {db_path}")
             
             # Create directory for database if it doesn't exist
