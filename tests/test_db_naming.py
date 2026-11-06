@@ -866,6 +866,75 @@ def test_scoring_changed_refuses_until_replaced():
         log.removeHandler(h)
 
 
+def test_scoring_changed_per_channel():
+    print("\n9. Density scoring_changed is per channel after a partial "
+          "replace:")
+    from wonambi.attr import Annotations as _WA
+    from turtlewave_hdEEG import ParalEvents, SCORING_CHANGED_ADVICE
+    from turtlewave_hdEEG.annotation import CustomAnnotations
+    from turtlewave_hdEEG.density import event_density
+    chans = ['Fz', 'Cz']
+    with Workdir() as tmp:
+        rec = os.path.join(tmp, 'sub-T')
+        os.makedirs(rec)
+        ds, an = _write_recording(rec, 'RecA', 4)
+        out = os.path.join(rec, 'wonambi', 'spindle_results')
+        db = os.path.join(rec, 'wonambi', 'RecA_neural_events.db')
+
+        def spindles(annot, chan, **extra):
+            ParalEvents(ds, annot, log_level=logging.WARNING).detect_spindles(
+                method='Moelle2011', frequency=(11, 16), chan=chan,
+                stage=['NREM2'], json_dir=out, subject='sub-T',
+                cat=(1, 1, 1, 0), **extra)
+
+        spindles(an, chans)
+        # Re-score (an artefact over 40-55 s), then re-detect Fz only.
+        a = _WA(an.xml_file)
+        a.add_event('Artefact', (40.0, 55.0), chan='')
+        a.save()
+        an2 = CustomAnnotations(an.xml_file)
+        spindles(an2, ['Fz'], replace_channels=['Fz'])
+
+        conn = sqlite3.connect(db)
+        run_hash = dict(conn.execute(
+            "SELECT e.channel, MIN(d.annotation_hash) FROM events e JOIN "
+            "detection_runs d ON d.run_id = e.run_id GROUP BY e.channel"))
+        denom = {r[0] for r in conn.execute(
+            "SELECT annotation_hash FROM analysed_time")}
+        conn.close()
+        assert run_hash['Fz'] != run_hash['Cz'], run_hash
+        assert denom == {run_hash['Fz']}, (denom, run_hash)
+
+        h = _Records()
+        log = logging.getLogger('tw_test_scoring_per_channel')
+        log.propagate = False
+        log.addHandler(h)
+        try:
+            df = event_density(db, event_type='spindle', method='Moelle2011',
+                               stage=['NREM2'], logger_=log)
+        finally:
+            log.removeHandler(h)
+        flag = dict(zip(df['channel'], df['scoring_changed']))
+        print(f"   run hash per channel: "
+              f"{ {c: v[:10] for c, v in run_hash.items()} }, denominator "
+              f"{run_hash['Fz'][:10]}; scoring_changed {flag}")
+        assert flag == {'Fz': False, 'Cz': True}, flag
+        warns = [m for lv, m in h.messages if lv == logging.WARNING
+                 and 'scoring changed' in m]
+        assert len(warns) == 1 and 'channels Cz' in warns[0] \
+            and 'Fz' not in warns[0] \
+            and SCORING_CHANGED_ADVICE in warns[0], warns
+        print("   [ok] replaced Fz reads False, untouched Cz reads True; the "
+              "warning names Cz only")
+
+        # Replace the remaining channel: nothing flagged, no warning.
+        spindles(an2, ['Cz'], replace_channels=['Cz'])
+        df = event_density(db, event_type='spindle', method='Moelle2011',
+                           stage=['NREM2'])
+        assert not df['scoring_changed'].any(), df
+        print("   [ok] after replacing Cz too, no channel is flagged")
+
+
 TESTS = [
     test_resolver_order,
     test_find_databases_both_names,
@@ -875,6 +944,7 @@ TESTS = [
     test_three_recordings_one_folder,
     test_legacy_db_of_another_recording_is_skipped,
     test_scoring_changed_refuses_until_replaced,
+    test_scoring_changed_per_channel,
 ]
 
 

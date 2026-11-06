@@ -165,10 +165,14 @@ markers or detector events.
   than one, stays in the database but is hidden in the review GUI.
 - **`SCORING_CHANGED_ADVICE`** is the closing sentence of every "scoring
   changed" message, so a script user is told to use `replace_channels`.
-- `density.event_density` adds a `scoring_changed` column. It is true for an
-  event type and method whose runs used a different scoring from the one that
-  produced the denominator, and a warning names them. Rows from before 4.7
-  read false.
+- `density.event_density` adds a `scoring_changed` column, set per channel.
+  It is true for a channel whose events came from a run that used a different
+  scoring from the one that produced the denominator, so a channel re-detected
+  with `replace_channels` reads false while channels left under the old
+  scoring read true. If the denominator itself mixes two scorings, every
+  channel of that event type and method reads true. A warning names the
+  flagged channels. Rows from before 4.7, and zero-event rows, read false
+  unless the denominator mixes two scorings.
 
 ### Review sample columns (4.7)
 

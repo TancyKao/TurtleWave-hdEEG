@@ -136,8 +136,10 @@ exactly one such event exists. Any other decision stays in the database but is
 hidden in the review GUI. The run log reports how many moved and how many were
 kept.
 
-`event_density` gains a `scoring_changed` column, true when a density mixes two
-scorings. A database from before 4.7 has no fingerprints, so it reads false.
+`event_density` gains a `scoring_changed` column, true for a channel whose
+density mixes two scorings. It is set per channel, so after a
+`replace_channels` re-run only the channels left under the old scoring read
+true. A database from before 4.7 has no fingerprints, so it reads false.
 
 ## `detrend=True` now runs
 

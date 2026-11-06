@@ -14,7 +14,7 @@ Re-run any analysis that used `detrend=True`, and any detection GUI session in w
 - Databases store the recording's identity; detection refuses a recording that does not match, and both GUIs warn or unload on a mismatch.
 - `turtlewave_rename_db` console script renames an existing `neural_events.db` after its recording.
 - Detection refuses to add events when the sleep scoring changed since the existing events were detected; re-detect those channels with `replace_channels` or the GUI's "Replace and re-run".
-- Density output gains a `scoring_changed` column.
+- Density output gains a per-channel `scoring_changed` column.
 - `event_reviews` gains `sample_id` and `blind` columns, and `review_precision` gains `n_nonblind`.
 - Detection GUI shows its version.
 - Review GUI warns when a review-qc or re-run sidecar file is opened as the annotation file.
