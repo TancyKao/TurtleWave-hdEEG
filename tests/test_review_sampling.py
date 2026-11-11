@@ -330,6 +330,31 @@ def test_refusals_and_legacy():
     print("  refusals (mixed params, EGI) and legacy scope (flagged NULL): OK")
 
 
+def test_egi256_draw():
+    """An EGI HydroCel GSN 256 scope draws over the built-in region table."""
+    from turtlewave_hdEEG.utils import region_map
+    egi = [f'E{i}' for i in range(1, 257)]
+    reg = region_map(egi)
+    conn = make_db(tmpdb(), labels=egi, per_channel=4)
+    sid = rs.draw_review_sample(conn, run_id='run-B', n_total=120)
+    rows = conn.execute("SELECT channel, region, stage FROM review_samples "
+                        "WHERE sample_id = ?", (sid,)).fetchall()
+    assert rows and all(reg[c] == r for c, r, _ in rows), rows[:5]
+    assert {r for _, r, _ in rows} == set(rs.REGIONS)
+    assert not any(reg[c] == 'other' for c, _, _ in rows)
+    design = json.loads(rs._design_row(conn, sid)['design_json'])
+    assert design['region_map'] == 'egi256'
+    conn.close()
+    # 10-20 designs do not carry the key (their sample ids are unchanged)
+    conn = make_db(tmpdb())
+    sid = rs.draw_review_sample(conn, run_id='run-B')
+    assert 'region_map' not in json.loads(
+        rs._design_row(conn, sid)['design_json'])
+    conn.close()
+    print(f"  EGI 256 scope drew {len(rows)} events, no face/neck channel, "
+          f"design region_map='egi256': OK")
+
+
 def _label_all(conn, sid, reviewer, rule, uuids=None):
     rows = rs._sample_rows(conn, sid)
     for r in rows:
@@ -848,6 +873,7 @@ TESTS = [
     test_coverage_simulation,
     test_draw_scope_idempotent_and_redraw,
     test_refusals_and_legacy,
+    test_egi256_draw,
     test_precision_from_reviews,
     test_partial_review_and_order,
     test_top_up,

@@ -489,6 +489,18 @@ check('3.5', "map_regions_to_channels(['Temporal'])",
       win.map_regions_to_channels(['Temporal']) == ['T7', 'FT9'],
       repr(win.map_regions_to_channels(['Temporal'])))
 
+from turtlewave_hdEEG.utils import region_map  # noqa: E402
+win.database_channels = [f"E{i}" for i in range(1, 257)]
+_egi_occ = win.map_regions_to_channels(['Occipital'])
+_egi_want = [c for c, r in region_map(win.database_channels).items()
+             if r == 'occipital']
+check('3.6', "EGI 256: map_regions_to_channels(['Occipital']) is the "
+      "region_map occipital set (E116 in it, E241 in no region)",
+      _egi_occ == _egi_want and 'E116' in _egi_occ and len(_egi_occ) > 0
+      and 'E241' not in win.map_regions_to_channels(
+          ['Frontal', 'Central', 'Parietal', 'Temporal', 'Occipital']),
+      repr(_egi_occ[:8]))
+
 # ======================================================================= 4
 say("\n== Section 4: review GUI default channels and channel list")
 egi_plus = [f"E{i}" for i in range(1, 257)] + ['Cz']

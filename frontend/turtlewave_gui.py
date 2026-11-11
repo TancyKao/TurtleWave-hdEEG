@@ -5068,17 +5068,20 @@ class TurtleWaveGUI(QMainWindow):
 
     def map_regions_to_channels(self, regions):
         """Map region names ("Frontal", "Temporal", ...) to database channels
-        by their 10-20 / 10-5 labels (``utils.region_from_label``)."""
-        from turtlewave_hdEEG.utils import region_from_label
+        with ``utils.region_map`` over the whole loaded channel list: 10-20 /
+        10-5 labels by name, an EGI HydroCel GSN 256 net by its built-in
+        table (the regions the review GUI and the review sample use)."""
+        from turtlewave_hdEEG.utils import region_map
 
         if not hasattr(self, 'database_channels'):
             return []
 
+        by_channel = region_map(self.database_channels)
         mapped_channels = []
         for region in regions:
             wanted = str(region).lower()
             for channel in self.database_channels:
-                if region_from_label(channel) == wanted:
+                if by_channel.get(channel) == wanted:
                     mapped_channels.append(channel)
 
         return mapped_channels

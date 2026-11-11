@@ -148,10 +148,18 @@ To list every stored label on a sample, with the rules that void a stale one,
 call `read_sample_labels(conn, sample_id)`. The valid labels of a reviewer number
 `sample_progress(...)['n_reviewed']`.
 
-`draw_review_sample` raises on an empty scope (including EGI `E<n>` labels,
-which map to region `other`), when the runs of the scope have different
+`draw_review_sample` raises on an empty scope, when the runs of the scope have different
 parameters (unless `allow_mixed_params=True`), and when `n_total` is under
 twice the number of non-empty cells.
+
+EGI HydroCel GSN 256 recordings (`E1` to `E256`) are supported through a
+built-in table. A channel takes the region of its 10-10 site when it has a name,
+and of the nearest named site otherwise. The 83 face, cheek and neck sites below
+the T9/T10/P9/P10 ring are left out as `other`, because they record muscle and
+eye activity, not cortex. That is about a third of the net, so a warning about
+events outside the five regions is expected. EGI 64 and 128 nets (`E1` to `E65`
+or `E129`) are still refused, because the table does not fit them; map their
+channels to 10-20 names first.
 
 A scope detected before 4.6 has no stored figures. It is stratified by region
 and stage only, nothing is flagged, and a warning is logged. Call

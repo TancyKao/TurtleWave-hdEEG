@@ -110,6 +110,11 @@ except ImportError:
         """Library absent: no 10-20 / 10-5 mapping, every label is 'other'."""
         return 'other'
 
+try:
+    from turtlewave_hdEEG.utils import detect_montage, region_map
+except ImportError:  # library absent or older than the EGI 256 table
+    detect_montage = region_map = None
+
 logger = logging.getLogger('frontend.eeg_review_gui')
 
 
@@ -1203,10 +1208,34 @@ def _region_from_xy(x, y):
     return 'parietal'
 
 
-def _region_for_channel(channel, coords=None):
+def egi256_regions(channels):
+    """``{channel: region}`` from the library's HydroCel GSN 256 table when
+    ``channels`` (the whole channel set of the database and recording) shows
+    that net, else ``None``.
+
+    The same ``utils.region_map`` the review sampler stratifies by, so on a
+    256 net the QC table, the neighbour fallback and the sample strata use
+    one region per channel. ``None`` for 10-20 / 10-5 sets, for other EGI
+    nets (64/128, ``'egi_unknown'``) and when the library lacks the table:
+    those keep ``_region_for_channel``'s label / coordinate / index rules.
+    """
+    if region_map is None or detect_montage is None:
+        return None
+    chans = [str(c) for c in channels if c is not None]
+    if detect_montage(chans) != 'egi256':
+        return None
+    # every E1..E257 too, so a channel added by a later re-detection is
+    # still read from the table rather than by the 64/128-net rules
+    return region_map(chans + [f'E{n}' for n in range(1, 258)],
+                      montage='egi256')
+
+
+def _region_for_channel(channel, coords=None, regions=None):
     """Region for one channel.
 
-    A 10-20 / 10-5 label (``Fz``, ``F1h``, ``PPO2h``) is read from the label
+    ``regions`` (from ``egi256_regions``; given only on an EGI HydroCel GSN
+    256 net) decides every channel it holds. Otherwise a 10-20 / 10-5 label
+    (``Fz``, ``F1h``, ``PPO2h``) is read from the label
     (``region_from_label``), the same rule the review sample uses, so the
     table, the topography and the sample strata agree. The coordinate rule
     (``_region_from_xy``, cut-offs tuned on EGI nets) is used only for EGI
@@ -1215,6 +1244,8 @@ def _region_for_channel(channel, coords=None):
     EGI label falls back to the index guess.
     """
     s = str(channel)
+    if regions and s in regions:
+        return regions[s]
     egi = s.startswith('E') and s[1:].isdigit()
     if not egi:
         region = region_from_label(s)
@@ -1236,7 +1267,7 @@ AMP_TRIGGERS = (('mean_amp', 'mean'), ('p95_amp', '95th pct'),
 
 def compute_channel_qc(events_df, scored_minutes=None, artefact_intervals=None,
                         hard_z=3.5, soft_z=2.0, dead_frac=0.15, coords=None,
-                        excluded=None):
+                        excluded=None, regions=None):
     """Per-channel QC metrics + tri-state outlier flag for ONE event type.
 
     Parameters
@@ -1257,6 +1288,9 @@ def compute_channel_qc(events_df, scored_minutes=None, artefact_intervals=None,
         column of EGI ``E<n>`` labels (and labels the 10-20 / 10-5 rule
         cannot place) is derived from scalp position; see
         ``_region_for_channel``.
+    regions : dict or None
+        ``{channel: region}`` from ``egi256_regions`` over the whole channel
+        set; when given it overrides ``coords`` for the channels it holds.
     excluded : set of str or None
         Excluded channels (``channel_qc.verdict`` 'drop'). They are left out
         of the montage median and MAD and of the dead-channel median, and
@@ -1390,9 +1424,10 @@ def compute_channel_qc(events_df, scored_minutes=None, artefact_intervals=None,
         if t:
             pick[i] = metrics.index(t)
     agg['amp_z'] = stack[pick, np.arange(len(agg))] if len(agg) else []
-    # Region: from the 10-20 / 10-5 label; coordinates only for EGI labels
+    # Region: the EGI 256 table when given, else the 10-20 / 10-5 label;
+    # coordinates only for other EGI labels
     agg['region'] = agg['channel'].map(
-        lambda ch: _region_for_channel(ch, coords))
+        lambda ch: _region_for_channel(ch, coords, regions))
 
     return agg[cols]
 
@@ -8541,6 +8576,7 @@ class EventReviewGUI(QMainWindow):
                                 artefact_intervals=ivs,
                                 coords=self.detail_dock_w._coords,
                                 excluded=excluded,
+                                regions=self._montage_regions(),
                                 **self._qc_thresholds)
         # population checks: cached per run, else read in the background
         qc = self._apply_population(qc, evt, methods, freq_band)
@@ -10483,8 +10519,10 @@ class EventReviewGUI(QMainWindow):
         names, types, interp = self._eeg_channel_info()
         eeg = ChannelTypeSummary(names, types).eeg
         coords = self.detail_dock_w._coords or {}
+        regions = self._montage_regions()
         chans, source, region = neighbour_channels(
-            target, eeg, coords, region_of=lambda c: _region_for_channel(c),
+            target, eeg, coords,
+            region_of=lambda c: _region_for_channel(c, regions=regions),
             selected=self.selected_channels, k=6)
         # rank (1 = nearest) for the position rule only; no distances
         labels = _er.neighbour_labels(target, chans, source, interp)
@@ -11742,6 +11780,24 @@ class EventReviewGUI(QMainWindow):
     # ------------------------------------------------------------------
     # QC re-run package + figure / summary exports
     # ------------------------------------------------------------------
+    def _montage_regions(self):
+        """``egi256_regions`` over the open database's channels plus the
+        loaded recording's, cached until either changes (one DISTINCT query
+        per database open, not one per table row or refresh)."""
+        key = (id(self.db), getattr(self.db, 'db_path', None),
+               id(self.eeg_data), getattr(self, 'eeg_file_path', None))
+        cache = getattr(self, '_montage_regions_cache', None)
+        if cache is not None and cache[0] == key:
+            return cache[1]
+        chans = set(self._all_db_channels()) if self.db is not None else set()
+        try:
+            chans |= {str(c) for c in self._eeg_channel_info()[0]}
+        except Exception:
+            pass
+        regions = egi256_regions(sorted(chans))
+        self._montage_regions_cache = (key, regions)
+        return regions
+
     def _all_db_channels(self):
         try:
             cur = self.db.conn.cursor()

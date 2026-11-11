@@ -17,6 +17,7 @@ Re-run any analysis that used `detrend=True`, and any detection GUI session in w
 - Density output gains a per-channel `scoring_changed` column.
 - `event_reviews` gains `sample_id` and `blind` columns, and `review_precision` gains `n_nonblind`.
 - Detection GUI shows its version.
+- Review sample and precision report support EGI HydroCel GSN 256 recordings (built-in region table); `region_map` and `detect_montage` are new utilities.
 - Review GUI warns when a review-qc or re-run sidecar file is opened as the annotation file.
 - Review GUI shows a dialog when a decision fails to save.
 

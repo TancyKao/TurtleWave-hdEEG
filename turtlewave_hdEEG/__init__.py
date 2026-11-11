@@ -64,7 +64,7 @@ from .dbwrite import (ensure_event_reviews_schema, store_event_review,
                       REVIEW_REASON_CATEGORY)
 from .density import event_density, format_density_table
 from .utils import (derive_subject, normalize_subject, read_channels_from_csv,
-                    region_from_label,
+                    region_from_label, region_map, detect_montage,
                     DEFAULT_REJECT_TYPES, KNOWN_REJECT_TYPES,
                     resolve_reject_types, reject_key,
                     PUBLISHED_BAND_SW_METHODS, DEFAULT_MASSIMINI_SW_BAND,

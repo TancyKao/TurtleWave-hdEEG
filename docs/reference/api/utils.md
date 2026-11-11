@@ -21,6 +21,12 @@ selected channels the recording marks as interpolated; the detectors call the
 latter once per run. See
 [How to analyse Compumedics and other cut EEGLAB recordings](../../how-to/analyse-compumedics-recordings.md#recognise-interpolated-channels).
 
+`region_map(channels, montage='auto')` gives the region of every channel of a
+recording and `detect_montage(channels)` names the net (`'egi256'`,
+`'egi_unknown'` or `None`). On an EGI HydroCel GSN 256 set, `E1` to `E257` take a
+built-in table; every other set uses `region_from_label`. Pass the whole channel
+set, because one `E<n>` label alone does not tell the net.
+
 `quiet_wonambi_warnings()` silences two harmless `DeprecationWarning`s of the
 pinned Wonambi 7.15: the `fooof` package-deprecation notice, printed when Wonambi
 imports `fooof`, and NumPy's "Conversion of an array with ndim > 0 to a scalar is

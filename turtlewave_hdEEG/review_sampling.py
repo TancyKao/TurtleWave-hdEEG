@@ -7,7 +7,9 @@ Implements revision 2 of ``_scratch/research/event-review/sample_spec.md``
   (subject, event_type, method, freq_lower, freq_upper, stage token) --
   across every ``run_id`` in it, minus channels marked ``drop`` in
   ``channel_qc`` (or passed in ``exclude_channels``), channels outside the
-  five scalp regions of :func:`~turtlewave_hdEEG.utils.region_from_label`,
+  five scalp regions of :func:`~turtlewave_hdEEG.utils.region_map` (10-20 /
+  10-5 names, or the HydroCel GSN 256 table when the scope's ``E<n>`` labels
+  show that net),
   and events whose own epoch stage is not NREM2 / NREM3.
 * **Flag**, frozen at draw time from the stored review figures (spindles):
   ``in_band = 0`` or ``low_prominence = 1`` or ``amp_ratio < 2.0`` or
@@ -45,7 +47,7 @@ from collections import Counter, defaultdict
 import numpy as np
 
 from . import dbwrite
-from .utils import region_from_label
+from .utils import detect_montage, region_map
 
 logger = logging.getLogger('turtlewave_hdEEG.review_sampling')
 
@@ -692,14 +694,17 @@ def _population(conn, sc, exclude_channels=None, use_channel_qc=True,
     out_counts = Counter()
     no_figures = Counter()
     events = []
-    region_cache = {}
+    channels = sorted({r[1] for r in rows if r[1] is not None})
+    montage = detect_montage(channels)
+    regions = region_map(channels)
+    if montage == 'egi256':
+        log.info("Scope %s: EGI HydroCel GSN 256 labels; regions from the "
+                 "built-in 256 table", sc)
     for (uid, chan, start, end, run, stage, *figs) in rows:
         if chan in excluded:
             out_counts['channel_excluded'] += 1
             continue
-        region = region_cache.get(chan)
-        if region is None:
-            region = region_cache[chan] = region_from_label(chan)
+        region = regions.get(chan, 'other')
         if region not in REGIONS:
             out_counts[f'region:{region}'] += 1
             continue
@@ -733,11 +738,14 @@ def _population(conn, sc, exclude_channels=None, use_channel_qc=True,
                        'flag_components': None if comps is None
                        else ','.join(comps)})
     if not events:
+        hint = (" EGI 'E<n>' labels of a net other than HydroCel GSN 256 "
+                "(highest electrode number <= 129 or > 257) map to 'other' "
+                "and need a montage-specific region map."
+                if montage == 'egi_unknown' else '')
         raise ValueError(
             f"No in-scope events in {sc}: every event fell outside the five "
             f"scalp regions x NREM2/NREM3 or on an excluded channel "
-            f"({dict(out_counts)}). EGI 'E<n>' labels map to 'other' and need "
-            f"a montage-specific region map; refusing to draw nothing.")
+            f"({dict(out_counts)}).{hint} Refusing to draw nothing.")
     n_other = sum(v for k, v in out_counts.items() if k.startswith('region:'))
     if n_other > 0.10 * len(rows):
         log.warning("%d of %d scope events are on channels outside the five "
@@ -761,11 +769,12 @@ def _population(conn, sc, exclude_channels=None, use_channel_qc=True,
             'run_ids': run_ids, 'subject': subject,
             'flag_available': flag_available,
             'flag_components': (fig_needed if flag_available else []),
-            'figures_revision': SPEC_REVISION, 'population_hash': pop_hash}
+            'figures_revision': SPEC_REVISION, 'population_hash': pop_hash,
+            'montage': montage}
 
 
 def _design(pop, total, n_shared, amp_ratio_cutoff, allow_mixed_params):
-    return {
+    design = {
         'design_version': DESIGN_VERSION, 'total': int(total),
         'n_shared': int(n_shared),
         'flag_share_rule': 'ceil(max(0.5, N_hF/N_h) * n_h), <= n_h - 1',
@@ -782,6 +791,11 @@ def _design(pop, total, n_shared, amp_ratio_cutoff, allow_mixed_params):
         'census_label_n': CENSUS_LABEL_N,
         'end_time_tolerance_s': END_TIME_TOL_S,
     }
+    if pop.get('montage') == 'egi256':
+        # Recorded only when used, so 10-20 designs (and their sample ids)
+        # are unchanged.
+        design['region_map'] = 'egi256'
+    return design
 
 
 def _sample_id(sc, subject, seed, design_hash, population_hash):
@@ -986,8 +1000,9 @@ def draw_review_sample(conn, run_id=None, event_type=None, n_total=120,
     Raises
     ------
     ValueError
-        Unresolvable or empty scope (including EGI ``E<n>`` montages, whose
-        labels map to region ``'other'``), mixed parameters without
+        Unresolvable or empty scope (including EGI ``E<n>`` nets other than
+        HydroCel GSN 256, whose labels map to region ``'other'``), mixed
+        parameters without
         ``allow_mixed_params``, or ``n_total < 2 H``.
     """
     log = logger or globals()['logger']
