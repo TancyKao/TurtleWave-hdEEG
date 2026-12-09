@@ -2481,7 +2481,8 @@ def test_pac_is_reproducible_with_a_padded_block():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _synthetic_recording(tmp, stages, s_freq=128.0, seed=0):
+def _synthetic_recording(tmp, stages, s_freq=128.0, seed=0,
+                         chan_names=('Cz',)):
     """Write a scored synthetic EDF and open it as a (Dataset, Annotations).
 
     Small enough to run three real detectors in a unit test: 30 s per
@@ -2500,6 +2501,9 @@ def _synthetic_recording(tmp, stages, s_freq=128.0, seed=0):
         Sampling frequency in Hz. Default ``128.0``.
     seed : int, optional
         Seed for the noise and the per-cycle amplitude jitter. Default ``0``.
+    chan_names : sequence of str, optional
+        Channel names; every channel carries the same signal. Default
+        ``('Cz',)``.
 
     Returns
     -------
@@ -2524,8 +2528,10 @@ def _synthetic_recording(tmp, stages, s_freq=128.0, seed=0):
         sig[burst] += 30.0 * np.sin(2 * np.pi * 13.5 * (t[burst] - t0))
 
     data = create_data(datatype='ChanTime', n_trial=1, s_freq=s_freq,
-                       chan_name=['Cz'], time=(0, duration))
-    data.data[0] = np.asarray(sig, dtype='f')[None, :len(data.axis['time'][0])]
+                       chan_name=list(chan_names), time=(0, duration))
+    data.data[0] = np.tile(
+        np.asarray(sig, dtype='f')[None, :len(data.axis['time'][0])],
+        (len(chan_names), 1))
 
     edf = os.path.join(tmp, 'sub-T.edf')
     write_edf(data, edf)
@@ -5854,6 +5860,148 @@ def test_reject_set_switch_by_replace():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_arousal_threshold_warning():
+    """A whole-signal threshold with scored arousals left in is warned about.
+
+    The 4.8 default rejects Artefact only. Methods whose threshold is a mean,
+    SD, percentile or MAD of the whole analysed signal
+    (``WHOLE_SIGNAL_THRESHOLD_METHODS``) then compute it over arousal time
+    too. One WARNING per detection call, never per channel, and only when the
+    method is affected, ``Arousal`` is not rejected and the scoring holds an
+    arousal in the analysed stages. The warning changes no result.
+    """
+    print("\n36h. Testing the arousal warning for whole-signal thresholds:")
+    import logging
+    from turtlewave_hdEEG import ParalEvents, ParalSWA, ParalKC
+    from turtlewave_hdEEG.utils import (WHOLE_SIGNAL_THRESHOLD_METHODS,
+                                        threshold_from_whole_signal)
+
+    # The method table, one name at a time.
+    affected = ['Ferrarelli2007', 'Moelle2011', 'Nir2011', 'Wamsley2012',
+                'Martin2013', 'CIRUS', 'Ngo2015', 'Staresina2015',
+                'DeltaZC', 'DeltaZC-P75', 'DeltaZC-M3']
+    unaffected = ['Ray2015', 'Lacourse2018', 'Massimini2004',
+                  'AASM/Massimini2004', 'DeltaZC-F24.5', 'DeltaZC-F0']
+    assert all(threshold_from_whole_signal(m) for m in affected), \
+        [m for m in affected if not threshold_from_whole_signal(m)]
+    assert not any(threshold_from_whole_signal(m) for m in unaffected), \
+        [m for m in unaffected if threshold_from_whole_signal(m)]
+    assert threshold_from_whole_signal('Lacourse2018',
+                                       {'abs_pow_thresh': -1.0})
+    assert 'Moelle2011' in WHOLE_SIGNAL_THRESHOLD_METHODS
+    print("   [ok] method table: affected and unaffected methods as "
+          "documented; Lacourse2018 only with a negative abs_pow_thresh")
+
+    class _Grab(logging.Handler):
+        def __init__(self):
+            super().__init__(logging.WARNING)
+            self.msgs = []
+
+        def emit(self, record):
+            self.msgs.append(record.getMessage())
+
+    def warnings_of(proc, call, **kw):
+        grab = _Grab()
+        proc.logger.setLevel(logging.WARNING)
+        for h in list(proc.logger.handlers):   # keep the test output quiet
+            proc.logger.removeHandler(h)
+        proc.logger.addHandler(grab)
+        try:
+            getattr(proc, call)(**kw)
+        finally:
+            proc.logger.removeHandler(grab)
+        return [m for m in grab.msgs if 'scored arousals' in m]
+
+    tmp = tempfile.mkdtemp(prefix='tw_arousal_warn_')
+    try:
+        stages = ('NREM2', 'NREM2', 'NREM3', 'NREM3')
+        os.makedirs(os.path.join(tmp, 'a'))
+        dataset, annot = _synthetic_recording(
+            os.path.join(tmp, 'a'), stages, chan_names=('Cz', 'C4'))
+        annot.add_event('Arousal', (35.0, 45.0))        # NREM2, 10 s
+        annot.add_event('Arousal', (100.0, 104.0))      # NREM3, 4 s
+        os.makedirs(os.path.join(tmp, 'b'))
+        dataset_b, annot_b = _synthetic_recording(
+            os.path.join(tmp, 'b'), stages, chan_names=('Cz', 'C4'))
+
+        n = [0]
+
+        def sp(ds, an, **kw):
+            n[0] += 1
+            out = os.path.join(tmp, f'run{n[0]}')
+            os.makedirs(out)
+            args = dict(method='Moelle2011', chan=['Cz', 'C4'],
+                        frequency=(11, 16), stage=['NREM2'], json_dir=out,
+                        db_path=os.path.join(out, 'neural_events.db'),
+                        subject='sub-T', cat=(1, 1, 1, 0))
+            args.update(kw)
+            return warnings_of(ParalEvents(ds, an, log_level=logging.WARNING),
+                               'detect_spindles', **args)
+
+        got = sp(dataset, annot, reject_types=['Artefact'])
+        assert len(got) == 1, got
+        c = sqlite3.connect(os.path.join(tmp, 'run1', 'neural_events.db'))
+        try:
+            ran = sorted(r[0] for r in c.execute(
+                "SELECT DISTINCT channel FROM processing_status"))
+        finally:
+            c.close()
+        assert ran == ['C4', 'Cz'], ran   # both channels ran, one warning
+        assert got[0].startswith('Moelle2011 sets its threshold from the '
+                                 'whole analysed signal'), got[0]
+        # Only the NREM2 arousal is in the analysed stage.
+        assert '1 scored arousals (10 s)' in got[0], got[0]
+        assert "hide spindles" in got[0], got[0]
+        assert "reject_types=['Artefact', 'Arousal']" in got[0], got[0]
+        print("   [ok] Moelle2011, two channels, arousal in NREM2 not "
+              "rejected: one warning for the call, counting only the "
+              "analysed stage's arousal")
+        got = sp(dataset, annot, reject_types=['Artefact'],
+                 method=['Moelle2011', 'Ray2015'],
+                 stage=['NREM2', 'NREM3'])
+        assert len(got) == 1 and got[0].startswith('Moelle2011 sets') and \
+            '2 scored arousals (14 s)' in got[0], got
+        assert sp(dataset, annot, reject_types=['Artefact', 'Arousal']) \
+            == []
+        assert sp(dataset_b, annot_b, reject_types=['Artefact']) == []
+        assert sp(dataset, annot, reject_types=['Artefact'],
+                  method='Ray2015') == []
+        assert sp(dataset, annot, reject_types=['Artefact'],
+                  stage=['NREM3'], frequency=(11, 16)) != []
+        print("   [ok] no warning with Arousal rejected, with no arousals, "
+              "or for Ray2015; a multi-method run warns once, naming only "
+              "the affected method")
+
+        def sw(proc_cls, call, **kw):
+            n[0] += 1
+            out = os.path.join(tmp, f'run{n[0]}')
+            os.makedirs(out)
+            args = dict(chan=['Cz', 'C4'], stage=['NREM2', 'NREM3'],
+                        json_dir=out, subject='sub-T', cat=(1, 1, 1, 0),
+                        db_path=os.path.join(out, 'neural_events.db'),
+                        reject_types=['Artefact'])
+            args.update(kw)
+            return warnings_of(proc_cls(dataset, annot,
+                                        log_level=logging.WARNING),
+                               call, **args)
+
+        got = sw(ParalSWA, 'detect_slow_waves', method='Staresina2015')
+        assert len(got) == 1 and 'hide slow waves' in got[0] and \
+            got[0].startswith('Staresina2015 sets'), got
+        got = sw(ParalSWA, 'detect_slow_waves', method='DeltaZC-P75')
+        assert len(got) == 1 and 'hide delta waves' in got[0], got
+        assert sw(ParalSWA, 'detect_slow_waves',
+                  method='DeltaZC-F24.5') == []
+        assert sw(ParalSWA, 'detect_slow_waves',
+                  method='Massimini2004') == []
+        assert sw(ParalKC, 'detect_kcomplexes',
+                  method='AASM/Massimini2004') == []
+        print("   [ok] slow waves: Staresina2015 and DeltaZC-P75 warn once; "
+              "DeltaZC-F, Massimini2004 and the K-complex detector do not")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_pac_rows_record_their_reject_set():
     """36f: pac_coupling keys on the reject set (4.8).
 
@@ -5897,6 +6045,30 @@ def test_pac_rows_record_their_reject_set():
                 "1.25, 11.0, 16.0, 0.11, 100)", (ch,))
         c.execute("CREATE VIEW v_user_pac AS SELECT channel, mi_raw "
                   "FROM pac_coupling")
+        # User-created objects on the table: an index and a trigger that
+        # still apply after the migration, and an index on a column the
+        # migrated table does not keep (it must be skipped and logged).
+        c.execute("ALTER TABLE pac_coupling ADD COLUMN user_note TEXT")
+        c.execute("CREATE INDEX idx_user_pac_mi ON pac_coupling(mi_raw)")
+        c.execute("CREATE INDEX idx_user_pac_note ON pac_coupling(user_note)")
+        c.execute("CREATE TABLE user_pac_log (channel TEXT)")
+        c.execute("CREATE TRIGGER trg_user_pac AFTER INSERT ON pac_coupling "
+                  "BEGIN INSERT INTO user_pac_log VALUES (new.channel); END")
+        # The reviewer's stale_objs case: a trigger and a view that name the
+        # user-added column. SQLite accepts both at CREATE time on the new
+        # table, so recreating them would break every later PAC insert.
+        c.execute("CREATE TABLE user_note_log (x)")
+        c.execute("CREATE TRIGGER trg_user_note AFTER INSERT ON pac_coupling "
+                  "BEGIN INSERT INTO user_note_log VALUES (new.user_note); "
+                  "END")
+        c.execute("CREATE VIEW v_user_note AS SELECT channel, user_note "
+                  "FROM pac_coupling")
+        # A view over the table that fails to read for another reason (its
+        # other table is gone): dropped and logged, not left broken.
+        c.execute("CREATE TABLE ghost_pac (channel TEXT)")
+        c.execute("CREATE VIEW v_ghost_pac AS SELECT p.channel FROM "
+                  "pac_coupling p JOIN ghost_pac g ON g.channel = p.channel")
+        c.execute("DROP TABLE ghost_pac")
         c.commit()
         c.close()
 
@@ -5915,12 +6087,31 @@ def test_pac_rows_record_their_reject_set():
             finally:
                 c.close()
 
+        class _Grab(logging.Handler):
+            def __init__(self):
+                super().__init__(logging.WARNING)
+                self.msgs = []
+
+            def emit(self, record):
+                self.msgs.append(record.getMessage())
+
+        grab = _Grab()
+        mig_log = logging.getLogger('tw_test_pac_migration')
+        mig_log.addHandler(grab)
+        mig_log.propagate = False
         for i in (1, 2):
             conn = dbwrite.open_write_connection(db)
             try:
-                dbwrite.ensure_direct_write_schema(conn)
+                # legacy_alter_table is per connection; a caller that had it
+                # ON must get it back ON (the migration switches it ON for
+                # the rename and used to force it OFF afterwards).
+                conn.execute("PRAGMA legacy_alter_table = ON")
+                dbwrite.ensure_direct_write_schema(conn, mig_log)
+                legacy = conn.execute(
+                    "PRAGMA legacy_alter_table").fetchone()[0]
             finally:
                 conn.close()
+            assert legacy == 1, f"legacy_alter_table left at {legacy}"
             pk, rows, journal, n_view = state()
             assert pk[-1] == 'reject_types' and len(pk) == 10, pk
             assert rows == [('C3', NR, 0.11), ('C4', NR, 0.11)], rows
@@ -5929,6 +6120,89 @@ def test_pac_rows_record_their_reject_set():
         print(f"   [ok] a 4.7 table migrates: key gains reject_types, rows "
               f"kept as {NR!r}, view kept, journal 'delete' kept; the second "
               f"open changes nothing")
+        c = sqlite3.connect(db)
+        try:
+            objs = {r[0]: r[1] for r in c.execute(
+                "SELECT name, type FROM sqlite_master "
+                "WHERE tbl_name = 'pac_coupling' AND sql IS NOT NULL")}
+            assert objs.get('idx_user_pac_mi') == 'index', objs
+            assert objs.get('trg_user_pac') == 'trigger', objs
+            assert 'idx_user_pac_note' not in objs, objs
+            assert 'trg_user_note' not in objs, objs
+            views = {r[0] for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'view'")}
+            assert 'v_user_note' not in views and \
+                'v_ghost_pac' not in views and 'v_user_pac' in views, views
+            c.execute(
+                "INSERT INTO pac_coupling (subject, channel, event_type, "
+                "method, stage, phase_freq_lower, phase_freq_upper, "
+                "amp_freq_lower, amp_freq_upper, n_events) VALUES "
+                "('sub-T', 'TRG', 'x', 'm', 's', 0, 1, 2, 3, 1)")
+            assert c.execute("SELECT channel FROM user_pac_log").fetchall() \
+                == [('TRG',)]
+            c.execute("DELETE FROM pac_coupling WHERE subject = 'sub-T'")
+            c.commit()
+        finally:
+            c.close()
+        for obj in ('idx_user_pac_note', 'trg_user_note', 'v_user_note',
+                    'v_ghost_pac'):
+            skipped = [m for m in grab.msgs if repr(obj) in m]
+            assert len(skipped) == 1 and 'NOT recreated' in skipped[0], \
+                (obj, grab.msgs)
+            if obj != 'v_ghost_pac':
+                assert "'user_note'" in skipped[0], skipped[0]
+        assert not [m for m in grab.msgs
+                    if 'idx_user_pac_mi' in m or 'trg_user_pac' in m], \
+            grab.msgs
+        print("   [ok] user index and trigger recreated (trigger fires); an "
+              "index, a trigger and a view naming a dropped column skipped "
+              "with one warning each (PAC insert still works); a view that "
+              "no longer reads dropped and logged; legacy_alter_table "
+              "restored to ON")
+
+        # SQLite can end a transaction itself part-way (some errors roll
+        # back the whole transaction). The migration must then raise, not
+        # commit an autocommitted half and log "Migrated".
+        db2 = os.path.join(tmp, 'rolled_back.db')
+        c = sqlite3.connect(db2)
+        c.execute(
+            "CREATE TABLE pac_coupling (subject TEXT NOT NULL, channel TEXT "
+            "NOT NULL, event_type TEXT NOT NULL, method TEXT NOT NULL, stage "
+            "TEXT NOT NULL, phase_freq_lower REAL NOT NULL, phase_freq_upper "
+            "REAL NOT NULL, amp_freq_lower REAL NOT NULL, amp_freq_upper REAL "
+            "NOT NULL, n_events INTEGER NOT NULL, PRIMARY KEY (subject, "
+            "channel, event_type, method, stage, phase_freq_lower, "
+            "phase_freq_upper, amp_freq_lower, amp_freq_upper))")
+        c.execute("INSERT INTO pac_coupling VALUES "
+                  "('s', 'C3', 'x', 'm', 'N2', 0.5, 1.25, 11, 16, 5)")
+        c.commit()
+        c.close()
+
+        class _EndsTransaction(sqlite3.Connection):
+            """Reports the transaction as ended before the commit."""
+            @property
+            def in_transaction(self):
+                return False
+
+        conn = sqlite3.connect(db2, factory=_EndsTransaction)
+        try:
+            try:
+                dbwrite.ensure_pac_schema(conn, mig_log)
+                raised = False
+            except sqlite3.OperationalError as exc:
+                raised = 'part-way' in str(exc)
+        finally:
+            conn.close()
+        assert raised, "a transaction ended part-way was not reported"
+        c = sqlite3.connect(db2)
+        try:
+            cols = {r[1] for r in c.execute("PRAGMA table_info(pac_coupling)")}
+            n_rows = c.execute("SELECT COUNT(*) FROM pac_coupling").fetchone()
+        finally:
+            c.close()
+        assert 'reject_types' not in cols and n_rows == (1,), (cols, n_rows)
+        print("   [ok] a transaction SQLite ended part-way raises; the old "
+              "table and its row are untouched")
 
         class _FakeDataset:
             filename = os.path.join(tmp, 'x.set')
@@ -6055,6 +6329,156 @@ def test_scoring_changed_warning_caps_channels():
         assert 'E013' not in msgs[0], msgs[0]
         print("   [ok] 15 flagged channels: the warning names E001..E012 "
               "'and 3 more'; all 15 rows flagged")
+    finally:
+        cap.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_density_warns_on_events_from_another_reject_set():
+    """36i: a read whose scope holds events of another reject set warns.
+
+    ``event_density`` divides every in-scope event by the denominator of
+    the set in use, whatever set the event's run used. 4.8.0 keeps the
+    numbers and logs one warning naming the events and channels whose run
+    (``events.run_id`` -> ``detection_runs.reject_types``) recorded another
+    set. Zero-event channels have no run link and cannot be named. No
+    warning for a single-set scope or for events with no run link, and the
+    returned frame is the same as without the check.
+    """
+    print("\n36i. Testing the warning for events of another reject set:")
+    import json
+    import logging
+    import numpy as np
+    import pandas as pd
+    from wonambi import Dataset
+    from wonambi.ioeeg import write_edf
+    from turtlewave_hdEEG import dbwrite, ParalEvents, ParalSWA
+    from turtlewave_hdEEG import density as dens
+    from turtlewave_hdEEG.utils import PRE_4_8_DEFAULT_REJECT_TYPES
+
+    OLD = list(PRE_4_8_DEFAULT_REJECT_TYPES)
+    tag = 'reject_types='
+    tmp = tempfile.mkdtemp(prefix='tw_mixed_set_')
+    cap = _ListHandler('tw_test_mixed_set')
+    cap.logger.setLevel(logging.DEBUG)
+
+    def read(db, rs):
+        """Density with the check, its mixed-set warnings, and without it."""
+        cap.records.clear()
+        kw = dict(event_type='spindle', method='Moelle2011',
+                  stage=['NREM2'], reject_types=rs, logger_=cap.logger)
+        df = dens.event_density(db, **kw)
+        warned = [m for m in cap.records if 'but ' in m and tag in m
+                  and 'denominator of' in m]
+        real = dens._warn_mixed_reject_sets
+        dens._warn_mixed_reject_sets = lambda *a, **k: {}
+        try:
+            base = dens.event_density(db, **kw)
+        finally:
+            dens._warn_mixed_reject_sets = real
+        pd.testing.assert_frame_equal(df, base)
+        return df, warned
+
+    def synthetic_db(name, run_link):
+        """Two channels of events under an 'Artefact' run, or unlinked."""
+        db = os.path.join(tmp, name)
+        ParalSWA(None, None, log_level=logging.CRITICAL
+                 ).initialize_sqlite_database(db)
+        conn = dbwrite.open_write_connection(db)
+        try:
+            dbwrite.ensure_direct_write_schema(conn)
+            # A run under another set that owns no event: never compared.
+            dbwrite.record_run(conn, 'r_old', 'spindle', 'Moelle2011', 'c',
+                               json.dumps({'frequency': [11.0, 16.0]}),
+                               'None', 'normal', 'NREM2', subject='sub-M',
+                               reject_types=OLD)
+            dbwrite.record_run(conn, 'r_new', 'spindle', 'Moelle2011', 'c',
+                               json.dumps({'frequency': [11.0, 16.0]}),
+                               'None', 'normal', 'NREM2', subject='sub-M',
+                               reject_types=['Artefact'])
+            for ch in ('Cz', 'C4'):
+                for t0 in (10.0, 40.0):
+                    conn.execute(
+                        "INSERT INTO events (uuid, event_type, channel, "
+                        "start_time, end_time, duration, stage, method, "
+                        "freq_lower, freq_upper, run_id) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (dbwrite.event_uuid5('spindle', ch, t0, 'Moelle2011',
+                                             11.0, 16.0, 'NREM2'),
+                         'spindle', ch, t0, t0 + 1.0, 1.0, 'NREM2',
+                         'Moelle2011', 11.0, 16.0,
+                         'r_new' if run_link else None))
+            dbwrite.record_analysed_time(conn, 'sub-M', 'NREM2', 600.0,
+                                         reject_types=['Artefact'])
+            conn.commit()
+        finally:
+            conn.close()
+        return db
+
+    try:
+        # The probe's database: Cz detected under the 4.4-4.7 set, C4 (a
+        # 1 Hz sine, fires nothing) under 'Artefact'.
+        ds, an = _synthetic_recording(tmp, ('NREM2',) * 4,
+                                      chan_names=('Cz', 'C4'))
+        an.add_event('Arousal', (35.0, 45.0))
+        d = ds.read_data()
+        n_ = d.data[0].shape[1]
+        d.data[0][1] = (50 * np.sin(2 * np.pi * 1.0 * np.arange(n_)
+                                    / d.s_freq)).astype('f')
+        write_edf(d, os.path.join(tmp, 'sub-T.edf'))
+        ds = Dataset(os.path.join(tmp, 'sub-T.edf'))
+        work = os.path.join(tmp, 'w')
+        os.makedirs(work)
+        db = os.path.join(work, 'neural_events.db')
+        kw = dict(method='Moelle2011', frequency=(11, 16), stage=['NREM2'],
+                  cat=(1, 1, 1, 0), subject='sub-T', db_path=db,
+                  json_dir=work)
+        ParalEvents(ds, an, log_level=logging.CRITICAL).detect_spindles(
+            chan=['Cz'], reject_types=OLD, **kw)
+        ParalEvents(ds, an, log_level=logging.CRITICAL).detect_spindles(
+            chan=['C4'], reject_types=['Artefact'], **kw)
+        c = sqlite3.connect(db)
+        try:
+            by_chan = c.execute("SELECT channel, COUNT(*) FROM events "
+                                "GROUP BY channel").fetchall()
+        finally:
+            c.close()
+        assert by_chan == [('Cz', 4)], by_chan
+
+        # Read with the OLD set: Cz's events match it, and C4 (detected
+        # under 'Artefact') has no event, so nothing can name it.
+        df, warned = read(db, OLD)
+        assert warned == [], warned
+        c4 = df[df['channel'] == 'C4'].iloc[0]
+        assert c4['n_events'] == 0 and c4['density_per_min'] == 0.0, df
+        print("   [ok] reject_types=OLD: no warning; C4 (zero events, "
+              "detected under 'Artefact') cannot be checked and reads 0.0")
+
+        # Read with ['Artefact']: Cz's 4 events came from the OLD run.
+        df, warned = read(db, ['Artefact'])
+        assert len(warned) == 1, cap.records
+        w = warned[0]
+        assert ("4 event(s) on channel(s) Cz were detected with "
+                "reject_types='Arousal,Artefact,Move'") in w, w
+        assert "denominator of reject_types='Artefact'" in w, w
+        assert 'C4' not in w, w
+        cz = df[df['channel'] == 'Cz'].iloc[0]
+        assert cz['n_events'] == 4 and cz['density_per_min'] == 2.0, df
+        print("   [ok] reject_types=['Artefact']: one warning naming Cz with "
+              "4 events under 'Arousal,Artefact,Move'; density unchanged")
+
+        # A scope whose events all come from one set does not warn, even
+        # with a run of another set (owning no event) recorded.
+        df, warned = read(synthetic_db('single.db', True), ['Artefact'])
+        assert warned == [] and len(df) == 2, (warned, df)
+        print("   [ok] single-set scope: no warning")
+
+        # Events with no run link (older databases, CSV imports): no check.
+        df, warned = read(synthetic_db('unlinked.db', False), ['Artefact'])
+        assert warned == [] and len(df) == 2, (warned, df)
+        print("   [ok] unlinked events: no warning")
+        print("   [ok] every read returned the same frame as without the "
+              "check")
     finally:
         cap.close()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -8084,6 +8508,7 @@ if __name__ == "__main__":
     test_reject_set_switch_by_replace()
     test_pac_rows_record_their_reject_set()
     test_scoring_changed_warning_caps_channels()
+    test_density_warns_on_events_from_another_reject_set()
     test_comodulogram_runs_and_has_amp_by_phase_shape()
     test_pac_event_band_filter_is_exact()
     test_sw_default_band_follows_the_method()
@@ -8116,6 +8541,7 @@ if __name__ == "__main__":
     test_deltazc_migration_of_a_prechange_database()
     test_deltazc_review_sampling_flag()
     test_deltazc_review_population_counts_only_counted_waves()
+    test_arousal_threshold_warning()
 
     print("\nAll tests completed!")
 

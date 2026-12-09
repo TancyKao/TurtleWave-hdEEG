@@ -191,6 +191,171 @@ def reject_key(reject_types):
                             if str(t).strip()}))
 
 
+#: Detection methods whose amplitude threshold is a statistic (mean, SD,
+#: median, percentile, MAD) of the analysed signal as a whole, mapped to what
+#: the threshold is computed from. With the default ``cat=(1, 1, 1, 0)`` that
+#: is the channel's whole analysed signal; with another ``cat`` it is each
+#: fetched segment. Scored arousals left in the analysed signal therefore move
+#: the threshold for every event of the channel, not only near the arousal:
+#: on one real night (347 arousals, 4.8 % of N2+N3 time), Moelle2011 on one
+#: channel found 7 spindles with arousals left in and 122 with ``Arousal``
+#: rejected.
+#: Detectors in this list get one WARNING per detection call when the
+#: annotations hold arousals in the analysed stages and ``Arousal`` is not
+#: rejected (:func:`warn_arousals_in_whole_signal_threshold`).
+#:
+#: Keys are method names; ``'DeltaZC-P'`` and ``'DeltaZC-M'`` match every
+#: DeltaZC token of that rule (``'DeltaZC-P75'``, ``'DeltaZC-M3'``).
+#: ``'Lacourse2018'`` counts only when its ``abs_pow_thresh`` is negative
+#: (the adaptive form). Not listed, because their threshold does not come
+#: from the whole signal: ``Massimini2004``, ``AASM/Massimini2004`` and
+#: ``DeltaZC-F`` (fixed microvolts), ``Ray2015`` (z-score in a 60 s moving
+#: window), and ``Lacourse2018`` with its default fixed ``abs_pow_thresh``
+#: (the other three A7 thresholds are a 30 s moving z-score and a
+#: correlation). The K-complex detector uses the slow-wave entries of its
+#: method.
+WHOLE_SIGNAL_THRESHOLD_METHODS = {
+    'Ferrarelli2007': 'det_thresh x mean of the band-passed amplitude',
+    'Moelle2011': 'mean + det_thresh x SD of the sigma moving RMS',
+    'Nir2011': 'mean + det_thresh x SD of the smoothed Hilbert envelope',
+    'Wamsley2012': 'det_thresh x mean of the wavelet power',
+    'Martin2013': 'det_thresh percentile of the sigma moving RMS',
+    'CIRUS': 'median + alpha x SD of the Hilbert envelope of all epochs',
+    'Lacourse2018': ('mean + |abs_pow_thresh| x SD of log sigma power, only '
+                     'when abs_pow_thresh is negative'),
+    'Ngo2015': ('1.25 x mean trough and 1.25 x mean peak-to-peak of all '
+                'candidate waves'),
+    'Staresina2015': 'percentile of the peak-to-peak of all candidate waves',
+    'DeltaZC-P': 'percentile of the peak-to-peak of all candidate waves',
+    'DeltaZC-M': ('median + k x 1.4826 x MAD of the peak-to-peak of all '
+                  'candidate waves'),
+}
+
+
+def threshold_from_whole_signal(method, detector_params=None):
+    """Whether ``method`` sets its threshold from the whole analysed signal.
+
+    Parameters
+    ----------
+    method : str
+        Method name or DeltaZC token.
+    detector_params : dict or None, optional
+        The run's detector parameters; read only for ``Lacourse2018``
+        (``abs_pow_thresh``). Default ``None``.
+
+    Returns
+    -------
+    bool
+        True when the method is covered by
+        :data:`WHOLE_SIGNAL_THRESHOLD_METHODS`.
+    """
+    method = str(method)
+    if method == 'DeltaZC':
+        method = 'DeltaZC-P'  # the bare name is DeltaZC-P75
+    elif method.startswith('DeltaZC-'):
+        method = method[:len('DeltaZC-') + 1]
+    if method not in WHOLE_SIGNAL_THRESHOLD_METHODS:
+        return False
+    if method == 'Lacourse2018':
+        try:
+            return float((detector_params or {}).get(
+                'abs_pow_thresh', 1.25)) < 0
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _scored_arousals_in_stages(annotations, stages):
+    """Count and seconds of ``Arousal`` events inside the analysed stages.
+
+    Seconds are the overlap with epochs of a stage in ``stages`` (every
+    scored epoch when ``stages`` is empty); an arousal is counted when any
+    part of it overlaps such an epoch.
+    """
+    events = annotations.get_events(name='Arousal') or []
+    if not events:
+        return 0, 0.0
+    wanted = {str(s) for s in (stages or [])}
+    spans = sorted(
+        (float(e['start']), float(e['end']))
+        for e in (annotations.get_epochs() or [])
+        if not wanted or str(e.get('stage')) in wanted)
+    n, seconds = 0, 0.0
+    for ev in events:
+        a, b = float(ev['start']), float(ev['end'])
+        overlap = sum(max(0.0, min(b, e1) - max(a, e0)) for e0, e1 in spans
+                      if e0 < b and e1 > a)
+        if overlap > 0:
+            n += 1
+            seconds += overlap
+    return n, seconds
+
+
+def warn_arousals_in_whole_signal_threshold(methods, reject_types,
+                                            annotations, stages, event_label,
+                                            logger_=None,
+                                            detector_params=None):
+    """Warn once when arousals left in the signal can move a threshold.
+
+    Logs one WARNING when all three hold: a method of the run is in
+    :data:`WHOLE_SIGNAL_THRESHOLD_METHODS` (see
+    :func:`threshold_from_whole_signal`), ``'Arousal'`` is not in the
+    resolved reject set, and the annotations hold at least one ``Arousal``
+    event inside the analysed stages. Call it once per detection call, not
+    per channel. It changes no result.
+
+    Parameters
+    ----------
+    methods : str or list of str
+        The run's method(s).
+    reject_types : sequence of str
+        The resolved reject set (:func:`resolve_reject_types`).
+    annotations : Annotations or None
+        The scoring the run uses. ``None`` logs nothing.
+    stages : list of str or None
+        The analysed stages; ``None`` or empty means every scored epoch.
+    event_label : str
+        Plural event name for the message, e.g. ``'spindles'``.
+    logger_ : logging.Logger or None, optional
+        Where to log; ``None`` uses this module's logger.
+    detector_params : dict or None, optional
+        Passed to :func:`threshold_from_whole_signal`.
+
+    Returns
+    -------
+    bool
+        True when the warning was logged.
+    """
+    log = logger_ or logger
+    if isinstance(methods, str):
+        methods = [methods]
+    reject_types = list(reject_types or [])
+    if annotations is None or 'Arousal' in reject_types:
+        return False
+    hit = [str(m) for m in methods
+           if threshold_from_whole_signal(m, detector_params)]
+    if not hit:
+        return False
+    try:
+        n, seconds = _scored_arousals_in_stages(annotations, stages)
+    except Exception as exc:  # the check must never stop a run
+        log.debug("Arousal check for the threshold warning skipped: %s", exc)
+        return False
+    if n == 0:
+        return False
+    if len(hit) == 1:
+        who = f"{hit[0]} sets its threshold"
+    else:
+        who = (", ".join(hit[:-1]) + f" and {hit[-1]} set their thresholds")
+    log.warning(
+        "%s from the whole analysed signal, and this recording has %d scored "
+        "arousals (%.0f s) in the analysed stages that are not excluded. "
+        "Arousals can raise the threshold and hide %s. To exclude them pass "
+        "reject_types=%r.", who, n, seconds, event_label,
+        reject_types + ['Arousal'])
+    return True
+
+
 #: Default concatenation for detection: concatenate cycles, stages and
 #: discontinuous signal, keep event types separate. What the GUI and the batch
 #: drivers pass, and the only value under which a channel gets ONE threshold.

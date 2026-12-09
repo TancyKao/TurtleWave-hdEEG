@@ -12,7 +12,8 @@ from turtlewave_hdEEG import event_metrics
 from turtlewave_hdEEG.extensions import detection_threshold_values
 from turtlewave_hdEEG.utils import (derive_subject, resolve_reject_types,
                                     resolve_cat,
-                                    warn_interpolated_channels)
+                                    warn_interpolated_channels,
+                                    warn_arousals_in_whole_signal_threshold)
 import json
 import datetime
 import logging
@@ -695,6 +696,11 @@ class ParalEvents:
         # Make sure stage is a list
         if isinstance(stage, str):
             stage = [stage]
+
+        # Once per call: arousals left in move a whole-signal threshold.
+        warn_arousals_in_whole_signal_threshold(
+            method, reject_types, self.annotations, stage, 'spindles',
+            logger_=self.logger, detector_params=detector_params)
         
         # write_db=None means AUTO: the database is the store of record.
         # write_db=False is the legacy escape hatch and is the ONLY mode that

@@ -14,7 +14,8 @@ from turtlewave_hdEEG import event_metrics
 from turtlewave_hdEEG.extensions import detection_threshold_values
 from turtlewave_hdEEG.utils import (derive_subject, resolve_reject_types,
                                     resolve_cat,
-                                    warn_interpolated_channels)
+                                    warn_interpolated_channels,
+                                    warn_arousals_in_whole_signal_threshold)
 from turtlewave_hdEEG.eventprocessor import (_build_epoch_lookup,
                                              assert_scoring_covers_stages)
 
@@ -323,6 +324,10 @@ class ParalKC:
         self.logger.info(
             "Excluding %s time from detection and from the density "
             "denominator.", ", ".join(reject_types) or "no event types")
+        # Once per call: arousals left in move a whole-signal threshold.
+        warn_arousals_in_whole_signal_threshold(
+            methods, reject_types, self.annotations, stage, 'K-complexes',
+            logger_=self.logger)
 
         # Two forms of the method, deliberately kept apart:
         #   method_db  - canonical, UNESCAPED ('AASM/Massimini2004'), for

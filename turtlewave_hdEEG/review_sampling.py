@@ -74,10 +74,14 @@ NO_SAMPLE_PARTS = (
 )
 #: Appended to :data:`NO_SAMPLE_TEXT` when ``E<n>`` labels do not tell the
 #: net (4.8.0 spec 4e).
-EGI_UNKNOWN_HINT = ("These channels are numbered E1 to E{max}. If the "
-                    "recording is an EGI HydroCel GSN 256 net, open its EEG "
-                    "file first so TurtleWave can see the whole net. EGI 64 "
-                    "and 128 nets need their channels mapped to 10-20 names.")
+#: One string whether or not the caller passed ``recording_channels``: the
+#: library cannot tell a loaded EEG's list from the database's channel list.
+EGI_UNKNOWN_HINT = ("These channels are numbered E1 to E{max}, so TurtleWave "
+                    "cannot tell which EGI net they come from. If the "
+                    "recording is a HydroCel GSN 256 net and its EEG file is "
+                    "not open, open it so TurtleWave can see the whole net. "
+                    "EGI 64 and 128 nets need their channels mapped to 10-20 "
+                    "names.")
 #: Event kind -> plural noun in :data:`NO_SAMPLE_TEXT`.
 _EVENT_PLURAL = {'spindle': 'spindles', 'slow_wave': 'slow waves',
                  'delta_wave': 'delta waves', 'k_complex': 'K-complexes',
@@ -90,7 +94,15 @@ class NoSampleableEventsError(ValueError):
     oscillation).
 
     A ``ValueError``, so existing ``except ValueError`` callers still catch
-    it. The message is plain words (:data:`NO_SAMPLE_TEXT`).
+    it. The message is plain words (:data:`NO_SAMPLE_TEXT`, plus
+    :data:`EGI_UNKNOWN_HINT` when ``E<n>`` labels do not tell the net) and
+    is written for GUI users. A script caller that sees the EGI hint should
+    pass ``recording_channels=`` with the recording's full channel list
+    (for example ``dataset.header['chan_name']``) to
+    :func:`draw_review_sample`, :func:`prepare_population` or
+    :func:`preview_allocation`: a scope run on part of a HydroCel GSN 256
+    net (E85, E110, E111) cannot be told apart from a 64 or 128 net by its
+    own labels.
 
     Attributes
     ----------
@@ -967,6 +979,10 @@ def prepare_population(conn, run_id=None, event_type=None, *, scope=None,
 
     Raises
     ------
+    NoSampleableEventsError
+        As :func:`draw_review_sample`. For a scope on part of a HydroCel
+        GSN 256 net, pass ``recording_channels=`` with the recording's full
+        channel list so the net can be told.
     ValueError
         As :func:`draw_review_sample` for the scope and population.
     """
@@ -1143,7 +1159,12 @@ def draw_review_sample(conn, run_id=None, event_type=None, n_total=120,
     NoSampleableEventsError
         (a ``ValueError``) No event of the scope can be sampled, including
         EGI ``E<n>`` labels whose net cannot be told (they map to region
-        ``'other'``); the message is :data:`NO_SAMPLE_TEXT`.
+        ``'other'``); the message is :data:`NO_SAMPLE_TEXT`. A script that
+        meets this on a scope run on part of a HydroCel GSN 256 net (E85,
+        E110, E111) should pass ``recording_channels=`` with the
+        recording's full channel list (``dataset.header['chan_name']``);
+        the message does not mention the argument because it is written for
+        GUI users.
     ValueError
         Unresolvable scope, mixed parameters without
         ``allow_mixed_params``, or ``n_total < 2 H``.

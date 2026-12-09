@@ -507,6 +507,83 @@ def _capped_names(names, cap=12):
                     else "")
 
 
+def _warn_mixed_reject_sets(conn, clause, params, reject_key_used, log):
+    """Warn when events in scope were detected under another reject set.
+
+    Reads the reject set each in-scope event's run recorded
+    (``events.run_id`` -> ``detection_runs.reject_types``) over the same
+    scope as the density counts. When no run recorded another set no
+    ``events`` row is read; otherwise one grouped query reads only those
+    runs' events. Events without a run
+    link, and runs with no recorded set, are not compared. Logs at most one
+    WARNING; changes no number and writes nothing.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open connection.
+    clause : str
+        The ``WHERE ...`` clause of the density count query over ``events``
+        (empty string for no filter).
+    params : list
+        Parameters of ``clause``.
+    reject_key_used : str
+        Reject set key of the denominator being read.
+    log : logging.Logger
+        Receives the warning.
+
+    Returns
+    -------
+    dict
+        ``{reject key: {channel: n_events}}`` for the linked in-scope events
+        whose run recorded a set other than ``reject_key_used``; empty when
+        there are none or the columns involved are absent.
+    """
+    from .dbwrite import _table_columns
+    if ('run_id' not in (_table_columns(conn, 'events') or ())
+            or 'reject_types' not in (_table_columns(conn, 'detection_runs')
+                                      or ())):
+        return {}
+    # Runs of another recorded set. Usually none, and then no events row is
+    # read; otherwise only those runs' events are (idx_events_run).
+    run_key = dict(conn.execute(
+        "SELECT run_id, reject_types FROM detection_runs WHERE "
+        "reject_types IS NOT NULL AND reject_types != ?",
+        (str(reject_key_used),)).fetchall())
+    other = {}
+    if not run_key:
+        return other
+    # The run filter is a subquery, so the scope's unqualified columns
+    # (event_type, method) stay bound to events, not to detection_runs.
+    for run_id, ch, n in conn.execute(
+            "SELECT run_id, channel, COUNT(*) FROM events" + clause
+            + (" AND " if clause else " WHERE ")
+            + "run_id IN (SELECT run_id FROM detection_runs WHERE "
+            "reject_types IS NOT NULL AND reject_types != ?) "
+            "GROUP BY run_id, channel",
+            list(params) + [str(reject_key_used)]):
+        chans = other.setdefault(str(run_key[run_id]), {})
+        chans[str(ch)] = chans.get(str(ch), 0) + int(n)
+    if other:
+        parts = [
+            f"{sum(chs.values())} event(s) on channel(s) "
+            f"{_capped_names(chs)} were detected with "
+            f"reject_types='{key or '<nothing rejected>'}'"
+            for key, chs in sorted(other.items())]
+        log.warning(
+            "This read uses the denominator of reject_types='%s', but %s. "
+            "Their density is still computed against the '%s' denominator, "
+            "which is not the analysed time those events were detected in. "
+            "Read them with the reject set their runs used (reject_types=), "
+            "or re-detect those channels under one set (replace_channels=) "
+            "so the scope holds a single reject set. Channels with no events "
+            "cannot be checked: their zero rows are always reported under "
+            "the set requested.",
+            reject_key_used or '<nothing rejected>', "; ".join(parts),
+            reject_key_used or '<nothing rejected>')
+    return other
+
+
 def _scoring_changed_identities(conn, subject, reject_key_used, base_where,
                                 base_params, scope_by_identity, log):
     """Density rows that mix two scorings, resolved per channel.
@@ -753,6 +830,20 @@ def event_density(db_path, event_type=None, method=None, stage=None,
         is given without ``exclude_rejected``, or if ``reject_types`` is not
         given and the database holds denominators for more than one reject set
         (``missing='nan'`` does not soften this).
+
+    Notes
+    -----
+    The reject set selects the denominator only; the numerator counts every
+    event in scope whatever reject set the run that detected it used. When
+    some in-scope events link (``events.run_id``) to a run whose
+    ``detection_runs.reject_types`` differs from the set in use, one warning
+    names how many, under which set(s) and on which channels; their density
+    is still divided by the denominator of the set in use, which is not the
+    time they were detected in. Events with no run link (older databases,
+    CSV imports) are not checked. Zero-event channels cannot be checked at
+    all: ``processing_status`` records no run or reject set, so a channel
+    that fired nothing under one set is reported as a zero against whichever
+    set is requested, with no warning.
 
     Examples
     --------
@@ -1013,6 +1104,9 @@ def event_density(db_path, event_type=None, method=None, stage=None,
         reject_key_used, reject_types_used = resolve_stored_reject_key(
             conn, resolved_subject, reject_types, reject_artifacts,
             reject_arousals, logger=log)
+        # Events detected under another reject set are still divided by this
+        # set's denominator. Warned about, not changed (4.8.0 ruling).
+        _warn_mixed_reject_sets(conn, clause, params, reject_key_used, log)
 
         if 'reject_types' in (_table_columns(conn, 'analysed_time') or ()):
             denom_sql = ("SELECT stage, analysed_seconds, "

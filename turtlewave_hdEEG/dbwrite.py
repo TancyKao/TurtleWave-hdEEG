@@ -35,6 +35,7 @@ JSON + CSV pipeline is unaffected.
 """
 
 import os
+import re
 import ast
 import csv
 import uuid
@@ -2088,8 +2089,35 @@ def ensure_pac_schema(conn, logger=None):
     create/copy/drop/rename): the rows are kept and labelled
     :data:`PAC_REJECT_NOT_RECORDED`, because the set they were computed under
     was never stored and cannot be recovered (any caller could pass any
-    set). Views that read the table are dropped for the rename and recreated
-    from their stored SQL. Idempotent; the journal mode is not touched.
+    set).
+
+    What the migration keeps, skips and loses:
+
+    * **Kept.** Every row, with the values of every column the 4.8 table
+      has. Views whose SQL mentions ``pac_coupling``, and the indexes and
+      triggers defined on the table or on those views (including
+      user-created ones), are dropped for the rename and recreated from
+      their stored SQL.
+    * **Skipped, with a warning that quotes the SQL.** Any such view, index
+      or trigger whose SQL names a column the old table had and the new one
+      does not (a user-added column), matched as a whole word anywhere in
+      its SQL, so one that only mentions the name in a string literal or on
+      another table is skipped too. SQLite does not check column names in a
+      trigger or view body when it creates one, so recreating such a trigger
+      would make every later PAC insert fail with "no such column". A
+      recreated view is also read with a zero-row ``SELECT``; one that fails
+      is dropped again and logged the same way. Recreate a skipped object by
+      hand from the logged SQL if it still means something.
+    * **Lost.** The data in user-added columns (the new table does not have
+      them). A trigger on another table that writes to or reads such a
+      column is not looked at and will fail when it fires.
+
+    If SQLite rolls the transaction back part-way (it ends the transaction
+    itself on some errors), the function raises ``sqlite3.OperationalError``
+    instead of committing and reporting a migration. ``PRAGMA
+    legacy_alter_table`` is switched on for the rename and then put back to
+    the value it had. The migration does not VACUUM, so the database file
+    does not shrink. Idempotent; the journal mode is not touched.
 
     This lives in ``dbwrite`` rather than ``pacprocessor`` so that
     :func:`ensure_direct_write_schema` can create the table on every detection
@@ -2117,6 +2145,18 @@ def ensure_pac_schema(conn, logger=None):
         views = conn.execute(
             "SELECT name, sql FROM sqlite_master WHERE type = 'view' "
             "AND sql LIKE '%pac_coupling%'").fetchall()
+        # Indexes and triggers on the table go with DROP TABLE, and INSTEAD
+        # OF triggers on a view go with DROP VIEW. Automatic indexes (the
+        # primary key's) have NULL sql and are rebuilt by the CREATE TABLE.
+        owners = ['pac_coupling'] + [v[0] for v in views]
+        attached = conn.execute(
+            "SELECT type, name, sql FROM sqlite_master "
+            "WHERE type IN ('index', 'trigger') AND tbl_name IN (%s) "
+            "AND sql IS NOT NULL ORDER BY type, name"
+            % ",".join("?" * len(owners)), owners).fetchall()
+        legacy = conn.execute("PRAGMA legacy_alter_table").fetchone()
+        legacy = int(legacy[0]) if legacy else 0
+        skipped = []
         try:
             conn.execute("BEGIN")
             for name, _sql in views:
@@ -2124,8 +2164,13 @@ def ensure_pac_schema(conn, logger=None):
             conn.execute("DROP TABLE IF EXISTS pac_coupling_new")
             conn.execute("CREATE TABLE pac_coupling_new (%s)"
                          % _PAC_COLUMNS_SQL)
-            keep = [c for c in old_cols
-                    if c in _table_columns(conn, 'pac_coupling_new')]
+            new_cols = _table_columns(conn, 'pac_coupling_new')
+            keep = [c for c in old_cols if c in new_cols]
+            # Columns of the old table the new one lacks (user-added ones).
+            dropped = sorted(set(old_cols) - set(new_cols))
+            dropped_re = (re.compile(r'(?<![\w$])(%s)(?![\w$])' % "|".join(
+                re.escape(c) for c in dropped), re.IGNORECASE)
+                if dropped else None)
             n = conn.execute(
                 "INSERT INTO pac_coupling_new (%s, reject_types) "
                 "SELECT %s, ? FROM pac_coupling"
@@ -2137,19 +2182,55 @@ def ensure_pac_schema(conn, logger=None):
             conn.execute("PRAGMA legacy_alter_table = ON")
             conn.execute(
                 "ALTER TABLE pac_coupling_new RENAME TO pac_coupling")
-            for _name, sql in views:
-                conn.execute(sql)
+            for kind, name, sql in ([('view', v[0], v[1]) for v in views]
+                                    + list(attached)):
+                hit = dropped_re.search(sql) if dropped_re else None
+                if hit:
+                    # SQLite would accept it (it does not check names in a
+                    # trigger or view body) and fail on every later use.
+                    skipped.append((kind, name, sql, (
+                        "it names %r, a column the migrated table does not "
+                        "have" % hit.group(1))))
+                    continue
+                try:
+                    conn.execute(sql)
+                    if kind == 'view':
+                        conn.execute(
+                            'SELECT * FROM "%s" LIMIT 0'
+                            % name.replace('"', '""')).fetchall()
+                except sqlite3.Error as exc:
+                    # A failed statement rolls back only itself; the
+                    # transaction and the migrated rows stay.
+                    if kind == 'view':
+                        conn.execute('DROP VIEW IF EXISTS "%s"'
+                                     % name.replace('"', '""'))
+                    skipped.append((kind, name, sql, str(exc)))
+            if not conn.in_transaction:
+                raise sqlite3.OperationalError(
+                    "pac_coupling migration: SQLite ended the transaction "
+                    "part-way, so the migration did not complete; nothing "
+                    "was committed by this call. Check the database and "
+                    "retry.")
             conn.commit()
         except Exception:
             conn.rollback()
             raise
         finally:
-            conn.execute("PRAGMA legacy_alter_table = OFF")
+            conn.execute("PRAGMA legacy_alter_table = %d" % legacy)
         if logger is not None:
             logger.info(
                 "Migrated pac_coupling: added reject_types to the key; %d "
                 "stored row(s) labelled %r (their reject set was never "
                 "stored).", n, PAC_REJECT_NOT_RECORDED)
+        for kind, name, sql, why in skipped:
+            msg = ("pac_coupling migration: %s %r no longer applies to the "
+                   "migrated table and was NOT recreated (%s). Its SQL was: "
+                   "%s")
+            if logger is not None:
+                logger.warning(msg, kind, name, why, sql)
+            else:
+                logging.getLogger('turtlewave_hdEEG.dbwrite').warning(
+                    msg, kind, name, why, sql)
 
     conn.execute('CREATE INDEX IF NOT EXISTS idx_pac_subject ON pac_coupling(subject)')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_pac_channel ON pac_coupling(channel)')
@@ -7089,6 +7170,48 @@ def ptp_units(conn):
     return get_db_meta(conn, PTP_UNITS_KEY, None)
 
 
+class RejectSetChangedError(ValueError):
+    """Channels already hold events of this scope under another reject set.
+
+    Raised by check 4 of :func:`assert_stage_format_compatible` before a
+    detection run writes anything. Writing those channels under a different
+    reject set without replacing them would leave the events only the old
+    search could find beside the new ones, and divide the union by one set's
+    analysed time. A subclass of ``ValueError``, so callers that caught the
+    ``ValueError`` this check raised before 4.8 still catch it.
+
+    Attributes
+    ----------
+    event_type : str
+        Event type of the refused scope.
+    method : str
+        Method label(s) of the refused scope (``'_'``-joined for a
+        multi-method run).
+    channels : list of str
+        Every channel of the scope that holds rows the run would write over,
+        sorted (the message names only the first 10). Re-run them with
+        ``replace_channels``.
+    recorded : list of str
+        The recorded reject sets that differ from ``requested``, as sorted
+        :func:`turtlewave_hdEEG.utils.reject_key` strings (``''`` is the
+        empty set, "reject nothing").
+    requested : str
+        The reject key of the refused run.
+    db_path : str or None
+        The database.
+    """
+
+    def __init__(self, message, event_type, method, channels, recorded,
+                 requested, db_path):
+        super().__init__(message)
+        self.event_type = event_type
+        self.method = method
+        self.channels = list(channels)
+        self.recorded = list(recorded)
+        self.requested = requested
+        self.db_path = db_path
+
+
 def _recorded_reject_keys(conn, event_type, methods, freq_lower, freq_upper):
     """Reject sets ``detection_runs`` records for one detection scope.
 
@@ -7112,10 +7235,27 @@ def _recorded_reject_keys(conn, event_type, methods, freq_lower, freq_upper):
         Distinct :func:`turtlewave_hdEEG.utils.reject_key` values. Rows whose
         ``reject_types`` is NULL are omitted: a run that recorded no reject set
         cannot be shown to differ from anything, and guessing one would refuse
-        valid work. ``detection_runs`` keeps the row of a run whose events
-        were all replaced since, so when at least one matching run still owns
-        an event row (``events.run_id``) only those runs count; when none does
-        (CSV imports, pre-P3 rows with no ``run_id``) every matching run does.
+        valid work.
+
+    Notes
+    -----
+    The runs are narrowed in this order:
+
+    1. **Band.** Runs whose ``params_json`` names another band are dropped
+       first, so a run in another band can never decide which runs of this
+       band count.
+    2. **Live runs.** ``detection_runs`` keeps the row of a run whose events
+       were all replaced since, so when at least one remaining run still owns
+       an event row (``events.run_id``) only those runs count.
+
+    Step 2 is skipped, and every run of the band counts, when the scope
+    (event type, any spelling of the method, band; every channel) holds any
+    event row with a NULL ``run_id``. Such rows (a CSV import, including
+    ``import_parameters_csv_to_database(force=True)`` over a detected scope,
+    or pre-P3 rows) belong to no run, so no run can be shown to be stale: a
+    run whose events were re-imported without their ``run_id`` would
+    otherwise drop out, and its reject set with it, as soon as another run
+    of the band owned a row.
     """
     import json as _json
     if 'reject_types' not in (_table_columns(conn, 'detection_runs') or ()):
@@ -7126,33 +7266,52 @@ def _recorded_reject_keys(conn, event_type, methods, freq_lower, freq_upper):
             "WHERE event_type = ? AND method IN (%s) "
             "AND reject_types IS NOT NULL" % ",".join("?" * len(methods)),
             [str(event_type)] + list(methods)).fetchall()
-        live = set()
-        if rows and 'run_id' in (_table_columns(conn, 'events') or ()):
-            ids = sorted({str(r[2]) for r in rows})
-            live = {str(r[0]) for r in conn.execute(
-                "SELECT DISTINCT run_id FROM events WHERE run_id IN (%s)"
-                % ",".join("?" * len(ids)), ids)}
     except sqlite3.Error:
         return set()
-    if live:
-        rows = [r for r in rows if str(r[2]) in live]
 
-    keys = set()
-    for rt, params_json, _run_id in rows:
-        if freq_lower is not None and freq_upper is not None and params_json:
-            try:
-                band = (_json.loads(params_json) or {}).get('frequency')
-            except Exception:
-                band = None
-            if band is not None and len(band) == 2:
-                try:
-                    if (abs(float(band[0]) - float(freq_lower)) > 1e-6 or
-                            abs(float(band[1]) - float(freq_upper)) > 1e-6):
-                        continue  # a different band: a different scope
-                except (TypeError, ValueError):
-                    pass
-        keys.add(str(rt))
-    return keys
+    def _same_band(params_json):
+        """False only when params_json names a band other than this one."""
+        if freq_lower is None or freq_upper is None or not params_json:
+            return True
+        try:
+            band = (_json.loads(params_json) or {}).get('frequency')
+        except Exception:
+            return True
+        if band is None or len(band) != 2:
+            return True
+        try:
+            return (abs(float(band[0]) - float(freq_lower)) <= 1e-6 and
+                    abs(float(band[1]) - float(freq_upper)) <= 1e-6)
+        except (TypeError, ValueError):
+            return True
+
+    rows = [r for r in rows if _same_band(r[1])]
+    if rows and 'run_id' in (_table_columns(conn, 'events') or ()):
+        # Any row with no run_id (forced CSV re-import, pre-P3) means no run
+        # can be shown stale, so every run of the band counts. Accepted
+        # over-refusal: a run replaced since counts again, so a same-set run
+        # over a scope later fully replaced can be refused; the remedy is
+        # replace_channels (see assert_stage_format_compatible, check 4).
+        try:
+            unowned = conn.execute(
+                "SELECT 1 FROM events WHERE event_type = ? AND method IN (%s) "
+                "AND freq_lower IS ? AND freq_upper IS ? AND run_id IS NULL "
+                "LIMIT 1" % ",".join("?" * len(methods)),
+                [str(event_type)] + list(methods) + [
+                    None if freq_lower is None else float(freq_lower),
+                    None if freq_upper is None else float(freq_upper)],
+            ).fetchone() is not None
+            live = set()
+            if not unowned:
+                ids = sorted({str(r[2]) for r in rows})
+                live = {str(r[0]) for r in conn.execute(
+                    "SELECT DISTINCT run_id FROM events WHERE run_id IN (%s)"
+                    % ",".join("?" * len(ids)), ids)}
+        except sqlite3.Error:
+            return set()
+        if live:
+            rows = [r for r in rows if str(r[2]) in live]
+    return {str(r[0]) for r in rows}
 
 
 def assert_stage_format_compatible(conn, event_type, methods, freq_lower,
@@ -7185,13 +7344,26 @@ def assert_stage_format_compatible(conn, event_type, methods, freq_lower,
     the channels this run will write (minus ``replace_channels``; every
     channel when ``channels`` is ``None``) already hold rows of this event
     type, method and band, AND a run recorded in ``detection_runs`` for that
-    event type, method and band (any stage set, any channel; runs that still
-    own an event row preferred, see :func:`_recorded_reject_keys`) used a
-    different set. So it does NOT stop a run on channels with no rows yet from
-    using another set than the scope's other channels: one scope can hold two
-    reject sets across channels, and density readers then need
-    ``reject_types=``. It can also refuse a run because of a run over another
-    stage set in the same band.
+    event type, method and band (any stage set, any channel; runs in another
+    band are set aside first, then runs that still own an event row are
+    preferred unless the scope holds rows with no ``run_id``, see
+    :func:`_recorded_reject_keys`) used a different set. So it does NOT stop
+    a run on channels with no rows yet from using another set than the
+    scope's other channels: one scope can hold two reject sets across
+    channels, and density readers then need ``reject_types=``. It can also
+    refuse a run because of a run over another stage set in the same band.
+
+    Accepted over-refusal: once the scope holds any event row with no
+    ``run_id`` (a forced CSV re-import with
+    ``import_parameters_csv_to_database(force=True)``, a pre-P3 row, any
+    unlinked row), every recorded run of the band counts, including a run
+    whose events were all replaced since. So in a scope that was later
+    fully re-detected under set B, the replaced run's set A counts again,
+    and a run under B on channels that hold rows can be refused although
+    every live row is B. This is kept on purpose: an unlinked row cannot be
+    shown to belong to any run, and guessing would let a real mixed scope
+    through. The remedy is to re-run those channels with
+    ``replace_channels``, which skips the check for them.
 
     Two different situations produce the duplication, and both are checked
     here:
@@ -7267,12 +7439,16 @@ def assert_stage_format_compatible(conn, event_type, methods, freq_lower,
     ------
     TypeError
         If ``stage_token`` is not passed at all.
+    RejectSetChangedError
+        When ``reject_types`` is given and the scope about to be written
+        already holds rows detected under a different reject set (check 4).
+        A ``ValueError`` subclass; its ``channels``, ``recorded`` and
+        ``requested`` attributes carry the details.
     ValueError
         If ``stage_token`` is ``None``, or if the scope about to be written
-        already holds rows under a different stage token, under a different
-        method spelling, or (when ``reject_types`` is given) under a different
-        reject set, or if the database is unmarked / marked ``'per_epoch'``
-        and the scope already holds rows.
+        already holds rows under a different stage token or under a different
+        method spelling, or if the database is unmarked / marked
+        ``'per_epoch'`` and the scope already holds rows.
     """
     if stage_token is None:
         raise ValueError(
@@ -7464,10 +7640,11 @@ def assert_stage_format_compatible(conn, event_type, methods, freq_lower,
             conn, event_type, lookup_methods, freq_lower, freq_upper)
         differing = sorted(k for k in recorded if k != requested)
         if n_rows and differing:
-            chans_hit = [str(r[0]) for r in conn.execute(
+            all_hit = [str(r[0]) for r in conn.execute(
                 "SELECT DISTINCT channel FROM events WHERE " + clause
-                + " ORDER BY channel LIMIT 10", params)]
-            raise ValueError(
+                + " ORDER BY channel", params)]
+            chans_hit = all_hit[:10]
+            raise RejectSetChangedError(
                 f"{db_path or 'This database'} already holds {n_rows} "
                 f"{scope} row(s) across {int(n_chans or 0)} channel(s) "
                 f"detected with reject set(s) "
@@ -7488,7 +7665,10 @@ def assert_stage_format_compatible(conn, event_type, methods, freq_lower,
                 + f". If you meant to change the reject set, "
                 f"re-detect the whole montage with replace_channels=<all "
                 f"channels> so the old rows are deleted in the same "
-                f"transaction.")
+                f"transaction.",
+                event_type=str(event_type), method="_".join(method_list),
+                channels=all_hit, recorded=differing, requested=requested,
+                db_path=db_path)
         if logger is not None and n_rows:
             logger.debug(
                 "Reject-set check passed: this scope's recorded run(s) used "

@@ -362,8 +362,10 @@ NEEDS = ("The sample needs events on frontal, central, parietal, temporal "
 
 
 def _hint(top):
-    return (f"These channels are numbered E1 to E{top}. If the recording is "
-            f"an EGI HydroCel GSN 256 net, open its EEG file first so "
+    # Spec 4e as corrected at sign-off 2026-12-09, character for character.
+    return (f"These channels are numbered E1 to E{top}, so TurtleWave cannot "
+            f"tell which EGI net they come from. If the recording is a "
+            f"HydroCel GSN 256 net and its EEG file is not open, open it so "
             f"TurtleWave can see the whole net. EGI 64 and 128 nets need "
             f"their channels mapped to 10-20 names.")
 

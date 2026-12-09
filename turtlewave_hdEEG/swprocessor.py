@@ -17,6 +17,7 @@ from turtlewave_hdEEG.extensions import (detection_threshold_values,
 from turtlewave_hdEEG.utils import (derive_subject, resolve_reject_types,
                                     resolve_cat, resolve_sw_frequency,
                                     warn_interpolated_channels, is_deltazc,
+                                    warn_arousals_in_whole_signal_threshold,
                                     canonical_deltazc_token,
                                     check_deltazc_arguments,
                                     parse_deltazc_token, deltazc_density_note,
@@ -790,6 +791,13 @@ class ParalSWA:
         # Make sure stage is a list
         if isinstance(stage, str):
             stage = [stage]
+
+        # Once per call: arousals left in move a whole-signal threshold.
+        warn_arousals_in_whole_signal_threshold(
+            method, reject_types, self.annotations, stage,
+            'delta waves' if dz_token else
+            str(event_type).replace('_', ' ') + 's',
+            logger_=self.logger)
         
         # write_db=None means AUTO: the database is the store of record.
         # write_db=False is the legacy escape hatch and is the ONLY mode that
