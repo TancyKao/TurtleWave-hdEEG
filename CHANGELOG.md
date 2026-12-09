@@ -21,7 +21,7 @@ The default reject set is now `Artefact` only, so default results are not compar
 - `RejectSetChangedError`, a `ValueError`, when a run would write a scope's channels under another reject set without replacing them.
 - Warning when a method that sets its threshold from the whole analysed signal runs with scored arousals left in; `WHOLE_SIGNAL_THRESHOLD_METHODS` lists those methods.
 - `event_density` warns when events in scope were detected under another reject set; the numbers are not corrected, and channels with no events cannot be checked.
-- Detection GUI shows a notice about the new default and, before each run, offers the exclusion set already stored for that method and band.
+- Before each run, the detection GUI offers the exclusion set already stored for that method and band.
 - Review GUI shows its version in the status bar and in Help ▸ About.
 - Review GUI can sample part of a 256-channel EGI net.
 

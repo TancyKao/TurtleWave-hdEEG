@@ -229,7 +229,8 @@ tg.ParalKC = lambda **k: _FakeProcessor('kc')
 tg.ParalEvents = lambda **k: _FakeProcessor('spindle')
 # a three-type set, so the check proves the ticked set is passed through and
 # not just the default
-win.tick_pre_4_8_reject_types()
+for _token in ('Arousal', 'Move'):
+    win.reject_type_checks[_token].setChecked(True)
 
 run_specs = [
     ('detect_slow_waves', lambda: (
@@ -581,7 +582,7 @@ class _AnnotNoMove:
         return [] if name == 'Move' else [object()] * 12
 
 
-win.reject_type_checks['Move'].setChecked(True)   # opt-in since 4.8.0
+win.reject_type_checks['Move'].setChecked(True)   # not ticked by default
 spy.clear()
 win.write_log_once('reject_types_empty', None)     # reset the once-filter
 counts = win.refresh_reject_counts(_AnnotNoMove())

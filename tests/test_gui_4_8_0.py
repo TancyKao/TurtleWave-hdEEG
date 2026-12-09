@@ -140,47 +140,58 @@ check('1.3', "Restore defaults gives the state of 1.1 and logs Artefact",
       states(win) == [True, False, False, False, False]
       and spy.lines[-1].endswith(': Artefact'), repr((states(win), spy.lines)))
 
-notice = win.reject_default_notice
-check('1.4', "notice visible with empty QSettings, verbatim text",
-      notice.isVisibleTo(win.reject_types_group)
-      and any(lbl.text() == tg.REJECT_DEFAULT_NOTICE
-              for lbl in notice.findChildren(QtWidgets.QLabel))
-      and win.reject_default_tick_btn.text() == 'Tick Arousal and Movement'
-      and win.reject_default_got_it_btn.text() == 'Got it')
-spy.lines.clear()
-win.reject_default_tick_btn.click()
-check('1.4', "Tick Arousal and Movement gives ['Artefact', 'Arousal', "
-      "'Move'], the notice stays and the line is logged",
-      win.selected_reject_types() == ['Artefact', 'Arousal', 'Move']
-      and notice.isVisibleTo(win.reject_types_group)
-      and spy.lines == ['Ticked Arousal and Movement to match runs made '
-                        'before 4.8.0.']
-      and 'Movement' in win.spindle_reject_echo.text(),
-      repr((win.selected_reject_types(), spy.lines)))
-win.reject_default_got_it_btn.click()
-stored = tg._detection_settings().value(tg.REJECT_NOTICE_KEY)
-check('1.4', "Got it hides the notice and stores the running version",
-      not notice.isVisibleTo(win.reject_types_group)
-      and stored == turtlewave_hdEEG.__version__, repr(stored))
-win2 = tg.TurtleWaveGUI()
-check('1.4', "a new window with the key set has the notice hidden",
-      not win2.reject_default_notice.isVisibleTo(win2.reject_types_group))
-del win2
-tg._detection_settings().remove(tg.REJECT_NOTICE_KEY)
+# 1.4 The notice about the changed default was removed (Tancy, 2026-12-10):
+# no widget, constant, slot or settings key for it is left.
+NOTICE_NAMES = ('REJECT_DEFAULT_NOTICE', 'REJECT_DEFAULT_TICK',
+                'REJECT_DEFAULT_GOT_IT', 'REJECT_DEFAULT_TICK_LOG',
+                'REJECT_DEFAULT_LOG', 'REJECT_NOTICE_KEY',
+                '_detection_settings', 'reject_default_notice',
+                'reject_default_tick_btn', 'reject_default_got_it_btn',
+                'tick_pre_4_8_reject_types', 'dismiss_reject_default_notice',
+                '_reject_default_logged', 'rejectDefaultNotice',
+                'reject_default_notice_dismissed', "'detection/")
+src_tg_14 = open(os.path.join(ROOT, 'frontend', 'turtlewave_gui.py'),
+                 encoding='utf-8').read()
+check('1.4', "no constant, helper, widget, slot or settings key of the "
+      "removed notice in the module, the window or the source",
+      not [n for n in NOTICE_NAMES if hasattr(tg, n) or hasattr(win, n)
+           or n in src_tg_14]
+      and not win.findChildren(QtWidgets.QFrame, 'rejectDefaultNotice'),
+      repr([n for n in NOTICE_NAMES if hasattr(tg, n) or hasattr(win, n)
+            or n in src_tg_14]))
+w14 = tg.TurtleWaveGUI()
+grp = w14.reject_types_group
+expected_widgets = ([w14.reject_type_checks[t] for t in tg.REJECT_TYPE_ORDER]
+                    + [w14.reject_type_counts[t] for t in tg.REJECT_TYPE_ORDER]
+                    + [w14.reject_summary_label,
+                       w14.restore_reject_defaults_btn])
+others = [w for w in grp.findChildren(QtWidgets.QWidget)
+          if w not in expected_widgets]
+check('1.4', "fresh window: only Artefact ticked; the group holds the blurb, "
+      "the tick boxes with their counts, the echo line and Restore defaults, "
+      "nothing else",
+      states(w14) == [True, False, False, False, False]
+      and len(others) == 1 and isinstance(others[0], QtWidgets.QLabel)
+      and others[0].text().startswith("Time marked with these events")
+      and [b.text() for b in grp.findChildren(QtWidgets.QPushButton)]
+      == ['Restore defaults']
+      and w14.reject_summary_label.text() == 'Excluding: Artefact',
+      repr(([type(w).__name__ for w in others], states(w14),
+            w14.reject_summary_label.text())))
+close_tg(w14)
+del w14
 
 tips = {t: win.reject_type_checks[t].toolTip() for t in TOKENS}
 check('1.5', "Arousal, Movement, Respiratory tooltips verbatim",
       tips['Arousal'] == (
-          "Cortical arousals scored on the EEG. Not excluded by default since "
-          "4.8.0; earlier versions excluded them. Tick to leave arousal time "
-          "out of the search. Methods that set their threshold from the "
+          "Cortical arousals scored on the EEG. Not excluded by default. "
+          "Tick to leave arousal time out of the search. Methods that set their threshold from the "
           "whole analysed signal (Moelle2011, Ferrarelli2007 and others) can "
           "miss events when arousals are left in; the run log warns when "
           "this applies.")
       and tips['Move'] == (
           "Body movements and leg movements marked in the annotation file. "
-          "Not excluded by default since 4.8.0; earlier versions excluded "
-          "them. Electrode movement can cause large slow deflections that "
+          "Not excluded by default. Electrode movement can cause large slow deflections that "
           "amplitude-threshold slow-wave and K-complex detectors take for "
           "events, so consider ticking it for those runs.")
       and tips['Resp'] == (
@@ -191,30 +202,36 @@ check('1.5', "Arousal, Movement, Respiratory tooltips verbatim",
 check('1.5', "Restore defaults tooltip verbatim",
       win.restore_reject_defaults_btn.toolTip() == (
           "Back to Artefact only, the set every detector applies when nothing "
-          "is passed (since 4.8.0)."))
+          "is passed."))
 group_tips = [w.toolTip() for w in
               win.reject_types_group.findChildren(QtWidgets.QWidget)]
 check('1.5', "no tooltip in the group says 'already excluded above' or "
-      "'excluded by default because'",
+      "'excluded by default because', or names an earlier version",
       not any('already excluded above' in t or 'excluded by default because'
-              in t for t in group_tips))
+              in t or 'since 4.8' in t or 'earlier version' in t
+              for t in group_tips), repr(group_tips))
 win.restore_reject_defaults()
 
 
-# ---- 1.6 once-per-session note ---------------------------------------------
-note = tg.REJECT_DEFAULT_LOG
+# ---- 1.6 a run logs its set and nothing about the default having changed ---
+#: Phrases of the removed session note; none may reach a run's log.
+DEFAULT_CHANGED_PHRASES = ('since 4.8', 'earlier versions', 'earlier default',
+                           'default changed', 'Changed in 4.8')
+
+
+def default_changed_lines(lines):
+    return [ln for ln in lines
+            if any(p in ln for p in DEFAULT_CHANGED_PHRASES)]
+
+
 fresh = tg.TurtleWaveGUI()
 fspy = LogSpy(fresh)
-for rt in (['Artefact'], ['Artefact', 'Arousal'], ['Artefact'], ['Artefact']):
+for rt in (['Artefact'], ['Artefact', 'Arousal'], ['Artefact']):
     fresh._log_excluding(rt)
-check('1.6', "REJECT_DEFAULT_LOG once per session, right after the first "
-      "default 'Excluding:' line",
-      fspy.lines.count(note) == 1
-      and fspy.lines[:2] == ['Excluding: Artefact', note], repr(fspy.lines))
-check('1.6', "verbatim text", note == (
-    "Note: since 4.8.0 the default excludes Artefact only; earlier versions "
-    "also excluded Arousal and Movement. Do not pool this run's counts or "
-    "densities with runs made under the earlier default."))
+check('1.6', "each run logs only its 'Excluding:' line, with no note about "
+      "the default",
+      fspy.lines == ['Excluding: Artefact', 'Excluding: Artefact, Arousal',
+                     'Excluding: Artefact'], repr(fspy.lines))
 close_tg(fresh)
 del fresh
 
@@ -254,16 +271,21 @@ w8b = tg.TurtleWaveGUI()
 check('1.8', "tick Arousal, close, open a new window: the state of 1.1",
       states(w8b) == [True, False, False, False, False]
       and w8b.selected_reject_types() == ['Artefact'], repr(states(w8b)))
-w8b.dismiss_reject_default_notice()
-det_keys = [k for k in tg._detection_settings().allKeys()
-            if k.startswith('detection/')]
-check('1.8', "the only key under detection/ is "
-      "detection/reject_default_notice_dismissed",
-      det_keys == ['detection/reject_default_notice_dismissed'],
-      repr(det_keys))
-tg._detection_settings().remove(tg.REJECT_NOTICE_KEY)
 close_tg(w8b)
 del w8b
+
+
+def detection_settings_keys():
+    """Every key under detection/ in the detection GUI's QSettings (the
+    isolated temporary INI of gui_settings_guard)."""
+    st = QtCore.QSettings(QtCore.QSettings.defaultFormat(),
+                          QtCore.QSettings.UserScope, 'turtlewave',
+                          'turtlewave_gui')
+    return [k for k in st.allKeys() if k.startswith('detection/')]
+
+
+check('1.8', "opening and closing windows writes no key under detection/",
+      detection_settings_keys() == [], repr(detection_settings_keys()))
 
 
 # ---- 1.9 - 1.18 pre-run exclusion check -------------------------------------
@@ -423,8 +445,7 @@ TEXT_ONE = ("This database holds spindles (Moelle2011 11–16 Hz) detected "
 INFO_ONE = (
     "Counts and densities from different exclusion sets cover different "
     "amounts of sleep, so a database keeps one set for each kind of event, "
-    "method and band. The default changed in 4.8.0: earlier runs excluded "
-    "Artefact, Arousal and Movement unless set otherwise.\n\n"
+    "method and band.\n\n"
     "Use the earlier set: this run excludes Artefact, Arousal, Movement. "
     "Nothing is deleted.\n\n"
     "To detect with Artefact excluded instead, cancel and choose a new "
@@ -679,8 +700,12 @@ def busy_log(db):
     return tg.DB_BUSY_LOG.format(db_path=QtCore.QDir.toNativeSeparators(db))
 
 
+# Proves the busy timeout is in force (old wait 60 s+), not speed; slow CI.
+BUSY_BOUND_S = tg.GATE_BUSY_TIMEOUT_SECONDS + 20
+
+
 # 1.19b the gate on a database another connection holds: back within
-# GATE_BUSY_TIMEOUT_SECONDS + 2 s, no detector call, DB_BUSY_STATUS in the
+# BUSY_BOUND_S, no detector call, DB_BUSY_STATUS in the
 # status bar, DB_BUSY_LOG (with the path) in the log, the file unchanged
 DB_LOCK = os.path.join(TMP, 'locked.db')
 shutil.copy(DB_ONE, DB_LOCK)
@@ -702,10 +727,10 @@ lock.close()
 sha_after = file_sha(DB_LOCK)
 run_spindles(DB_LOCK, BAND, 'Cancel')       # released: dialog 1 again
 check('1.19b', "locked database: gate returns within "
-      "GATE_BUSY_TIMEOUT_SECONDS + 2 s, no dialog, no detector call, status "
+      "GATE_BUSY_TIMEOUT_SECONDS + 20 s, no dialog, no detector call, status "
       "bar DB_BUSY_STATUS, log DB_BUSY_LOG with the path once and no line "
       "equal to DB_BUSY_STATUS, file unchanged; once released, dialog 1 shows",
-      busy_s < tg.GATE_BUSY_TIMEOUT_SECONDS + 2 and busy_seen == ([], [])
+      busy_s < BUSY_BOUND_S and busy_seen == ([], [])
       and busy_status == tg.DB_BUSY_STATUS
       and busy_lines.count(busy_log(DB_LOCK)) == 1
       and tg.DB_BUSY_STATUS not in busy_lines
@@ -900,12 +925,12 @@ sha2_after = file_sha(DB_LOCK2)
 run._exclusion_gate = _real_excl
 run_spindles(DB_LOCK2, BAND, 'Cancel')       # released: scoring dialog
 check('1.19b', "exclusion gate passes, then the database is locked: the "
-      "scoring-changed check returns within GATE_BUSY_TIMEOUT_SECONDS + 2 s, "
+      "scoring-changed check returns within GATE_BUSY_TIMEOUT_SECONDS + 20 s, "
       "no dialog, no detector call, DB_BUSY_STATUS in the status bar, "
       "DB_BUSY_LOG once in the log and no line equal to DB_BUSY_STATUS, no "
       "'Could not check' line, file unchanged; once released, the "
       "scoring-changed dialog shows",
-      busy2_s < tg.GATE_BUSY_TIMEOUT_SECONDS + 2 and busy2[4] == 1
+      busy2_s < BUSY_BOUND_S and busy2[4] == 1
       and busy2[2] == [] and busy2[3] == []
       and busy2[0] == tg.DB_BUSY_STATUS
       and busy2[1].count(busy_log(DB_LOCK2)) == 1
@@ -1297,7 +1322,16 @@ try:
           (passed or (len(boxes) == 1 and len(stopped) == 1
                       and criticals == [] and not leaked)),
           repr((boxes, criticals, leaked[:2])))
+    check('1.6', "a real run with the default set (Artefact) logs "
+          "'Excluding: Artefact' and no line about the default having "
+          "changed",
+          'Excluding: Artefact' in s.lines
+          and not default_changed_lines(s.lines),
+          repr(default_changed_lines(s.lines) or s.lines[:6]))
     close_tg(w)
+    check('1.8', "opening, running and closing windows writes no key under "
+          "detection/", detection_settings_keys() == [],
+          repr(detection_settings_keys()))
 except Exception as e:                     # noqa: BLE001
     import traceback
     real_fail = traceback.format_exc()

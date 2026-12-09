@@ -46,7 +46,7 @@ spindles = event_processor.detect_spindles(
 
 `reject_types=list(PRE_4_8_DEFAULT_REJECT_TYPES)` says the same thing (`from turtlewave_hdEEG import PRE_4_8_DEFAULT_REJECT_TYPES`). A cohort started before 4.4 used the pre-4.4 set, usually `['Artefact', 'Arousal']`. Use the same set for `analyze_pac`, `event_density` and `read_analysed_time`.
 
-In the detection GUI, tick **Arousal** and **Movement** in **Excluded event types**, or press **Tick Arousal and Movement** in the notice above the checkboxes.
+In the detection GUI, tick **Arousal** and **Movement** under **Excluded event types**.
 
 A new cohort has no earlier results to match. Choose the set that suits the question and write it in your methods. `Move` is worth considering for slow-wave and K-complex runs, because electrode movement produces large slow deflections those detectors can take for events.
 
@@ -300,11 +300,7 @@ A file that prints `HDF5 (v7.3): False` and `events: 1` was affected. Regenerate
 
 ## What the detection GUI dialogs mean
 
-Only **Artefact** is ticked in **Excluded event types** by default, and the boxes always appear in the same order: Artefact, Arousal, Movement, Respiratory, Snoring. A notice above them reads:
-
-> Changed in 4.8.0: only Artefact is excluded by default. Earlier versions also excluded Arousal and Movement. Counts and densities from the two settings cover different amounts of sleep and are not comparable. To match runs made before 4.8.0, tick Arousal and Movement.
-
-**Got it** dismisses the notice for good: the notice does not come back in later sessions, and any later window that finds the saved setting keeps it hidden, whatever version saved it. **Tick Arousal and Movement** ticks the two boxes. **Restore defaults** returns to Artefact only. After a run that used the default, the log adds a note that the default changed.
+Only **Artefact** is ticked in **Excluded event types** by default, and the boxes always appear in the same order: Artefact, Arousal, Movement, Respiratory, Snoring. **Restore defaults** returns to Artefact only.
 
 Before each spindle, slow-wave, delta-wave and K-complex run, the GUI checks the database for that kind of event, method and band. Two dialogs can appear.
 
@@ -312,7 +308,7 @@ Before each spindle, slow-wave, delta-wave and K-complex run, the GUI checks the
 
 > This database holds spindles (Moelle2011 11–13 Hz) detected with Artefact, Arousal, Movement excluded. This run would exclude Artefact.
 
-Its explanation says that a database keeps one set for each kind of event, method and band, and that the default changed in 4.8.0. It has two buttons:
+Its explanation reads: `Counts and densities from different exclusion sets cover different amounts of sleep, so a database keeps one set for each kind of event, method and band.` It has two buttons:
 
 - **Use the earlier set** ticks the stored set and runs with it (`Use the earlier set: this run excludes Artefact, Arousal, Movement. Nothing is deleted.`).
 - **Cancel** does not run. To detect with the ticked set instead, the dialog says: `To detect with Artefact excluded instead, cancel and choose a new Output Directory: the run then writes a new database.`

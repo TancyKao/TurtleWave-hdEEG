@@ -304,15 +304,6 @@ def _min_width(box, width=None):
                 lay.rowCount(), 0, 1, lay.columnCount())
 
 
-def _detection_settings():
-    """The detection GUI's ``QSettings`` (org ``turtlewave``, app
-    ``turtlewave_gui``) in ``QSettings.defaultFormat()``, the review GUI's
-    pattern, so a test's temporary format is honoured."""
-    return QtCore.QSettings(QtCore.QSettings.defaultFormat(),
-                            QtCore.QSettings.UserScope, 'turtlewave',
-                            'turtlewave_gui')
-
-
 def snapshot_recording_folder(path):
     """Whether ``path`` is inside a re-run snapshot, and its recording folder.
 
@@ -422,16 +413,14 @@ REJECT_TYPE_TOOLTIPS = {
         "Segments the scorer flagged as bad signal, plus EEGLAB reject flags "
         "and splice (boundary) markers - never searched for events."),
     'Arousal': (
-        "Cortical arousals scored on the EEG. Not excluded by default since "
-        "4.8.0; earlier versions excluded them. Tick to leave arousal time "
-        "out of the search. Methods that set their threshold from the whole "
+        "Cortical arousals scored on the EEG. Not excluded by default. Tick "
+        "to leave arousal time out of the search. Methods that set their threshold from the whole "
         "analysed signal (Moelle2011, Ferrarelli2007 and others) can miss "
         "events when arousals are left in; the run log warns when this "
         "applies."),
     'Move': (
         "Body movements and leg movements marked in the annotation file. Not "
-        "excluded by default since 4.8.0; earlier versions excluded them. "
-        "Electrode movement can cause large slow deflections that "
+        "excluded by default. Electrode movement can cause large slow deflections that "
         "amplitude-threshold slow-wave and K-complex detectors take for "
         "events, so consider ticking it for those runs."),
     'Resp': (
@@ -453,26 +442,7 @@ PRE_4_4_REJECT_TYPES = ('Artefact', 'Arousal')
 
 #: Tooltip of the group's Restore defaults button (4.8.0 spec 1).
 RESTORE_DEFAULTS_TIP = ("Back to Artefact only, the set every detector "
-                        "applies when nothing is passed (since 4.8.0).")
-
-#: The Setup group's notice of the 4.8.0 default change, its two buttons, and
-#: the QSettings key that remembers Got it (the running version string).
-REJECT_DEFAULT_NOTICE = (
-    "Changed in 4.8.0: only Artefact is excluded by default. Earlier versions "
-    "also excluded Arousal and Movement. Counts and densities from the two "
-    "settings cover different amounts of sleep and are not comparable. To "
-    "match runs made before 4.8.0, tick Arousal and Movement.")
-REJECT_DEFAULT_TICK = 'Tick Arousal and Movement'
-REJECT_DEFAULT_GOT_IT = 'Got it'
-REJECT_DEFAULT_TICK_LOG = (
-    "Ticked Arousal and Movement to match runs made before 4.8.0.")
-REJECT_NOTICE_KEY = 'detection/reject_default_notice_dismissed'
-#: Once per session, after a run's "Excluding: ..." line, when the ticked set
-#: is the 4.8.0 default.
-REJECT_DEFAULT_LOG = (
-    "Note: since 4.8.0 the default excludes Artefact only; earlier versions "
-    "also excluded Arousal and Movement. Do not pool this run's counts or "
-    "densities with runs made under the earlier default.")
+                        "applies when nothing is passed.")
 
 #: Pre-run check (4.8.0 spec 1, Amendment B): one scope (event type, method,
 #: band) keeps one exclusion set. Dialog 1: the scope holds one set that
@@ -484,8 +454,7 @@ EXCLUSION_DIFFERS_TEXT = (
 EXCLUSION_DIFFERS_INFO = (
     "Counts and densities from different exclusion sets cover different "
     "amounts of sleep, so a database keeps one set for each kind of event, "
-    "method and band. The default changed in 4.8.0: earlier runs excluded "
-    "Artefact, Arousal and Movement unless set otherwise.")
+    "method and band.")
 EXCLUSION_KEEP_INFO = (
     "Use the earlier set: this run excludes {recorded}. Nothing is deleted.")
 EXCLUSION_NEW_FOLDER_INFO = (
@@ -1229,34 +1198,6 @@ class TurtleWaveGUI(QMainWindow):
         blurb.setStyleSheet("color: #555555;")
         outer.addWidget(blurb)
 
-        # 4.8.0 default change. Shown until Got it is pressed once; after
-        # that it stays hidden whenever REJECT_NOTICE_KEY exists, whatever
-        # version stored it (the stored value is a record, not a check).
-        notice = QtWidgets.QFrame()
-        notice.setObjectName('rejectDefaultNotice')
-        notice.setStyleSheet(
-            "QFrame#rejectDefaultNotice { border: 1px solid #888888; }")
-        notice_lay = QVBoxLayout(notice)
-        notice_text = QLabel(REJECT_DEFAULT_NOTICE)
-        notice_text.setWordWrap(True)
-        # dark grey: #888888 reads as disabled text (spec 1, notice)
-        notice_text.setStyleSheet("color: #444444;")
-        notice_lay.addWidget(notice_text)
-        notice_btns = QHBoxLayout()
-        notice_btns.addStretch(1)
-        self.reject_default_tick_btn = QPushButton(REJECT_DEFAULT_TICK)
-        self.reject_default_tick_btn.clicked.connect(
-            self.tick_pre_4_8_reject_types)
-        notice_btns.addWidget(self.reject_default_tick_btn)
-        self.reject_default_got_it_btn = QPushButton(REJECT_DEFAULT_GOT_IT)
-        self.reject_default_got_it_btn.clicked.connect(
-            self.dismiss_reject_default_notice)
-        notice_btns.addWidget(self.reject_default_got_it_btn)
-        notice_lay.addLayout(notice_btns)
-        notice.setVisible(not _detection_settings().contains(REJECT_NOTICE_KEY))
-        self.reject_default_notice = notice
-        outer.addWidget(notice)
-
         grid = QtWidgets.QGridLayout()
         grid.setColumnStretch(0, 0)
         grid.setColumnStretch(1, 1)
@@ -1391,25 +1332,6 @@ class TurtleWaveGUI(QMainWindow):
             "Restored the default excluded event types: "
             + reject_types_display(DEFAULT_REJECT_TYPES))
 
-    def tick_pre_4_8_reject_types(self):
-        """The notice's ``Tick Arousal and Movement``: ticks those two, leaves
-        the other boxes as they are and keeps the notice visible."""
-        checks = getattr(self, 'reject_type_checks', None) or {}
-        for token in ('Arousal', 'Move'):
-            if token in checks:
-                checks[token].setChecked(True)
-        self.refresh_reject_echoes()
-        self.write_log(REJECT_DEFAULT_TICK_LOG)
-
-    def dismiss_reject_default_notice(self):
-        """The notice's ``Got it``: hide it for good. Any later window that
-        finds :data:`REJECT_NOTICE_KEY` keeps the notice hidden; the version
-        stored under the key records which release it was dismissed in and is
-        not compared on startup."""
-        self.reject_default_notice.setVisible(False)
-        _detection_settings().setValue(REJECT_NOTICE_KEY,
-                                       turtlewave_version() or 'unknown')
-
     def _set_reject_types(self, reject_types):
         """Tick exactly ``reject_types`` and refresh every echo."""
         wanted = set(reject_types or ())
@@ -1419,13 +1341,8 @@ class TurtleWaveGUI(QMainWindow):
         self.refresh_reject_echoes()
 
     def _log_excluding(self, reject_types):
-        """A run's ``Excluding: ...`` line, plus :data:`REJECT_DEFAULT_LOG`
-        once per session when the set is the 4.8.0 default."""
+        """A run's ``Excluding: ...`` line."""
         self.write_log("Excluding: " + reject_types_display(reject_types))
-        if (reject_key(reject_types) == reject_key(DEFAULT_REJECT_TYPES)
-                and not getattr(self, '_reject_default_logged', False)):
-            self._reject_default_logged = True
-            self.write_log(REJECT_DEFAULT_LOG)
 
     def _report_db_busy(self, db_path):
         """A pre-run check found the database held by another process:
