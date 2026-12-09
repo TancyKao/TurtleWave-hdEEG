@@ -24,7 +24,7 @@ Upgrade every environment that reads a database before `DeltaZC` rows are writte
     sqlite3 wonambi/subject001_neural_events.db "SELECT method, COUNT(*) FROM events WHERE method LIKE 'DeltaZC-%' GROUP BY method;"
     ```
 
-4. If an environment cannot be upgraded yet, keep `DeltaZC` rows out of the database it uses. Write them to a separate database by running detection with `json_dir` pointing to a different folder.
+4. If an environment cannot be upgraded yet, keep `DeltaZC` rows out of the database it uses. Write them to a separate database by running detection with a different `db_path` (a `json_dir` beside the old one resolves to the same database, because the database is taken from the parent folder of `json_dir`).
 
 If you must read a `DeltaZC` database with an older release, filter the rows yourself. Count only `COALESCE(so_overlap, 0) = 0` rows for density, and name the slow-oscillation method in `sw_method` for any coupling run, as in
 [Run PAC Analysis](run-pac-analysis.md).

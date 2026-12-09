@@ -209,15 +209,6 @@ def review_vocabulary():
 # the number it defines.
 # ============================================================================
 
-#: The detector defaults, used only as the stated fallback when the database
-#: cannot say what a run excluded. Taken from the library when it is importable
-#: so this file cannot claim a default the detectors do not apply.
-try:
-    from turtlewave_hdEEG.utils import DEFAULT_REJECT_TYPES as _DEFAULT_REJECTS
-    DEFAULT_REJECT_TYPES = tuple(_DEFAULT_REJECTS)
-except ImportError:
-    DEFAULT_REJECT_TYPES = ('Artefact',)
-
 #: Fixed order for every set this GUI shows or returns, never derived from the
 #: default (4.8 shrank it to Artefact only). NOT alphabetical - a set must read
 #: the same here as it does in the detection GUI, and comparisons are made on

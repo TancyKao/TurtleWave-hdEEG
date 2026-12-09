@@ -13,6 +13,7 @@ Wonambi's two harmless DeprecationWarnings. Export
 """
 
 import os
+import sqlite3
 import sys
 import threading
 import json
@@ -423,7 +424,10 @@ REJECT_TYPE_TOOLTIPS = {
     'Arousal': (
         "Cortical arousals scored on the EEG. Not excluded by default since "
         "4.8.0; earlier versions excluded them. Tick to leave arousal time "
-        "out of the search."),
+        "out of the search. Methods that set their threshold from the whole "
+        "analysed signal (Moelle2011, Ferrarelli2007 and others) can miss "
+        "events when arousals are left in; the run log warns when this "
+        "applies."),
     'Move': (
         "Body movements and leg movements marked in the annotation file. Not "
         "excluded by default since 4.8.0; earlier versions excluded them. "
@@ -510,7 +514,7 @@ EXCLUSION_MIXED_INFO = (
     "writes a new database.\n\nTo bring this database back to one set, "
     "re-detect every channel holding these events with one set in a single "
     "scripted run (see Re-run detection on channels in the documentation).")
-EXCLUSION_MIXED_DETAILS = "Database: {db_path}\nSets: {sets}"
+EXCLUSION_MIXED_DETAILS = "Database: {db_path}\nSets:\n{sets}"
 EXCLUSION_CLOSE = 'Close'
 EXCLUSION_MIXED_STATUS = (
     "Detection not run: {method} {events} in this database are under {k} "
@@ -530,6 +534,72 @@ EXCLUSION_BACKSTOP = (
 #: How the backstop recognises check 4 when the library has no
 #: RejectSetChangedError: a phrase of its message.
 EXCLUSION_CHECK4_PHRASE = 'detected with reject set(s)'
+
+#: ``pac_coupling.reject_types`` of rows whose set is unknown (written before
+#: 4.8). Restated from ``turtlewave_hdEEG.dbwrite.PAC_REJECT_NOT_RECORDED`` so
+#: this module needs no library import to read a database.
+PAC_REJECT_NOT_RECORDED = '<not recorded>'
+
+#: The scope's runs are recorded but none of its events are left (the runs
+#: found none, or the events table is missing): no dialog, this line.
+EXCLUSION_EMPTY_SCOPE_LOG = (
+    "Earlier runs of {method} {events} ({lo:g}–{hi:g} Hz) in this database "
+    "left no events, so this run is not held to their exclusion set "
+    "({recorded}) and excludes {ticked}.")
+
+#: The pre-run check could not read the database within
+#: GATE_BUSY_TIMEOUT_SECONDS (another process holds it): the run is not
+#: started. DB_BUSY_STATUS in the status bar, DB_BUSY_LOG (native separators)
+#: in the log.
+DB_BUSY_STATUS = ("Detection not run: another program is using the database. "
+                  "Try Run again when it has finished.")
+DB_BUSY_LOG = (
+    "Detection not run: {db_path} is locked by another program (for example "
+    "another detection run or a script writing to it). Nothing was written. "
+    "Try Run again when it has finished; if it stays locked with nothing else "
+    "running, the database may be on a network drive, so copy it to a local "
+    "disk.")
+GATE_BUSY_TIMEOUT_SECONDS = 3.0
+#: SQLite's own messages for SQLITE_BUSY and SQLITE_LOCKED. Matched at the
+#: start of the error text, so a schema error that merely names a table or
+#: column called "locked" or "busy" is not taken for a held database.
+SQLITE_BUSY_MESSAGES = ('database is locked', 'database table is locked',
+                        'database is busy')
+
+
+def is_sqlite_busy(exc):
+    """True when ``exc`` is SQLite reporting a database another connection
+    holds (:data:`SQLITE_BUSY_MESSAGES`), not any other failure."""
+    return (isinstance(exc, sqlite3.OperationalError)
+            and str(exc).strip().lower().startswith(SQLITE_BUSY_MESSAGES))
+
+#: GUI follow-up lines written to the log panel straight after a library
+#: WARNING whose script-user remedy does not apply in this window. Keyed by the
+#: library function that logs it (``LogRecord.funcName``); the library text is
+#: left as it is.
+AROUSAL_THRESHOLD_GUI_HINT = (
+    "In this window: to exclude arousals, tick Arousal under Excluded event "
+    "types on the Setup tab and run again into a new Output Directory (this "
+    "database keeps the exclusion set these events were detected with).")
+MIXED_SETS_GUI_HINT = (
+    "In this window: these densities mix exclusion sets and should not be "
+    "reported. To get comparable densities, detect these events again into a "
+    "new Output Directory with one exclusion set ticked.")
+LIBRARY_LOG_FOLLOW_UPS = {
+    'warn_arousals_in_whole_signal_threshold': AROUSAL_THRESHOLD_GUI_HINT,
+    '_warn_mixed_reject_sets': MIXED_SETS_GUI_HINT,
+}
+
+#: verify_pac_rows, when the run's set is known and the table records sets.
+PAC_CHECK_LOG = (
+    "Database check: {total} pac_coupling row(s) for subject '{subject}' "
+    "with {ticked} excluded in {db_path}, by scope:")
+PAC_OTHER_SETS_LOG = (
+    "Also in this database for subject '{subject}': {n} pac_coupling row(s) "
+    "under other exclusion sets ({sets}). Do not pool them with this run's "
+    "rows.")
+#: How PAC_OTHER_SETS_LOG names rows with no recorded set.
+PAC_SET_NOT_RECORDED_TEXT = "set not recorded, written before 4.8.0"
 
 #: Databases from before 4.4.0 record no set: no dialog, this line once per
 #: scope per session when the set they probably used differs.
@@ -800,12 +870,43 @@ class GUILogHandler(logging.Handler):
         self.setFormatter(logging.Formatter('%(message)s'))
 
     def emit(self, record):
-        """Emit a log record to the GUI"""
-        log_message = self.format(record)
-        if record.levelno >= logging.WARNING:
-            log_message = f"{record.levelname}: {log_message}"
-        # Use the signal function to write to the GUI log
-        self.signal_fn(log_message)
+        """Emit a log record to the GUI, then the GUI's own follow-up line
+        when the record is a WARNING or above from a library logger
+        (``turtlewave_hdEEG`` tree) in a function named in
+        :data:`LIBRARY_LOG_FOLLOW_UPS`.
+
+        Any exception (a malformed library log call, or ``signal_fn`` failing
+        because the log widget is gone) goes to ``handleError`` as in
+        Python's own handlers, so it never propagates into the library code
+        that logged and stops a detection run.
+        """
+        try:
+            log_message = self.format(record)
+            if record.levelno >= logging.WARNING:
+                log_message = f"{record.levelname}: {log_message}"
+            # Use the signal function to write to the GUI log
+            self.signal_fn(log_message)
+            follow_up = (LIBRARY_LOG_FOLLOW_UPS.get(record.funcName)
+                         if (record.levelno >= logging.WARNING
+                             and (record.name == 'turtlewave_hdEEG'
+                                  or record.name.startswith(
+                                      'turtlewave_hdEEG.')))
+                         else None)
+            if follow_up:
+                self.signal_fn(follow_up)
+        except Exception:
+            self.handleError(record)
+
+    def handleError(self, record):
+        """Report a failed emit as ``logging.Handler`` does (one traceback on
+        stderr while ``logging.raiseExceptions`` is True), but never raise:
+        the stdlib version only swallows ``OSError``, so a closed or replaced
+        stderr (``ValueError``) would otherwise escape into the library call
+        that logged."""
+        try:
+            super().handleError(record)
+        except Exception:
+            pass
 
 class TurtleWaveGUI(QMainWindow):
 
@@ -1128,7 +1229,9 @@ class TurtleWaveGUI(QMainWindow):
         blurb.setStyleSheet("color: #555555;")
         outer.addWidget(blurb)
 
-        # 4.8.0 default change, until Got it is pressed once per version
+        # 4.8.0 default change. Shown until Got it is pressed once; after
+        # that it stays hidden whenever REJECT_NOTICE_KEY exists, whatever
+        # version stored it (the stored value is a record, not a check).
         notice = QtWidgets.QFrame()
         notice.setObjectName('rejectDefaultNotice')
         notice.setStyleSheet(
@@ -1136,7 +1239,8 @@ class TurtleWaveGUI(QMainWindow):
         notice_lay = QVBoxLayout(notice)
         notice_text = QLabel(REJECT_DEFAULT_NOTICE)
         notice_text.setWordWrap(True)
-        notice_text.setStyleSheet("color: #888888;")    # the tab's muted warning
+        # dark grey: #888888 reads as disabled text (spec 1, notice)
+        notice_text.setStyleSheet("color: #444444;")
         notice_lay.addWidget(notice_text)
         notice_btns = QHBoxLayout()
         notice_btns.addStretch(1)
@@ -1298,8 +1402,10 @@ class TurtleWaveGUI(QMainWindow):
         self.write_log(REJECT_DEFAULT_TICK_LOG)
 
     def dismiss_reject_default_notice(self):
-        """The notice's ``Got it``: hide it and remember that for this
-        version."""
+        """The notice's ``Got it``: hide it for good. Any later window that
+        finds :data:`REJECT_NOTICE_KEY` keeps the notice hidden; the version
+        stored under the key records which release it was dismissed in and is
+        not compared on startup."""
         self.reject_default_notice.setVisible(False)
         _detection_settings().setValue(REJECT_NOTICE_KEY,
                                        turtlewave_version() or 'unknown')
@@ -1321,6 +1427,20 @@ class TurtleWaveGUI(QMainWindow):
             self._reject_default_logged = True
             self.write_log(REJECT_DEFAULT_LOG)
 
+    def _report_db_busy(self, db_path):
+        """A pre-run check found the database held by another process:
+        :data:`DB_BUSY_STATUS` in the status bar, :data:`DB_BUSY_LOG` in the
+        log."""
+        self.statusBar().showMessage(DB_BUSY_STATUS)
+        self.write_log(DB_BUSY_LOG.format(
+            db_path=QtCore.QDir.toNativeSeparators(db_path)))
+
+    def _log_reject_sets_unreadable(self, db_path, exc):
+        """The log line of a recorded-exclusion-set read that failed."""
+        self.write_log(
+            f"Could not read the recorded exclusion sets from {db_path}: "
+            f"{type(exc).__name__}: {exc}")
+
     def _exclusion_gate(self, event_type, method, frequency):
         """Pre-run check (4.8.0 spec 1, Amendment B): one scope (event type,
         method, band) keeps one exclusion set.
@@ -1328,9 +1448,15 @@ class TurtleWaveGUI(QMainWindow):
         Reads the sets of the runs that still own events of the scope
         (``live_only``). One set equal to the ticked one, or none: no dialog
         (a pre-4.4.0 scope gets :data:`EXCLUSION_UNRECORDED_LOG` once per
-        session). One differing set: dialog 1, ``Use the earlier set`` or
-        ``Cancel``. Two or more sets: dialog 2, ``Close`` only. Nothing here
-        deletes anything.
+        session). Otherwise, when the scope holds no events (its runs found
+        none, or there is no events table): no dialog, one
+        :data:`EXCLUSION_EMPTY_SCOPE_LOG` line. One differing set: dialog 1,
+        ``Use the earlier set`` or ``Cancel``. Two or more sets: dialog 2,
+        ``Close`` only. Nothing here deletes anything. Every read shares one
+        connection with a :data:`GATE_BUSY_TIMEOUT_SECONDS` busy timeout; a
+        database another process holds gives :meth:`_report_db_busy` and no
+        run. A database that cannot be opened or read for any other reason
+        is logged as the reject-set read logs it, and the ticked set runs.
 
         Returns
         -------
@@ -1344,16 +1470,53 @@ class TurtleWaveGUI(QMainWindow):
         if not db_path or not os.path.isfile(db_path) or not frequency:
             return ticked
         lo, hi = float(frequency[0]), float(frequency[1])
-        sets = self.db_run_reject_sets(db_path, event_type, method=str(method),
-                                       frequency=(lo, hi), recorded_only=True,
-                                       live_only=True)
-        if not sets:
-            self._log_unrecorded_scope(db_path, event_type, method, lo, hi,
-                                       ticked)
+        # one read connection with a short busy timeout for every read here;
+        # a database held by another process stops the run at once instead
+        # of freezing the GUI for the 60 s default
+        conn = None
+        try:
+            conn = connect_events_db(db_path,
+                                     timeout=GATE_BUSY_TIMEOUT_SECONDS)
+            conn.execute("PRAGMA query_only = ON")
+            # BEGIN + a first read takes the shared lock for the reads
+            conn.execute("BEGIN")
+            conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+        except Exception as e:
+            if conn is not None:
+                conn.close()
+            if is_sqlite_busy(e):
+                self._report_db_busy(db_path)
+                return None
+            # unreadable (no permission, not a database, a share that
+            # refuses the file): the reject-set read's own path, which logs
+            # and lets the run go on with the ticked set
+            self._log_reject_sets_unreadable(db_path, e)
             return ticked
-        if len(sets) == 1 and reject_key(sets[0]) == reject_key(ticked):
-            return ticked
+        try:
+            sets = self.db_run_reject_sets(
+                db_path, event_type, method=str(method), frequency=(lo, hi),
+                recorded_only=True, live_only=True, conn=conn)
+            if not sets:
+                self._log_unrecorded_scope(db_path, event_type, method, lo,
+                                           hi, ticked, conn=conn)
+                return ticked
+            if len(sets) == 1 and reject_key(sets[0]) == reject_key(ticked):
+                return ticked
+            n_events = self._scope_event_count(db_path, event_type, method,
+                                               lo, hi, conn=conn)
+        finally:
+            conn.close()
         events = EVENT_PLURAL.get(event_kind(event_type, method), event_type)
+        # Runs recorded, but no event of the scope left (they found none, or
+        # the events table is missing): nothing to keep consistent with, and
+        # the dialogs' "This database holds ... events" would be false. An
+        # unreadable count (None) keeps the dialog.
+        if n_events == 0:
+            self.write_log(EXCLUSION_EMPTY_SCOPE_LOG.format(
+                method=method, events=events, lo=lo, hi=hi,
+                recorded='; '.join(reject_types_display(s) for s in sets),
+                ticked=reject_types_display(ticked)))
+            return ticked
         native = QtCore.QDir.toNativeSeparators(db_path)
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Warning)
@@ -1413,7 +1576,7 @@ class TurtleWaveGUI(QMainWindow):
         return None
 
     def _log_unrecorded_scope(self, db_path, event_type, method, lo, hi,
-                              ticked):
+                              ticked, conn=None):
         """:data:`EXCLUSION_UNRECORDED_LOG`, once per scope per session, when
         the scope holds events whose runs recorded no set (before 4.4.0) and
         the set they probably used differs from the ticked one."""
@@ -1424,10 +1587,12 @@ class TurtleWaveGUI(QMainWindow):
             logged = self._unrecorded_logged = set()
         if scope in logged:
             return
-        if not self._scope_event_count(db_path, event_type, method, lo, hi):
+        if not self._scope_event_count(db_path, event_type, method, lo, hi,
+                                       conn=conn):
             return
         old = self.db_run_reject_sets(db_path, event_type, method=str(method),
-                                      frequency=(lo, hi), recorded_only=False)
+                                      frequency=(lo, hi), recorded_only=False,
+                                      conn=conn)
         assumed = old[0] if old else list(PRE_4_4_REJECT_TYPES)
         if reject_key(assumed) == reject_key(ticked):
             return
@@ -1439,11 +1604,26 @@ class TurtleWaveGUI(QMainWindow):
             assumed=reject_types_display(assumed),
             ticked=reject_types_display(ticked)))
 
-    def _scope_event_count(self, db_path, event_type, method, lo, hi):
-        """Events of one scope (event type, method, band); 0 when unreadable."""
-        conn = None
+    def _scope_event_count(self, db_path, event_type, method, lo, hi,
+                           conn=None):
+        """Events of one scope (event type, method, band), read on ``conn``
+        when given (left open) or on a connection of its own.
+
+        Returns
+        -------
+        int or None
+            The count; ``0`` when there is no ``events`` table; ``None`` when
+            the database cannot be read (locked, corrupt), which callers must
+            not take for an empty scope.
+        """
+        own = conn is None
         try:
-            conn = connect_events_db(db_path)
+            if own:
+                conn = connect_events_db(db_path)
+            if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND "
+                    "name = 'events'").fetchone() is None:
+                return 0
             return int(conn.execute(
                 "SELECT COUNT(*) FROM events WHERE event_type = ? AND "
                 "method = ? AND ABS(freq_lower - ?) < 1e-6 AND "
@@ -1451,9 +1631,9 @@ class TurtleWaveGUI(QMainWindow):
                 (str(event_type), str(method), float(lo), float(hi))
             ).fetchone()[0] or 0)
         except Exception:
-            return 0
+            return None
         finally:
-            if conn is not None:
+            if own and conn is not None:
                 conn.close()
 
     def _exclusion_backstop(self, err, event_type, method):
@@ -6059,7 +6239,8 @@ class TurtleWaveGUI(QMainWindow):
             expect_scope = (None if params['method'] == "SW-Spindle"
                             else ('continuous', continuous_method))
             self.verify_pac_rows(params['db_path'], subject,
-                                 expect_scope=expect_scope)
+                                 expect_scope=expect_scope,
+                                 reject_types=params['reject_types'])
 
             # Store results for later use
             self.pac_results = {
@@ -7288,7 +7469,9 @@ class TurtleWaveGUI(QMainWindow):
                         channels, reject_types, annotations=None):
         """``(db_path, stale in this run, stale anywhere)`` for the scope, read
         on a read-only connection; ``(None, [], [])`` when there is nothing
-        to compare (no database, no scoring file, an older library)."""
+        to compare (no database, no scoring file, an older library);
+        ``(db_path, None, None)`` when another process holds the database
+        (:meth:`_report_db_busy`, the run must not start)."""
         if stale_scoring_channels is None:
             return None, [], []
         annot = getattr(self, 'annot_file_path', None)
@@ -7299,7 +7482,10 @@ class TurtleWaveGUI(QMainWindow):
             return None, [], []
         lo, hi = (frequency or (None, None))[:2]
         try:
-            conn = connect_events_db(db_path)
+            # short busy timeout, as in _exclusion_gate: a held database
+            # stops the run instead of freezing the GUI for 60 s per read
+            conn = connect_events_db(db_path,
+                                     timeout=GATE_BUSY_TIMEOUT_SECONDS)
             try:
                 # the same scoring object the run will get (its active
                 # rater), so both hash one rater; the file only when the
@@ -7317,6 +7503,13 @@ class TurtleWaveGUI(QMainWindow):
                                                     **kw)
             finally:
                 conn.close()
+        except sqlite3.OperationalError as e:
+            if not is_sqlite_busy(e):
+                self.write_log(f"Could not check whether the scoring changed "
+                               f"since earlier runs ({e}).")
+                return None, [], []
+            self._report_db_busy(db_path)
+            return db_path, None, None
         except Exception as e:
             # the library refuses the run itself if this check cannot run
             self.write_log(f"Could not check whether the scoring changed "
@@ -7339,6 +7532,8 @@ class TurtleWaveGUI(QMainWindow):
         db_path, stale, everywhere = self._stale_channels(
             event_type, method, frequency, stages, channels, reject_types,
             annotations=annotations)
+        if stale is None:               # database busy: already reported
+            return False, None
         if not stale:
             return True, None
         n = len(stale)
@@ -7846,7 +8041,7 @@ class TurtleWaveGUI(QMainWindow):
 
     def db_run_reject_sets(self, db_path, event_type, method=None,
                            frequency=None, recorded_only=False,
-                           live_only=False):
+                           live_only=False, conn=None):
         """The exclusion set(s) ``detection_runs`` recorded for a scope.
 
         The reject set is part of a run's identity: a density computed under
@@ -7878,6 +8073,9 @@ class TurtleWaveGUI(QMainWindow):
             no longer counts. Falls back to every run (the ``False``
             behaviour) when ``events`` has no ``run_id`` column or no event of
             the scope links to a run that yields a set. Default ``False``.
+        conn : sqlite3.Connection or None, optional
+            Read on this connection and leave it open. Default ``None`` opens
+            and closes one.
 
         Returns
         -------
@@ -7889,9 +8087,10 @@ class TurtleWaveGUI(QMainWindow):
         """
         if not db_path or not os.path.exists(db_path):
             return []
-        conn = None
+        own = conn is None
         try:
-            conn = connect_events_db(db_path)
+            if own:
+                conn = connect_events_db(db_path)
             cur = conn.cursor()
             cur.execute("PRAGMA table_info(detection_runs)")
             columns = {r[1] for r in cur.fetchall()}
@@ -7913,12 +8112,10 @@ class TurtleWaveGUI(QMainWindow):
             live = (self._live_run_ids(cur, event_type, method, frequency)
                     if live_only else None)
         except Exception as e:
-            self.write_log(
-                f"Could not read the recorded exclusion sets from {db_path}: "
-                f"{type(e).__name__}: {e}")
+            self._log_reject_sets_unreadable(db_path, e)
             return []
         finally:
-            if conn is not None:
+            if own and conn is not None:
                 conn.close()
 
         found, found_live = [], []
@@ -8226,7 +8423,8 @@ class TurtleWaveGUI(QMainWindow):
         """Export the K-complex results from the database as CSV."""
         self.export_scope_csv("K-complex", 'k_complex')
 
-    def verify_pac_rows(self, db_path, subject, expect_scope=None):
+    def verify_pac_rows(self, db_path, subject, expect_scope=None,
+                        reject_types=None):
         """Report the PAC rows the run left in the database, per scope.
 
         Read-only. A PAC run that writes CSV files but no database rows is
@@ -8235,6 +8433,13 @@ class TurtleWaveGUI(QMainWindow):
         for success. The breakdown is per ``(event_type, method)`` rather than
         a single count for the subject, because a bare count cannot tell a
         correctly labelled row from one filed under the wrong scope.
+
+        From 4.8 ``pac_coupling.reject_types`` is part of a row's key, so rows
+        of the same scope can sit under several exclusion sets. When
+        ``reject_types`` is given and the column exists, only rows of that set
+        are counted as landed (header :data:`PAC_CHECK_LOG`), and one
+        :data:`PAC_OTHER_SETS_LOG` line says how many rows of other sets are
+        also present.
 
         Parameters
         ----------
@@ -8245,12 +8450,16 @@ class TurtleWaveGUI(QMainWindow):
         expect_scope : tuple of (str, str) or None
             The ``(event_type, method)`` this run should have written. When
             given, that scope is required to be present and non-empty.
+        reject_types : iterable of str or None
+            The exclusion set this run used. ``None``, or a database without
+            the ``reject_types`` column (before 4.8), counts every set.
 
         Returns
         -------
         int or None
-            Rows for `subject` in `expect_scope`, or across all scopes when no
-            scope is given. None when the database could not be read.
+            Rows for `subject` in `expect_scope` (under `reject_types` when
+            it applies), or across all scopes when no scope is given. None
+            when the database could not be read.
         """
         conn = None
         try:
@@ -8266,11 +8475,34 @@ class TurtleWaveGUI(QMainWindow):
                     f"files under the results directory were written.")
                 self.write_log("!" * 60)
                 return 0
-            cur.execute(
-                "SELECT event_type, method, COUNT(*) FROM pac_coupling "
-                "WHERE subject = ? GROUP BY event_type, method "
-                "ORDER BY event_type, method", (subject,))
-            scopes = cur.fetchall()
+            cur.execute("PRAGMA table_info(pac_coupling)")
+            by_set = (reject_types is not None
+                      and 'reject_types' in {r[1] for r in cur.fetchall()})
+            run_key = reject_key(reject_types) if by_set else None
+            if by_set:
+                cur.execute(
+                    "SELECT event_type, method, "
+                    "       SUM(CASE WHEN reject_types = ? THEN 1 ELSE 0 END), "
+                    "       SUM(CASE WHEN reject_types = ? THEN 0 ELSE 1 END) "
+                    "FROM pac_coupling WHERE subject = ? "
+                    "GROUP BY event_type, method ORDER BY event_type, method",
+                    (run_key, run_key, subject))
+                rows = cur.fetchall()
+                scopes = [(e, m, int(n or 0)) for e, m, n, _ in rows]
+                other = {(e, m): int(o or 0) for e, m, _, o in rows}
+                cur.execute(
+                    "SELECT DISTINCT reject_types FROM pac_coupling "
+                    "WHERE subject = ? AND (reject_types IS NULL OR "
+                    "reject_types != ?) ORDER BY reject_types",
+                    (subject, run_key))
+                other_sets = [r[0] for r in cur.fetchall()]
+            else:
+                cur.execute(
+                    "SELECT event_type, method, COUNT(*) FROM pac_coupling "
+                    "WHERE subject = ? GROUP BY event_type, method "
+                    "ORDER BY event_type, method", (subject,))
+                scopes = cur.fetchall()
+                other, other_sets = {}, []
         except Exception as e:
             self.write_log(
                 f"Could not verify PAC rows in {db_path}: "
@@ -8280,37 +8512,73 @@ class TurtleWaveGUI(QMainWindow):
             if conn is not None:
                 conn.close()
 
+        def _set_name(key):
+            # '' is a real set (nothing excluded); the library's sentinel and
+            # NULL are rows whose set is unknown
+            if key is None or key == PAC_REJECT_NOT_RECORDED:
+                return PAC_SET_NOT_RECORDED_TEXT
+            return reject_types_display(key.split(',') if key else [])
+
+        ticked = _set_name(run_key) if by_set else None
+        with_set = f" with {ticked} excluded" if by_set else ""
+        # recorded sets first, in reject_key order; the unknown set last
+        # (SQLite sorts NULL first), named once even when both NULL and the
+        # sentinel are present
+        names = []
+        for k in sorted(other_sets, key=lambda k: (
+                k is None or k == PAC_REJECT_NOT_RECORDED, k or '')):
+            if _set_name(k) not in names:
+                names.append(_set_name(k))
+        also = (PAC_OTHER_SETS_LOG.format(
+            subject=subject, n=sum(other.values()), sets="; ".join(names))
+            if other_sets else None)
+        if by_set:
+            scopes = [s for s in scopes if s[2]]
         total = sum(count for _, _, count in scopes)
+        n_rows = (None if expect_scope is None else
+                  next((count for event_type, method, count in scopes
+                        if (event_type, method) == tuple(expect_scope)), 0))
         if scopes:
             self.write_log(
+                PAC_CHECK_LOG.format(total=total, subject=subject,
+                                     ticked=ticked, db_path=db_path)
+                if by_set else
                 f"Database check: {total} pac_coupling row(s) for subject "
                 f"'{subject}' in {db_path}, by scope:")
             for event_type, method, count in scopes:
                 self.write_log(
                     f"    event_type={event_type!r}, method={method!r}: "
                     f"{count} row(s)")
+            # once per check: when the expected-scope warning follows, the
+            # line goes inside its banner instead
+            if also and n_rows != 0:
+                self.write_log(also)
 
         if expect_scope is None:
             if not scopes:
                 self.write_log("!" * 60)
                 self.write_log(
                     f"!!! Database check: 0 pac_coupling rows for subject "
-                    f"'{subject}' in {db_path}. The PAC results did NOT reach "
-                    f"the database; only the CSV files were written.")
+                    f"'{subject}'{with_set} in {db_path}. The PAC results "
+                    f"did NOT reach the database; only the CSV files were "
+                    f"written.")
+                if also:
+                    self.write_log("!!! " + also)
                 self.write_log("!" * 60)
             return total
 
-        n_rows = next((count for event_type, method, count in scopes
-                       if (event_type, method) == tuple(expect_scope)), 0)
         if not n_rows:
             self.write_log("!" * 60)
             self.write_log(
                 f"!!! Database check: 0 pac_coupling rows for subject "
-                f"'{subject}' under the scope this run should have written, "
-                f"event_type={expect_scope[0]!r}, method={expect_scope[1]!r}.")
+                f"'{subject}'{with_set} under the scope this run should have "
+                f"written, event_type={expect_scope[0]!r}, "
+                f"method={expect_scope[1]!r}.")
             self.write_log(
                 "!!! The results did not reach the database under the "
                 "expected labels; only the CSV files were written.")
+            if also:
+                self.write_log("!!! " + also)
             self.write_log("!" * 60)
         return n_rows
 

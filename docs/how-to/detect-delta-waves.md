@@ -73,6 +73,7 @@ Several things to know:
 - Under `P` and `M`, a channel with fewer than 20 candidate waves gives no events. The log says so.
 - An EEGLAB recording with no event list logs the warning "yields no event list, so no boundary (splice) events could be read". The channel is then filtered as one continuous part. This is expected for a recording that was never cut, and it is a problem only if the recording was cut or concatenated.
 - A second run with a different token, for example `DeltaZC-M3` after `DeltaZC-P75`, adds a separate set of rows. Re-running the same token does not add rows.
+- The percentile rule (`DeltaZC-P`, the default) and the MAD rule (`DeltaZC-M`) take their threshold from the peak-to-peak of all candidate waves in the analysed signal, so a default delta-wave run is affected by arousals left in with the 4.8.0 default `reject_types=['Artefact']`. `DeltaZC-F` uses fixed microvolts and is not affected. When `Arousal` is not excluded and the scoring holds arousals in the analysed stages, the run logs one WARNING that ends `To exclude them pass reject_types=['Artefact', 'Arousal'].` The warning counts events named exactly `Arousal` and does not subtract arousal time that `Artefact` already covers. See [When to add Arousal](upgrade-to-4.8.0.md#when-to-add-arousal) for the full text and the methods it covers.
 
 ## Read delta waves and their density
 
@@ -109,7 +110,7 @@ from turtlewave_hdEEG.density import event_density, format_density_table
 density_df = event_density(
     db, event_type='slow_wave', method='DeltaZC-P75',
     stage=['NREM2', 'NREM3'], subject='sub-001',
-    reject_types=['Artefact', 'Arousal', 'Move'],   # must match the detection call
+    reject_types=['Artefact'],   # must match the detection call
 )
 print(format_density_table(density_df))
 ```

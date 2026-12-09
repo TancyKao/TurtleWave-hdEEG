@@ -207,11 +207,24 @@ slow_waves = event_processor.detect_slow_waves(
     # p2p_thresh=75.0 is a deliberately LOOSER floor than the paper (roughly
     # half its peak-to-peak criterion), not the published method.
     stage=['NREM2', 'NREM3'],
-    reject_types=['Artefact', 'Arousal', 'Move'],  # the 4.4 default; pass explicitly to pin it
+    reject_types=['Artefact'],  # the 4.8.0 default; pass explicitly to pin it
     json_dir='wonambi/sw_results',
     subject='sub-001',
 )
 ```
+
+!!! warning "`Ngo2015` and `Staresina2015` set their threshold from the whole analysed signal"
+    The slow-wave entries of `turtlewave_hdEEG.utils.WHOLE_SIGNAL_THRESHOLD_METHODS`
+    are `Ngo2015`, `Staresina2015` and `DeltaZC` with the percentile or MAD
+    rule. `Massimini2004` and `AASM/Massimini2004` use fixed microvolt
+    cut-offs and are not affected. With an affected method, `Arousal` not
+    excluded and scored arousals in the analysed stages, the run logs one
+    WARNING that ends `Arousals can raise the threshold and hide slow waves.
+    To exclude them pass reject_types=['Artefact', 'Arousal'].` It counts events
+    named exactly `Arousal` and does not subtract arousal time that `Artefact`
+    already covers. See
+    [When to add Arousal](upgrade-to-4.8.0.md#when-to-add-arousal) for the full
+    text.
 
 `method` also accepts `'AASM/Massimini2004'`, `'Ngo2015'`, or `'Staresina2015'`,
 or a `DeltaZC` token for delta waves (see
@@ -221,13 +234,17 @@ or a `DeltaZC` token for delta waves (see
 !!! note "`reject_types` replaces `reject_artifacts`/`reject_arousals`"
     Since 4.4, the annotation event types excluded from detection (and from
     the density denominator) are a single `reject_types` list, not two
-    booleans. The default is `['Artefact', 'Arousal', 'Move']` — `Move` is new
-    in 4.4 and matters here specifically: a movement annotation marks
-    mechanical, non-neural signal, which is exactly the failure mode an
-    amplitude-threshold slow-wave detector is vulnerable to. `Resp` and
-    `Snore` remain opt-in. `reject_artifacts=True` / `reject_arousals=True`
-    still work as deprecated shims but cannot express `Move`; use
-    `reject_types` for anything beyond the default. See
+    booleans. The default is `['Artefact']` since 4.8.0 (4.4 to 4.7:
+    `['Artefact', 'Arousal', 'Move']`). `Move` is worth considering here
+    specifically: a movement annotation marks mechanical, non-neural signal,
+    which is exactly the failure mode an amplitude-threshold slow-wave detector
+    is vulnerable to, so pass `reject_types=['Artefact', 'Move']` if your
+    annotations carry it. `Arousal`, `Resp` and `Snore` are opt-in too.
+    `reject_artifacts=True` / `reject_arousals=True` still work as deprecated
+    shims but cannot express `Move`; use `reject_types` for anything beyond the
+    default. A run that relied on the default now excludes less time, so its
+    counts differ from a 4.4 to 4.7 run: see
+    [Upgrade to 4.8.0](upgrade-to-4.8.0.md). See
     [Which events are rejected by default, and why](../explanation/overview.md#which-annotation-events-are-rejected-by-default).
 
 ### Choosing the detection band
@@ -322,7 +339,7 @@ from turtlewave_hdEEG.density import event_density, format_density_table
 density_df = event_density(
     existing_db_in('wonambi'), event_type='slow_wave', method='Massimini2004',
     stage=['NREM2', 'NREM3'], subject='sub-001',
-    reject_types=['Artefact', 'Arousal', 'Move'],  # must match the detection call
+    reject_types=['Artefact'],  # must match the detection call
 )
 print(format_density_table(density_df))
 ```

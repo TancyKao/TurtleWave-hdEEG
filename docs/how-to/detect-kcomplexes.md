@@ -66,7 +66,7 @@ kcomplexes = event_processor.detect_kcomplexes(
     min_isolation=1.0,
     polar='normal',
     stage=['NREM2'],
-    reject_types=['Artefact', 'Arousal', 'Move'],  # the 4.4 default; pass explicitly to pin it
+    reject_types=['Artefact'],  # the 4.8.0 default; pass explicitly to pin it
     cat=(1, 1, 1, 0),
     save_to_annotations=False,
     json_dir='wonambi/kc_results',
@@ -77,10 +77,12 @@ kcomplexes = event_processor.detect_kcomplexes(
 !!! note "`reject_types` replaces `reject_artifacts`/`reject_arousals`"
     Since 4.4, the annotation event types excluded from detection (and from
     the density denominator) are a single `reject_types` list, not two
-    booleans. The default is `['Artefact', 'Arousal', 'Move']`; `Resp` and
-    `Snore` remain opt-in. `reject_artifacts=True` / `reject_arousals=True`
-    still work as deprecated shims but cannot express `Move`; use
-    `reject_types` for anything beyond the default. See
+    booleans. The default is `['Artefact']` since 4.8.0 (4.4 to 4.7:
+    `['Artefact', 'Arousal', 'Move']`); `Arousal`, `Move`, `Resp` and `Snore`
+    are opt-in. `reject_artifacts=True` / `reject_arousals=True` still work as
+    deprecated shims but cannot express `Move`; use `reject_types` for
+    anything beyond the default. A run that relied on the default now excludes
+    less time: see [Upgrade to 4.8.0](upgrade-to-4.8.0.md). See
     [Which events are rejected by default, and why](../explanation/overview.md#which-annotation-events-are-rejected-by-default).
 
 !!! tip "K-complexes are the one case with a genuine `Resp` opt-in"
@@ -162,7 +164,7 @@ from turtlewave_hdEEG.density import event_density, format_density_table
 density_df = event_density(
     existing_db_in('wonambi'), event_type='k_complex',
     method='AASM/Massimini2004', stage=['NREM2'], subject='sub-001',
-    reject_types=['Artefact', 'Arousal', 'Move'],  # must match the detection call
+    reject_types=['Artefact'],  # must match the detection call
 )
 print(format_density_table(density_df))
 ```

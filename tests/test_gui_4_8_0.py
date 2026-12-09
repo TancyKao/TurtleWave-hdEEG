@@ -26,6 +26,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
+from types import SimpleNamespace
 
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, 'reconfigure'):
@@ -171,7 +173,10 @@ check('1.5', "Arousal, Movement, Respiratory tooltips verbatim",
       tips['Arousal'] == (
           "Cortical arousals scored on the EEG. Not excluded by default since "
           "4.8.0; earlier versions excluded them. Tick to leave arousal time "
-          "out of the search.")
+          "out of the search. Methods that set their threshold from the "
+          "whole analysed signal (Moelle2011, Ferrarelli2007 and others) can "
+          "miss events when arousals are left in; the run log warns when "
+          "this applies.")
       and tips['Move'] == (
           "Body movements and leg movements marked in the annotation file. "
           "Not excluded by default since 4.8.0; earlier versions excluded "
@@ -230,12 +235,14 @@ check('1.7', "import turtlewave_hdEEG works without PyQt5",
 rc, out, err = py(
     "import sys; sys.modules['turtlewave_hdEEG'] = None; "
     "import frontend.turtlewave_gui as tg, frontend.eeg_review_gui as rg; "
-    "print(tg.DEFAULT_REJECT_TYPES, rg.DEFAULT_REJECT_TYPES, "
+    "print(tg.DEFAULT_REJECT_TYPES, "
+    "hasattr(rg, 'DEFAULT_REJECT_TYPES'), "
     "tg.REJECT_TYPE_ORDER[:5] == rg.REJECT_TYPE_ORDER[:5] == "
     "('Artefact', 'Arousal', 'Move', 'Resp', 'Snore'))")
-check('1.7', "both GUI modules import with the library absent; fallback "
-      "('Artefact',)", rc == 0
-      and out == "('Artefact',) ('Artefact',) True",
+check('1.7', "both GUI modules import with the library absent; detection "
+      "GUI fallback ('Artefact',); the review GUI holds no default set of "
+      "its own (it reads the set each run recorded)", rc == 0
+      and out == "('Artefact',) False True",
       repr((rc, out, err[-300:])))
 
 # ---- 1.8 the ticked set is not remembered -----------------------------------
@@ -526,7 +533,7 @@ for ticked_set, chans in ((['Artefact'], ('C1',)),
         and b.get('text') == MIX_TEXT and b.get('info') == MIX_INFO
         and b.get('details') == (
             'Database: ' + QtCore.QDir.toNativeSeparators(DB_MIX)
-            + '\nSets: Artefact\nArtefact, Arousal, Movement')
+            + '\nSets:\nArtefact\nArtefact, Arousal, Movement')
         and b.get('buttons') == ['Close'] and b.get('default') == 'Close'
         and b.get('escape') == 'Close' and captured == []
         and counts(DB_MIX) == before
@@ -606,6 +613,199 @@ check('1.16', "pre-4.4.0 database, Artefact ticked: no dialog, "
       repr((seen16, ok_b)))
 close_tg(w16b)
 
+# 1.13e no dialog when the scope holds no events (orchestrator's ruling): runs
+# recorded under other sets but no event of the scope left, or no events table
+DB_EMPTY1 = os.path.join(TMP, 'empty_one.db')     # one run, set AAM, 0 events
+make_db(DB_EMPTY1, [('r1', BAND, AAM, '2026-10-01T10:00:00')], [])
+DB_EMPTY2 = os.path.join(TMP, 'empty_two.db')     # two runs, two sets, 0 events
+make_db(DB_EMPTY2, [('r1', BAND, AAM, '2026-10-01T10:00:00'),
+                    ('r2', BAND, 'Artefact', '2026-12-01T10:00:00')], [])
+DB_NOEVT = os.path.join(TMP, 'no_events_table.db')
+shutil.copy(DB_MIX, DB_NOEVT)
+_c = sqlite3.connect(DB_NOEVT)
+_c.execute("DROP TABLE events")
+_c.commit()
+_c.close()
+EMPTY_LOG = ("Earlier runs of Moelle2011 spindles (11–16 Hz) in this "
+             "database left no events, so this run is not held to their "
+             "exclusion set ({}) and excludes {}.")
+TWO_SETS = "Artefact; Artefact, Arousal, Movement"   # most recent run first
+empty_ok = []
+for db, ticked_set, recorded in (
+        (DB_EMPTY1, ['Artefact'], "Artefact, Arousal, Movement"),
+        (DB_EMPTY2, ['Artefact'], TWO_SETS),
+        (DB_EMPTY2, ['Artefact', 'Arousal', 'Move'], TWO_SETS),
+        (DB_NOEVT, ['Artefact'], TWO_SETS)):
+    tick(run, ticked_set)
+    try:
+        run_spindles(db, BAND, 'Cancel')
+    except AssertionError:          # dialog 2 has no Cancel: boxes says so
+        pass
+    want = EMPTY_LOG.format(recorded, tg.reject_types_display(ticked_set))
+    empty_ok.append((boxes == [] and captured == [ticked_set]
+                     and rspy.lines.count(want) == 1,
+                     os.path.basename(db), boxes, captured, rspy.lines[:3]))
+check('1.13e', "scope with recorded runs but no events (one set; two sets "
+      "with either ticked; no events table): no dialog, the ticked set "
+      "runs, one EXCLUSION_EMPTY_SCOPE_LOG line naming the band and every "
+      "recorded set",
+      all(e[0] for e in empty_ok), repr([e[1:] for e in empty_ok
+                                         if not e[0]][:1]))
+check('1.13e', "EXCLUSION_EMPTY_SCOPE_LOG verbatim",
+      tg.EXCLUSION_EMPTY_SCOPE_LOG == (
+          "Earlier runs of {method} {events} ({lo:g}–{hi:g} Hz) in this "
+          "database left no events, so this run is not held to their "
+          "exclusion set ({recorded}) and excludes {ticked}."))
+# count unreadable (locked or corrupt file): the dialog is kept, no line
+tick(run, ['Artefact'])
+run._scope_event_count = lambda *a, **k: None
+run_spindles(DB_EMPTY1, BAND, 'Cancel')
+del run._scope_event_count
+ok_kept = (len(boxes) == 1 and captured == []
+           and not any('left no events' in ln for ln in rspy.lines))
+tick(run, ['Artefact'])
+run_spindles(annot, BAND, 'Cancel')         # not a SQLite database at all
+ok_notdb = not any('left no events' in ln for ln in rspy.lines)
+check('1.13e', "count unreadable: dialog 1 kept, no empty-scope line; a file "
+      "that is not a database writes no empty-scope line",
+      ok_kept and ok_notdb, repr((boxes, captured, rspy.lines)))
+
+def file_sha(path):
+    with open(path, 'rb') as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def busy_log(db):
+    return tg.DB_BUSY_LOG.format(db_path=QtCore.QDir.toNativeSeparators(db))
+
+
+# 1.19b the gate on a database another connection holds: back within
+# GATE_BUSY_TIMEOUT_SECONDS + 2 s, no detector call, DB_BUSY_STATUS in the
+# status bar, DB_BUSY_LOG (with the path) in the log, the file unchanged
+DB_LOCK = os.path.join(TMP, 'locked.db')
+shutil.copy(DB_ONE, DB_LOCK)
+_c = sqlite3.connect(DB_LOCK)
+_c.execute("PRAGMA journal_mode = DELETE")  # WAL readers are never blocked
+_c.close()
+sha_before = file_sha(DB_LOCK)
+lock = sqlite3.connect(DB_LOCK, isolation_level=None)
+lock.execute("BEGIN EXCLUSIVE")
+tick(run, ['Artefact'])
+_t0 = time.monotonic()
+run_spindles(DB_LOCK, BAND, 'Cancel')
+busy_s = time.monotonic() - _t0
+busy_status = run.statusBar().currentMessage()
+busy_lines = list(rspy.lines)
+busy_seen = (list(boxes), list(captured))
+lock.execute("ROLLBACK")
+lock.close()
+sha_after = file_sha(DB_LOCK)
+run_spindles(DB_LOCK, BAND, 'Cancel')       # released: dialog 1 again
+check('1.19b', "locked database: gate returns within "
+      "GATE_BUSY_TIMEOUT_SECONDS + 2 s, no dialog, no detector call, status "
+      "bar DB_BUSY_STATUS, log DB_BUSY_LOG with the path once and no line "
+      "equal to DB_BUSY_STATUS, file unchanged; once released, dialog 1 shows",
+      busy_s < tg.GATE_BUSY_TIMEOUT_SECONDS + 2 and busy_seen == ([], [])
+      and busy_status == tg.DB_BUSY_STATUS
+      and busy_lines.count(busy_log(DB_LOCK)) == 1
+      and tg.DB_BUSY_STATUS not in busy_lines
+      and sha_after == sha_before and len(boxes) == 1,
+      repr((round(busy_s, 2), busy_seen, busy_status, busy_lines, boxes)))
+check('1.19b', "DB_BUSY_STATUS and DB_BUSY_LOG verbatim",
+      tg.DB_BUSY_STATUS == (
+          "Detection not run: another program is using the database. Try Run "
+          "again when it has finished.")
+      and tg.DB_BUSY_LOG == (
+          "Detection not run: {db_path} is locked by another program (for "
+          "example another detection run or a script writing to it). Nothing "
+          "was written. Try Run again when it has finished; if it stays "
+          "locked with nothing else running, the database may be on a network "
+          "drive, so copy it to a local disk."))
+check('1.19b', "busy test matches SQLite's own messages only",
+      [tg.is_sqlite_busy(sqlite3.OperationalError(m)) for m in (
+          'database is locked', 'database table is locked',
+          'database table is locked: events', 'database is busy',
+          'no such table: locked_runs', 'no such column: busy',
+          'unable to open database file')]
+      == [True, True, True, True, False, False, False]
+      and not tg.is_sqlite_busy(sqlite3.DatabaseError('database is locked')))
+
+# A. a database file that exists but cannot be opened (no read permission;
+# a network share with bad permissions does the same): Run must not raise
+# (an exception in a Qt slot aborts the process), the reject-set read's log
+# line appears and the detector is called with the ticked set
+DB_UNREAD = os.path.join(TMP, 'unreadable.db')
+shutil.copy(DB_ONE, DB_UNREAD)
+os.chmod(DB_UNREAD, 0)
+if os.access(DB_UNREAD, os.R_OK):
+    NOT_RUN.append("(A) unreadable database: this platform ignores the "
+                   "permission bits (running as root?), so the file stays "
+                   "readable")
+else:
+    tick(run, ['Artefact'])
+    try:
+        run_spindles(DB_UNREAD, BAND, 'Cancel')
+        raised = None
+    except Exception as e:      # noqa: BLE001 - the defect being checked
+        raised = repr(e)
+    unread_lines = list(rspy.lines)
+    unread_seen = (list(boxes), list(captured))
+    stale_unread = run._stale_channels(
+        'spindle', 'Moelle2011', BAND, ['NREM2'], ['C1'], ['Artefact'],
+        annotations=SimpleNamespace(xml_file=annot))
+    stale_lines = rspy.lines[len(unread_lines):]
+    check('A', "unreadable database file: Run does not raise, logs 'Could "
+          "not read the recorded exclusion sets from <db>: "
+          "OperationalError: ...', no dialog, detector called with the ticked "
+          "set; the scoring check logs 'Could not check' and lets the run go "
+          "on; no busy message",
+          raised is None and unread_seen == ([], [['Artefact']])
+          and sum(ln.startswith(
+              f"Could not read the recorded exclusion sets from {DB_UNREAD}: "
+              f"OperationalError: ") for ln in unread_lines) == 1
+          and stale_unread == (None, [], [])
+          and any(ln.startswith('Could not check whether the scoring '
+                                'changed') for ln in stale_lines)
+          and not any(tg.DB_BUSY_STATUS in ln or 'is locked by another'
+                      in ln for ln in unread_lines + stale_lines),
+          repr((raised, unread_seen, unread_lines, stale_unread,
+                stale_lines)))
+os.chmod(DB_UNREAD, 0o644)
+
+# 1.19b a scoring-check failure that is not a lock, even one naming the word,
+# keeps the scoring-check path: its 'Could not check' line, the run goes on
+_real_ssc = tg.stale_scoring_channels
+
+
+def _schema_error(*a, **k):
+    raise sqlite3.OperationalError("no such table: locked_channels")
+
+
+tg.stale_scoring_channels = _schema_error
+try:
+    del rspy.lines[:]
+    run.statusBar().clearMessage()
+    stale_schema = run._stale_channels(
+        'spindle', 'Moelle2011', BAND, ['NREM2'], ['C1'], ['Artefact'],
+        annotations=SimpleNamespace(xml_file=annot))
+finally:
+    tg.stale_scoring_channels = _real_ssc
+run._events_db_path = lambda: DB_ONE
+check('1.19b', "stubbed OperationalError naming 'locked' that is not a lock: "
+      "'Could not check...' line, (None, [], []), no busy message",
+      stale_schema == (None, [], [])
+      and rspy.lines == ["Could not check whether the scoring changed since "
+                         "earlier runs (no such table: locked_channels)."]
+      and run.statusBar().currentMessage() != tg.DB_BUSY_STATUS,
+      repr((stale_schema, rspy.lines)))
+check('1.13e', "_scope_event_count: 0 with no events table, 0 on an empty "
+      "scope, None when the file is not a database (the dialog is kept)",
+      run._scope_event_count(DB_NOEVT, 'spindle', 'Moelle2011', *BAND) == 0
+      and run._scope_event_count(DB_EMPTY2, 'spindle', 'Moelle2011',
+                                 *BAND) == 0
+      and run._scope_event_count(annot, 'spindle', 'Moelle2011',
+                                 *BAND) is None)
+
 # 1.18 order of checks: exclusion gate, then the scoring-changed dialog
 order, stale_seen = [], []
 _real_scoring_gate = tg.TurtleWaveGUI._scoring_gate
@@ -649,6 +849,78 @@ check('1.18', "Use the earlier set is followed by the scoring-changed "
 run._scoring_gate = lambda *a, **k: (True, None)
 del run._stale_channels
 
+# DB.busy2 the scoring-changed check on a database another connection takes
+# right after the exclusion gate passed (same set ticked as recorded): back
+# within a few seconds, no detector call, DB_BUSY_STATUS in the status bar and
+# the log; once released, the scoring check runs and shows its dialog
+DB_LOCK2 = os.path.join(TMP, 'locked_scoring.db')
+shutil.copy(DB_ONE, DB_LOCK2)
+_c = sqlite3.connect(DB_LOCK2)
+_c.execute("PRAGMA journal_mode = DELETE")
+_c.execute("UPDATE detection_runs SET annotation_hash = ?", ('0' * 40,))
+# the fixture's 'NREM2+NREM3' is not the library's joint token
+from turtlewave_hdEEG.dbwrite import join_stage_token  # noqa: E402
+_c.execute("UPDATE events SET stage = ?",
+           (join_stage_token(['NREM2', 'NREM3']),))
+_c.commit()
+_c.close()
+SCORING_XML = os.path.join(TMP, 'scoring_busy.xml')
+open(SCORING_XML, 'w').write(
+    '<annotations><rater name="fx"><stages><epoch><epoch_start>0'
+    '</epoch_start><epoch_end>30</epoch_end><stage>NREM2</stage>'
+    '<quality>Good</quality></epoch></stages><events/></rater>'
+    '</annotations>')
+_real_excl = run._exclusion_gate
+held = []
+
+
+def gate_then_lock(*a, **k):
+    out = _real_excl(*a, **k)
+    if out is not None and not held:
+        lk = sqlite3.connect(DB_LOCK2, isolation_level=None)
+        lk.execute("BEGIN EXCLUSIVE")
+        held.append(lk)
+    return out
+
+
+run._exclusion_gate = gate_then_lock
+run._fresh_annotations = lambda: SimpleNamespace(xml_file=SCORING_XML)
+run._scoring_gate = lambda *a, **k: _real_scoring_gate(run, *a, **k)
+tick(run, ['Artefact', 'Arousal', 'Move'])
+run.stage_checks['NREM3'].setChecked(True)     # the fixture's stage scope
+sha2_before = file_sha(DB_LOCK2)
+_t0 = time.monotonic()
+run_spindles(DB_LOCK2, BAND, 'Cancel')
+busy2_s = time.monotonic() - _t0
+busy2 = (run.statusBar().currentMessage(), list(rspy.lines), list(boxes),
+         list(captured), len(held))
+held[0].execute("ROLLBACK")
+held[0].close()
+sha2_after = file_sha(DB_LOCK2)
+run._exclusion_gate = _real_excl
+run_spindles(DB_LOCK2, BAND, 'Cancel')       # released: scoring dialog
+check('1.19b', "exclusion gate passes, then the database is locked: the "
+      "scoring-changed check returns within GATE_BUSY_TIMEOUT_SECONDS + 2 s, "
+      "no dialog, no detector call, DB_BUSY_STATUS in the status bar, "
+      "DB_BUSY_LOG once in the log and no line equal to DB_BUSY_STATUS, no "
+      "'Could not check' line, file unchanged; once released, the "
+      "scoring-changed dialog shows",
+      busy2_s < tg.GATE_BUSY_TIMEOUT_SECONDS + 2 and busy2[4] == 1
+      and busy2[2] == [] and busy2[3] == []
+      and busy2[0] == tg.DB_BUSY_STATUS
+      and busy2[1].count(busy_log(DB_LOCK2)) == 1
+      and tg.DB_BUSY_STATUS not in busy2[1]
+      and sha2_after == sha2_before
+      and not any('Could not check' in s for s in busy2[1])
+      and len(boxes) == 1
+      and title_ok(boxes[0]['title'], tg.SCORING_CHANGED_TITLE)
+      and captured == [],
+      repr((round(busy2_s, 2), busy2, boxes, captured, rspy.lines)))
+run._scoring_gate = lambda *a, **k: (True, None)
+run._fresh_annotations = lambda: object()
+run.stage_checks['NREM3'].setChecked(False)
+tick(run, ['Artefact'])
+
 gate_calls = []
 _real_gate = run._exclusion_gate
 run._exclusion_gate = lambda *a, **k: gate_calls.append(a) or _real_gate(
@@ -680,6 +952,100 @@ check('1.18', "a PAC run into the fixture database calls no exclusion gate "
       == ['run_pac_analysis'], repr((gate_calls, boxes, pac_started)))
 run._exclusion_gate = _real_gate
 
+
+# 1.18w the gate is wired into the slow-wave, delta-wave and K-complex Run
+# paths, ahead of the scoring read, the scoring-changed check and the thread.
+# A gate that refuses must stop the run with nothing else called; a gate that
+# passes must come first. Removing the gate call fails both halves.
+def gate_wiring(win, start):
+    """``start()`` twice: gate refusing, then passing. Returns the call order
+    of each and the gate's arguments."""
+    _missing = object()
+    names = ('_exclusion_gate', '_fresh_annotations', '_scoring_gate')
+    saved = {n: win.__dict__.get(n, _missing) for n in names}
+    order, gate_args = [], []
+
+    class _OrderThread:
+        def __init__(self, target=None, **_):
+            pass
+
+        def start(self):
+            order.append('thread')
+
+    tg.threading.Thread = _OrderThread
+    runs = []
+    try:
+        for refuse in (True, False):
+            del order[:]
+
+            def gate(event_type, method, frequency, _refuse=refuse):
+                order.append('gate')
+                gate_args.append((event_type, method, tuple(frequency)))
+                return None if _refuse else win.selected_reject_types()
+            win._exclusion_gate = gate
+            win._fresh_annotations = (
+                lambda: order.append('fresh') or object())
+            win._scoring_gate = (
+                lambda *a, **k: order.append('scoring') or (True, None))
+            start()
+            runs.append(list(order))
+    finally:
+        tg.threading.Thread = _CaptureThread
+        for n, v in saved.items():
+            if v is _missing:
+                win.__dict__.pop(n, None)
+            else:
+                setattr(win, n, v)
+    return runs, gate_args
+
+
+WANT_ORDER = [['gate'], ['gate', 'fresh', 'scoring', 'thread']]
+run.selected_channels = ['C1']
+tick(run, ['Artefact'])
+for c in run.sw_stage_checks.values():
+    c.setChecked(c is run.sw_stage_checks['NREM3'])
+
+run.sw_method_combo.setCurrentText('Massimini2004')
+sw_runs, sw_args = gate_wiring(run, run.detect_sw_thread)
+check('1.18w', "slow-wave Run (Massimini2004): the gate is called first; "
+      "refused, nothing else runs; passed, then the scoring read, the "
+      "scoring-changed check and the thread, in that order",
+      sw_runs == WANT_ORDER and len(sw_args) == 2
+      and sw_args[0][:2] == ('slow_wave', 'Massimini2004'),
+      repr((sw_runs, sw_args)))
+
+run.sw_method_combo.setCurrentText(tg.DELTAZC_METHOD)
+dz_runs, dz_args = gate_wiring(run, run.detect_sw_thread)
+dz_method = dz_args[0][1] if dz_args else None
+check('1.18w', "delta-wave Run (DeltaZC): same order; the gate gets "
+      "slow_wave, the stored DeltaZC token and the fixed band",
+      dz_runs == WANT_ORDER and len(dz_args) == 2
+      and dz_args[0][0] == 'slow_wave'
+      and isinstance(dz_method, str) and dz_method != tg.DELTAZC_METHOD
+      and tg.parse_deltazc_token(dz_method) is not None
+      and dz_args[0][2] == tuple(tg.fixed_sw_band(dz_method)),
+      repr((dz_runs, dz_args)))
+
+# K-complex detection is disabled in this release; its wiring is tested with
+# the flag patched on this window only.
+for c in run.kc_stage_checks.values():
+    c.setChecked(c is run.kc_stage_checks['NREM2'])
+run.KC_DETECTION_ENABLED = True
+try:
+    kc_runs, kc_args = gate_wiring(run, run.detect_kc_thread)
+finally:
+    del run.KC_DETECTION_ENABLED
+check('1.18w', "K-complex Run (KC_DETECTION_ENABLED patched True): same "
+      "order; the gate gets k_complex and the tab's method",
+      kc_runs == WANT_ORDER and len(kc_args) == 2
+      and kc_args[0][:2] == ('k_complex',
+                             run.kc_method_combo.currentText()),
+      repr((kc_runs, kc_args)))
+check('1.18w', "K-complex flag restored: the class default is still False "
+      "and this window reads False again",
+      tg.TurtleWaveGUI.KC_DETECTION_ENABLED is False
+      and run.KC_DETECTION_ENABLED is False)
+
 # 1.17 backstop
 LIB_MSG = (
     f"{DB_ONE} already holds 9 spindle row(s) across 3 channel(s) detected "
@@ -697,16 +1063,26 @@ if RSCE is None:
     NOT_RUN.append("1.17 RejectSetChangedError half: the library does not "
                    "define it; only the message-phrase path was checked")
 else:
-    try:
-        errors.append(('RejectSetChangedError', RSCE(LIB_MSG)))
-    except TypeError:
-        try:
-            errors.append(('RejectSetChangedError',
-                           RSCE(LIB_MSG, channels=['C1'],
-                                recorded=[AAM], requested='Artefact')))
-        except TypeError as e:
-            NOT_RUN.append(f"1.17 RejectSetChangedError could not be built "
-                           f"by the test: {e}")
+    def _rsce(msg):
+        return RSCE(msg, event_type='spindle', method='Moelle2011',
+                    channels=['C1', 'C2', 'C3'], recorded=[AAM],
+                    requested='Artefact', db_path=DB_ONE)
+    errors.append(('RejectSetChangedError', _rsce(LIB_MSG)))
+    # by type alone: a message without the check-4 phrase is still the
+    # refusal when it is a RejectSetChangedError, and is not when it is a
+    # plain ValueError
+    _bare = "Channels C1-C3 hold events under another reject set."
+    check('1.17', "is_reject_set_changed_error recognises "
+          "RejectSetChangedError by type (message without the phrase); a "
+          "plain ValueError with that message is not recognised; the class "
+          "is a ValueError and carries channels, recorded, requested",
+          tg.is_reject_set_changed_error(_rsce(_bare))
+          and not tg.is_reject_set_changed_error(ValueError(_bare))
+          and tg.EXCLUSION_CHECK4_PHRASE not in _bare
+          and issubclass(RSCE, ValueError)
+          and _rsce(_bare).channels == ['C1', 'C2', 'C3']
+          and _rsce(_bare).recorded == [AAM]
+          and _rsce(_bare).requested == 'Artefact')
 errors.append(('ValueError', ValueError(LIB_MSG)))
 criticals = []
 _real_critical = QtWidgets.QMessageBox.critical
@@ -947,7 +1323,9 @@ named = ('EXCLUSION_DIFFERS_TITLE', 'EXCLUSION_DIFFERS_TEXT',
          'EXCLUSION_MIXED_TEXT', 'EXCLUSION_MIXED_INFO', 'EXCLUSION_CLOSE',
          'EXCLUSION_MIXED_STATUS', 'EXCLUSION_MIXED_LOG',
          'EXCLUSION_BACKSTOP_TITLE', 'EXCLUSION_BACKSTOP',
-         'EXCLUSION_UNRECORDED_LOG')
+         'EXCLUSION_UNRECORDED_LOG', 'EXCLUSION_EMPTY_SCOPE_LOG',
+         'PAC_CHECK_LOG', 'PAC_OTHER_SETS_LOG', 'DB_BUSY_STATUS',
+         'DB_BUSY_LOG', 'AROUSAL_THRESHOLD_GUI_HINT', 'MIXED_SETS_GUI_HINT')
 check('1.19', "turtlewave_gui.py holds none of the withdrawn names; every "
       "Amendment B string is a module-level str constant",
       not [g for g in gone if g in src_tg]
@@ -961,7 +1339,393 @@ check('1.19', "constants verbatim (title, buttons, backstop title)",
           'Exclusion sets are mixed in this database', 'Close',
           'Detection stopped', 'Use the earlier set', 'Cancel',
           'Exclusion set check: run cancelled.'))
+
+
+# ---- PAC row count by exclusion set (verify_pac_rows) ----------------------
+def pac_db(path, rows, with_column=True):
+    """A minimal pac_coupling table: ``rows`` = (event_type, method,
+    reject_types key, n)."""
+    con = sqlite3.connect(path)
+    cols = "subject TEXT, channel TEXT, event_type TEXT, method TEXT"
+    if with_column:
+        cols += ", reject_types TEXT NOT NULL DEFAULT '<not recorded>'"
+    con.execute(f"CREATE TABLE pac_coupling ({cols})")
+    for et, m, rt, n in rows:
+        for i in range(n):
+            if with_column:
+                con.execute("INSERT INTO pac_coupling VALUES (?,?,?,?,?)",
+                            ('sub-P', f'C{i}', et, m, rt))
+            else:
+                con.execute("INSERT INTO pac_coupling VALUES (?,?,?,?)",
+                            ('sub-P', f'C{i}', et, m))
+    con.commit()
+    con.close()
+
+
+SCOPE = ('continuous', 'ThetaGamma')
+PAC_NEW = os.path.join(TMP, 'pac_new.db')
+pac_db(PAC_NEW, [('continuous', 'ThetaGamma', 'Artefact', 4),
+                 ('continuous', 'ThetaGamma', AAM, 2),
+                 ('continuous', 'ThetaGamma', '<not recorded>', 1),
+                 ('slow_wave', 'SWsp', 'Artefact', 3)])
+PAC_OLD = os.path.join(TMP, 'pac_old.db')
+pac_db(PAC_OLD, [('continuous', 'ThetaGamma', None, 5)], with_column=False)
+pac_win = tg.TurtleWaveGUI()
+pspy = LogSpy(pac_win)
+n_new = pac_win.verify_pac_rows(PAC_NEW, 'sub-P', expect_scope=SCOPE,
+                                reject_types=['Artefact'])
+head_new = pspy.lines[0] if pspy.lines else ''
+OTHER_NEW = ("Also in this database for subject 'sub-P': {} pac_coupling "
+             "row(s) under other exclusion sets ({}). Do not pool them with "
+             "this run's rows.")
+NOT_REC = "set not recorded, written before 4.8.0"
+check('PAC.1', "landed count is the run's set only (4 of the scope's 7 "
+      "rows); header PAC_CHECK_LOG filled, per-scope lines, then one "
+      "PAC_OTHER_SETS_LOG line naming the never-recorded set",
+      n_new == 4 and pspy.lines == [
+          f"Database check: 7 pac_coupling row(s) for subject 'sub-P' with "
+          f"Artefact excluded in {PAC_NEW}, by scope:",
+          "    event_type='continuous', method='ThetaGamma': 4 row(s)",
+          "    event_type='slow_wave', method='SWsp': 3 row(s)",
+          OTHER_NEW.format(3, f"Artefact, Arousal, Movement; {NOT_REC}")],
+      repr((n_new, pspy.lines)))
+check('PAC.1', "no line holds 'exclusion set nothing' or '(not recorded'; "
+      "PAC_CHECK_LOG and PAC_OTHER_SETS_LOG verbatim",
+      not any('exclusion set nothing' in ln or '(not recorded' in ln
+              for ln in pspy.lines)
+      and tg.PAC_CHECK_LOG == (
+          "Database check: {total} pac_coupling row(s) for subject "
+          "'{subject}' with {ticked} excluded in {db_path}, by scope:")
+      and tg.PAC_OTHER_SETS_LOG == (
+          "Also in this database for subject '{subject}': {n} pac_coupling "
+          "row(s) under other exclusion sets ({sets}). Do not pool them with "
+          "this run's rows."))
+del pspy.lines[:]
+n_sw = pac_win.verify_pac_rows(PAC_NEW, 'sub-P', expect_scope=SCOPE,
+                               reject_types=['Artefact', 'Arousal', 'Move'])
+check('PAC.1', "run under Artefact, Arousal, Movement: 2 rows landed",
+      n_sw == 2, repr((n_sw, pspy.lines)))
+del pspy.lines[:]
+ALL_OTHER = OTHER_NEW.format(
+    10, f"Artefact, Arousal, Movement; Artefact; {NOT_REC}")
+n_empty = pac_win.verify_pac_rows(PAC_NEW, 'sub-P', expect_scope=SCOPE,
+                                  reject_types=[])
+check('PAC.1', "empty set with no rows: zero-row warning 'with nothing "
+      "excluded', then the '!!! '-prefixed other-sets line inside the banner",
+      n_empty == 0 and pspy.lines == [
+          "!" * 60,
+          "!!! Database check: 0 pac_coupling rows for subject 'sub-P' with "
+          "nothing excluded under the scope this run should have written, "
+          "event_type='continuous', method='ThetaGamma'.",
+          "!!! The results did not reach the database under the expected "
+          "labels; only the CSV files were written.",
+          "!!! " + ALL_OTHER, "!" * 60],
+      repr((n_empty, pspy.lines)))
+del pspy.lines[:]
+n_any = pac_win.verify_pac_rows(PAC_NEW, 'sub-P', reject_types=[])
+check('PAC.1', "no scope expected, empty set, no rows: the other zero-row "
+      "warning, same wording rule",
+      n_any == 0 and pspy.lines == [
+          "!" * 60,
+          f"!!! Database check: 0 pac_coupling rows for subject 'sub-P' with "
+          f"nothing excluded in {PAC_NEW}. The PAC results did NOT reach the "
+          f"database; only the CSV files were written.",
+          "!!! " + ALL_OTHER, "!" * 60],
+      repr((n_any, pspy.lines)))
+del pspy.lines[:]
+# 1.19a addition: rows of the run's set in other scopes, none in the
+# expected one: the other-sets line once, inside the banner only; NULL and
+# the library's sentinel both name the unknown set, once, last
+PAC_NULL = os.path.join(TMP, 'pac_null.db')
+_c = sqlite3.connect(PAC_NULL)           # a nullable column, as SQLite allows
+_c.execute("CREATE TABLE pac_coupling (subject TEXT, channel TEXT, "
+           "event_type TEXT, method TEXT, reject_types TEXT)")
+_c.executemany("INSERT INTO pac_coupling VALUES (?,?,?,?,?)",
+               [('sub-P', f'C{i}', 'continuous', 'ThetaGamma', rt)
+                for i, rt in enumerate(['Artefact'] * 4 + [None]
+                                       + ['<not recorded>'] + [AAM] * 2)])
+_c.commit()
+_c.close()
+MISSING = ('spindle', 'Moelle2011')
+n_miss = pac_win.verify_pac_rows(PAC_NULL, 'sub-P', expect_scope=MISSING,
+                                 reject_types=['Artefact'])
+other_lines = [ln for ln in pspy.lines if 'under other exclusion sets' in ln]
+BANNER_OTHER = "!!! " + OTHER_NEW.format(
+    4, f"Artefact, Arousal, Movement; {NOT_REC}")
+check('PAC.1', "rows of the run's set only in another scope: header and "
+      "scope line, then the expected-scope banner holding the other-sets "
+      "line once (NULL and '<not recorded>' named once, last)",
+      n_miss == 0 and len(other_lines) == 1 and pspy.lines == [
+          f"Database check: 4 pac_coupling row(s) for subject 'sub-P' with "
+          f"Artefact excluded in {PAC_NULL}, by scope:",
+          "    event_type='continuous', method='ThetaGamma': 4 row(s)",
+          "!" * 60,
+          "!!! Database check: 0 pac_coupling rows for subject 'sub-P' with "
+          "Artefact excluded under the scope this run should have written, "
+          "event_type='spindle', method='Moelle2011'.",
+          "!!! The results did not reach the database under the expected "
+          "labels; only the CSV files were written.",
+          BANNER_OTHER, "!" * 60],
+      repr((n_miss, pspy.lines)))
+del pspy.lines[:]
+n_old = pac_win.verify_pac_rows(PAC_OLD, 'sub-P', expect_scope=SCOPE,
+                                reject_types=['Artefact'])
+n_none = pac_win.verify_pac_rows(PAC_NEW, 'sub-P', expect_scope=SCOPE)
+check('PAC.1', "a database without the reject_types column counts every "
+      "row and names no set; reject_types=None keeps the old count",
+      n_old == 5 and n_none == 7
+      and pspy.lines[0] == (f"Database check: 5 pac_coupling row(s) for "
+                            f"subject 'sub-P' in {PAC_OLD}, by scope:"),
+      repr((n_old, n_none, pspy.lines[:2])))
+close_tg(pac_win)
 close_tg(run)
+
+
+# ---- 1.19c / 1.19d GUI follow-up lines after two library warnings ----------
+# The real library functions log through the handler the window attaches at
+# setup; the follow-up is chosen by LogRecord.funcName, so renaming either
+# library function fails these checks instead of silently dropping the line.
+import logging                                                # noqa: E402
+from turtlewave_hdEEG import utils as tw_utils                # noqa: E402
+from turtlewave_hdEEG import density as tw_density            # noqa: E402
+from turtlewave_hdEEG import dbwrite as tw_dbwrite            # noqa: E402
+from turtlewave_hdEEG import ParalSWA                         # noqa: E402
+
+_STAMP = re.compile(r'^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] ')
+
+
+def panel(win):
+    """The log panel's lines without their timestamps."""
+    app.processEvents()
+    return [_STAMP.sub('', ln)
+            for ln in win.log_text.toPlainText().split('\n') if ln]
+
+
+def clear_panel(win):
+    app.processEvents()
+    win.log_text.clear()
+
+
+hw = tg.TurtleWaveGUI()
+check('1.19c', "LIBRARY_LOG_FOLLOW_UPS keys are the library function names, "
+      "both functions exist, hints verbatim",
+      tg.LIBRARY_LOG_FOLLOW_UPS == {
+          'warn_arousals_in_whole_signal_threshold':
+              tg.AROUSAL_THRESHOLD_GUI_HINT,
+          '_warn_mixed_reject_sets': tg.MIXED_SETS_GUI_HINT}
+      and callable(getattr(tw_utils,
+                           'warn_arousals_in_whole_signal_threshold', None))
+      and callable(getattr(tw_density, '_warn_mixed_reject_sets', None))
+      and tg.AROUSAL_THRESHOLD_GUI_HINT == (
+          "In this window: to exclude arousals, tick Arousal under Excluded "
+          "event types on the Setup tab and run again into a new Output "
+          "Directory (this database keeps the exclusion set these events "
+          "were detected with).")
+      and tg.MIXED_SETS_GUI_HINT == (
+          "In this window: these densities mix exclusion sets and should not "
+          "be reported. To get comparable densities, detect these events "
+          "again into a new Output Directory with one exclusion set ticked."))
+
+
+class _ArousalAnnot:
+    """One Arousal inside one NREM2 epoch."""
+
+    def get_events(self, name=None, **_):
+        return ([{'start': 40.0, 'end': 50.0}] if name == 'Arousal' else [])
+
+    def get_epochs(self, **_):
+        return [{'start': 30.0, 'end': 60.0, 'stage': 'NREM2'}]
+
+
+def arousal_lines(method, reject):
+    clear_panel(hw)
+    fn = getattr(tw_utils, 'warn_arousals_in_whole_signal_threshold', None)
+    if fn is None:
+        return None
+    fn(method, reject, _ArousalAnnot(), ['NREM2'], 'spindles',
+       logger_=logging.getLogger('turtlewave_hdEEG.eventprocessor'))
+    return panel(hw)
+
+
+ar = arousal_lines('Moelle2011', ['Artefact'])
+warn_ix = [i for i, ln in enumerate(ar or [])
+           if ln.startswith('WARNING: Moelle2011 sets its threshold')]
+check('1.19c', "arousal left in a whole-signal threshold: the library's "
+      "WARNING line, then AROUSAL_THRESHOLD_GUI_HINT on the next line, each "
+      "once",
+      ar is not None and len(warn_ix) == 1
+      and ar.count(tg.AROUSAL_THRESHOLD_GUI_HINT) == 1
+      and ar[warn_ix[0] + 1:warn_ix[0] + 2]
+      == [tg.AROUSAL_THRESHOLD_GUI_HINT], repr(ar))
+ar_ex = arousal_lines('Moelle2011', ['Artefact', 'Arousal'])
+ar_ray = arousal_lines('Ray2015', ['Artefact'])
+check('1.19c', "Arousal excluded, or Ray2015: neither line",
+      ar_ex is not None and ar_ray is not None
+      and not any(ln.startswith('WARNING:')
+                  or ln == tg.AROUSAL_THRESHOLD_GUI_HINT
+                  for ln in ar_ex + ar_ray), repr((ar_ex, ar_ray)))
+
+
+def mixed_db(name, cz_run):
+    """Spindles on Cz (run ``cz_run``) and C4 (run r_new, Artefact)."""
+    db = os.path.join(TMP, name)
+    ParalSWA(None, None, log_level=logging.CRITICAL
+             ).initialize_sqlite_database(db)
+    conn = tw_dbwrite.open_write_connection(db)
+    try:
+        tw_dbwrite.ensure_direct_write_schema(conn)
+        for rid, rs in (('r_old', ['Artefact', 'Arousal', 'Move']),
+                        ('r_new', ['Artefact'])):
+            tw_dbwrite.record_run(conn, rid, 'spindle', 'Moelle2011', 'c',
+                                  json.dumps({'frequency': [11.0, 16.0]}),
+                                  'None', 'normal', 'NREM2', subject='sub-M',
+                                  reject_types=rs)
+        for ch, rid in (('Cz', cz_run), ('C4', 'r_new')):
+            for t0 in (10.0, 40.0):
+                conn.execute(
+                    "INSERT INTO events (uuid, event_type, channel, "
+                    "start_time, end_time, duration, stage, method, "
+                    "freq_lower, freq_upper, run_id) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (tw_dbwrite.event_uuid5('spindle', ch, t0, 'Moelle2011',
+                                            11.0, 16.0, 'NREM2'),
+                     'spindle', ch, t0, t0 + 1.0, 1.0, 'NREM2',
+                     'Moelle2011', 11.0, 16.0, rid))
+        tw_dbwrite.record_analysed_time(conn, 'sub-M', 'NREM2', 600.0,
+                                        reject_types=['Artefact'])
+        conn.commit()
+    finally:
+        conn.close()
+    return db
+
+
+def density_lines(db):
+    clear_panel(hw)
+    tw_density.event_density(db, event_type='spindle', method='Moelle2011',
+                             stage=['NREM2'], reject_types=['Artefact'],
+                             missing='nan')
+    return panel(hw)
+
+
+mx = density_lines(mixed_db('mixed_density.db', 'r_old'))
+mx_ix = [i for i, ln in enumerate(mx)
+         if ln.startswith("WARNING: This read uses the denominator")]
+check('1.19d', "density over two exclusion sets: the library's WARNING line, "
+      "then MIXED_SETS_GUI_HINT on the next line, each once",
+      len(mx_ix) == 1 and mx.count(tg.MIXED_SETS_GUI_HINT) == 1
+      and mx[mx_ix[0] + 1:mx_ix[0] + 2] == [tg.MIXED_SETS_GUI_HINT],
+      repr(mx))
+one = density_lines(mixed_db('single_density.db', 'r_new'))
+check('1.19d', "single-set scope: neither line",
+      not any(ln.startswith("WARNING: This read uses the denominator")
+              or ln == tg.MIXED_SETS_GUI_HINT for ln in one), repr(one))
+close_tg(hw)
+
+
+# GUILogHandler.emit never raises into the code that logged, and writes the
+# follow-up only for a WARNING-or-above record from the library's logger tree.
+# Each probe logger has its own handler and does not propagate, so the
+# window's handler on 'turtlewave_hdEEG' is not involved.
+import io                                                     # noqa: E402
+
+
+def probe(name, signal_fn):
+    lg = logging.getLogger(name)
+    lg.propagate = False
+    lg.setLevel(logging.DEBUG)
+    for old in list(lg.handlers):
+        lg.removeHandler(old)
+    h = tg.GUILogHandler(signal_fn)
+    lg.addHandler(h)
+    return lg, h
+
+
+def logs_quietly(call, stderr=None):
+    """``(raised, stderr text)``: ``call()`` with stderr captured."""
+    saved, buf = sys.stderr, (stderr if stderr is not None else io.StringIO())
+    sys.stderr = buf
+    try:
+        call()
+        raised = None
+    except Exception as e:                    # what emit must never let out
+        raised = f"{type(e).__name__}: {e}"
+    finally:
+        sys.stderr = saved
+    return raised, (buf.getvalue() if not buf.closed else '')
+
+
+got = []
+plg, ph = probe('turtlewave_hdEEG.probe480', got.append)
+raised, err = logs_quietly(lambda: plg.warning("%d spindles", "x"))
+plg.warning("after the malformed call")
+check('1.19c', "a malformed library log call does not raise out of "
+      "logger.warning; one 'Logging error' report on stderr; the handler "
+      "still writes the next record",
+      raised is None and err.count('--- Logging error ---') == 1
+      and got == ["WARNING: after the malformed call"],
+      repr((raised, got, err[:80])))
+
+
+def _deleted_widget(_msg):
+    raise RuntimeError(
+        'wrapped C/C++ object of type QTextEdit has been deleted')
+
+
+got = []
+ph.signal_fn = _deleted_widget
+raised, err = logs_quietly(lambda: plg.warning("widget gone"))
+closed = io.StringIO()
+closed.close()
+raised_closed, _ = logs_quietly(lambda: plg.warning("stderr closed too"),
+                                stderr=closed)
+ph.signal_fn = got.append
+plg.warning("widget back")
+check('1.19c', "a raising signal function does not raise out of "
+      "logger.warning (nor with stderr closed); the handler still writes the "
+      "next record",
+      raised is None and raised_closed is None
+      and err.count('--- Logging error ---') == 1
+      and got == ["WARNING: widget back"],
+      repr((raised, raised_closed, got, err[:80])))
+
+
+def warn_arousals_in_whole_signal_threshold(lg, level):
+    """Same name as the library function, so LogRecord.funcName matches."""
+    lg.log(level, "probe")
+
+
+def _warn_mixed_reject_sets(lg, level):
+    lg.log(level, "probe")
+
+
+fu = {}
+for lname in ('turtlewave_hdEEG.probe480', 'turtlewave_hdEEG',
+              'other_pkg.utils', 'turtlewave_hdEEG_other'):
+    for lvl in (logging.INFO, logging.WARNING):
+        for fn in (warn_arousals_in_whole_signal_threshold,
+                   _warn_mixed_reject_sets):
+            got = []
+            plg2, _ = probe(lname, got.append)
+            fn(plg2, lvl)
+            fu[(lname, logging.getLevelName(lvl), fn.__name__)] = \
+                [ln for ln in got if ln in (tg.AROUSAL_THRESHOLD_GUI_HINT,
+                                            tg.MIXED_SETS_GUI_HINT)]
+fu_neg = {k: v for k, v in fu.items()
+          if k[1] == 'INFO' or not (k[0] == 'turtlewave_hdEEG'
+                                    or k[0].startswith('turtlewave_hdEEG.'))}
+check('1.19c', "matching funcName: an INFO record from the library tree, and "
+      "a WARNING from a logger outside it, write no follow-up",
+      len(fu_neg) == 12 and all(v == [] for v in fu_neg.values()),
+      repr({k: v for k, v in fu_neg.items() if v}))
+check('1.19c', "control: a WARNING from the library tree in a matching "
+      "function writes its follow-up once",
+      all(fu[(ln, 'WARNING', fn)] == [hint]
+          for ln in ('turtlewave_hdEEG.probe480', 'turtlewave_hdEEG')
+          for fn, hint in (('warn_arousals_in_whole_signal_threshold',
+                            tg.AROUSAL_THRESHOLD_GUI_HINT),
+                           ('_warn_mixed_reject_sets',
+                            tg.MIXED_SETS_GUI_HINT))),
+      repr({k: len(v) for k, v in fu.items() if k not in fu_neg}))
 
 
 # =========================================================================== 2

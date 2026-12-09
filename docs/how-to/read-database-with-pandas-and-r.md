@@ -59,7 +59,7 @@ rather than a CSV at all.
 |---|---|---|
 | `events` | detected event | `event_type`, `channel`, `method`, `stage`, `start_time`, `duration`, `freq_lower`/`freq_upper`, `run_id` |
 | `detection_runs` | detection invocation | `run_id`, `method`, `citation`, `params_json`, `reject_types` (since 4.4; `reject_artifacts`/`reject_arousals` kept for old readers) |
-| `pac_coupling` | channel × scope PAC result | `subject`, `channel`, `event_type`, `method`, `stage`, `mi_norm`, `preferred_phase_deg`, `mean_vector_length` |
+| `pac_coupling` | channel × scope PAC result | `subject`, `channel`, `event_type`, `method`, `stage`, `reject_types` (since 4.8.0, part of the key), `mi_norm`, `preferred_phase_deg`, `mean_vector_length` |
 | `analysed_time` | subject × stage × `reject_types` | `analysed_seconds`, `artefact_seconds_excluded` — the density denominator |
 | `sleep_cycles`, `stage_durations` | cycle / stage, per subject | populated by [Finalize Sleep Cycles & Stage Durations](detect-sleep-cycles.md) |
 | `processing_status` | channel × detection scope | `success`, `error_message` — what `resume=True` reads |
@@ -166,7 +166,7 @@ density_df = event_density(
     existing_db_in("wonambi"),
     event_type="spindle", method="Moelle2011",
     stage=["NREM2", "NREM3"],
-    reject_types=["Artefact", "Arousal", "Move"],  # must match the detection run
+    reject_types=["Artefact"],  # must match the detection run (4.8.0 default)
 )
 print(format_density_table(density_df))
 ```
@@ -185,7 +185,7 @@ counts <- dbGetQuery(con, "
 ")
 denom <- dbGetQuery(con, "
     SELECT stage, analysed_seconds FROM analysed_time
-    WHERE subject = 'sub-001' AND reject_types = 'Arousal,Artefact,Move'
+    WHERE subject = 'sub-001' AND reject_types = 'Artefact'
 ")
 merged <- merge(counts, denom, by = "stage")
 merged$density_per_min <- merged$n_events / (merged$analysed_seconds / 60)
@@ -195,11 +195,18 @@ merged$density_per_min <- merged$n_events / (merged$analysed_seconds / 60)
 `analysed_time`'s primary key `(subject, stage, reject_types)`, since a run
 that kept arousal epochs analysed more seconds than one that dropped them.
 The stored key is [`reject_key`](../reference/api/utils.md)'s form: the
-reject types sorted and comma-joined (e.g. `'Arousal,Artefact,Move'`, not
-`'Artefact,Arousal,Move'` or `'Artefact, Arousal, Move'`) — build it with
+reject types sorted and comma-joined (the 4.8.0 default is `'Artefact'`; a 4.4
+to 4.7 default run is `'Arousal,Artefact,Move'`, not `'Artefact,Arousal,Move'`
+or `'Artefact, Arousal, Move'`) — build it with
 `reject_key(...)` rather than hand-writing the string, and never pool
 `analysed_time` or `events` rows across two different keys; they cover
 different amounts of analysed time and are not the same measurement.
+
+Since 4.8.0, `event_density` with no `reject_types` uses the one stored set
+and raises `ValueError` when the database holds more than one, naming the sets.
+The `events` table does not carry the set; `detection_runs.reject_types` does,
+through `events.run_id`. See
+[Upgrade to 4.8.0](upgrade-to-4.8.0.md#read-a-database-that-holds-two-sets).
 
 ### Density without Python: `v_event_density`
 
@@ -215,6 +222,11 @@ density <- dbGetQuery(con, "
     WHERE event_type = 'spindle' AND method = 'Moelle2011'
 ")
 ```
+
+`v_event_density` is unchanged in 4.8.0 and pairs each scope with every stored
+reject set, so a database that holds two sets returns two rows per scope. Add
+`AND reject_types = 'Artefact'` (or the set you want) to the `WHERE` clause, as
+you would filter `analysed_time`.
 
 Differences from `event_density` to know about before trusting a montage
 summary built from the view alone: it has **no honest zeros** (a channel that
@@ -282,8 +294,8 @@ for the full column list and behaviour.
 pac = pd.read_sql_query(
     "SELECT channel, stage, mi_norm, preferred_phase_deg, mean_vector_length, "
     "rayleigh_p, n_events FROM pac_coupling "
-    "WHERE subject = ? AND method = ?",
-    conn, params=["sub-001", "Staresina2015_paired_Moelle2011"],
+    "WHERE subject = ? AND method = ? AND reject_types = ?",
+    conn, params=["sub-001", "Staresina2015_paired_Moelle2011", "Artefact"],
 )
 ```
 
@@ -292,9 +304,15 @@ pac <- dbGetQuery(con, "
     SELECT channel, stage, mi_norm, preferred_phase_deg, mean_vector_length,
            rayleigh_p, n_events
     FROM pac_coupling
-    WHERE subject = ? AND method = ?
-", params = list("sub-001", "Staresina2015_paired_Moelle2011"))
+    WHERE subject = ? AND method = ? AND reject_types = ?
+", params = list("sub-001", "Staresina2015_paired_Moelle2011", "Artefact"))
 ```
+
+Filter on `reject_types`. Since 4.8.0 it is part of the primary key, so a re-run
+under another set adds rows beside the old ones, and a query without the filter
+returns both. Rows written before 4.8.0 carry `'<not recorded>'`, because the
+set they were computed under was never stored. List what the table holds with
+`SELECT reject_types, COUNT(*) FROM pac_coupling GROUP BY reject_types`.
 
 `pac_coupling` holds two coupling-strength columns and they are not
 interchangeable. `mi_raw` is the unnormalised modulation index (Tort 2010 under

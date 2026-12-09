@@ -101,6 +101,15 @@ the original run's `detection_runs` provenance row (see
    original run's recorded provenance. A wrong `polar` inverts trough
    polarity and a different `ref_chan` makes amplitude thresholds
    incomparable, so this refuses outright if neither source has a value.
+   The reject set follows the same rule: the driver uses the set the original
+   run recorded, never today's default, and `--reject-types` overrides it with a
+   warning. A run that recorded no set at all (before 4.4) falls back to the
+   library default, which is `Artefact` only from 4.8.0, and the driver warns
+   that the re-detected channels may then cover different time from the
+   channels left alone. An empty recorded set is a real record ("reject
+   nothing"), not a missing one. To change a scope's reject set, re-detect the
+   whole montage instead, see
+   [Upgrade to 4.8.0](upgrade-to-4.8.0.md#move-a-scope-to-another-set).
 4. **Clean-time gate** (`channel_clean_gate`), applied whole-montage
    (channel-global, all-or-nothing — see the note below): channels are
    FORCED-DROP rather than re-detected if there's less than `--n-min-min`

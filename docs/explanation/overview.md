@@ -38,8 +38,8 @@ TurtleWave handles the complexities of high-density EEG data:
 Event density (events per minute) is computed by dividing the event count by
 the **artefact-free** in-stage time the detector actually pooled — the same
 clean time `fetch` used during detection — not by the sum of all scored
-epochs of a stage. Detection already excludes artefact/arousal epochs before
-threshold estimation, so dividing by all scored epochs systematically
+epochs of a stage. Detection already excludes the rejected time (by default
+the `Artefact` time) before threshold estimation, so dividing by all scored epochs systematically
 under-counted density in proportion to a recording's artefact load.
 
 This means density values computed with the current exporters are **higher**
@@ -60,17 +60,45 @@ segmentation so the denominator matches the detector's input exactly.
 Every detector (`detect_spindles`, `detect_slow_waves`, `detect_kcomplexes`,
 `analyze_pac`) and the density denominator share one `reject_types`
 parameter: the annotation event types whose time is excluded from detection
-and subtracted from the artefact-free time density is divided by. Since 4.4
-the default set is `Artefact`, `Arousal`, `Move` — `Move` joined the other
-two in this release. `Resp` (respiratory events — hypopnea, obstructive
-apnea, SpO2 desaturation) and `Snore` are deliberately **not** in the default
-set; both are opt-in via `reject_types=[..., 'Resp']` /
-`reject_types=[..., 'Snore']`.
+and subtracted from the artefact-free time density is divided by. Since 4.8.0
+the default set is `Artefact` only (`DEFAULT_REJECT_TYPES = ('Artefact',)`).
+EEGLAB boundary joins stay excluded by default because they are written as
+`Artefact`. `Arousal`, `Move` (which includes leg movements), `Resp`
+(respiratory events — hypopnea, obstructive apnea, SpO2 desaturation) and
+`Snore` are all opt-in, for example `reject_types=['Artefact', 'Arousal',
+'Move']`.
+
+The default has changed twice. Releases 4.3 and earlier excluded `Artefact` and
+`Arousal`; 4.4 to 4.7 excluded `Artefact`, `Arousal` and `Move`
+(`PRE_4_8_DEFAULT_REJECT_TYPES`); 4.8.0 excludes `Artefact` only. A different
+set changes the analysed time. For a detector whose threshold is computed from the
+whole analysed signal (the methods in
+`turtlewave_hdEEG.utils.WHOLE_SIGNAL_THRESHOLD_METHODS`) it also changes the
+thresholds and so the event counts, so results from the 4.8.0 default are not
+comparable with results from the 4.4 to 4.7 default. See
+[Upgrade to 4.8.0](../how-to/upgrade-to-4.8.0.md) for how to keep a cohort
+comparable.
+
+Leaving `Arousal` in matters most for those methods. In one night of
+one participant with obstructive sleep apnoea treatment data (347 scored
+arousals, 4.8% of N2 and N3 time), `Moelle2011` found 7 spindles at 9-12 Hz
+on one central channel with arousals left in, against 122 with `Arousal`
+excluded, because its threshold rose from 3.43 to 6.20 microvolts. Methods with
+fixed or local thresholds changed little. This is one recording, not a general
+rule. A detection call with such a method, `Arousal` not excluded and scored
+arousals in the analysed stages logs one WARNING that begins `Moelle2011 sets
+its threshold from the whole analysed signal, and this recording has ...` and
+ends `To exclude them pass reject_types=['Artefact', 'Arousal'].` With such a method, on recordings with many arousals, or when groups with
+different arousal load are compared, pass `reject_types=['Artefact',
+'Arousal']` and keep one set for the whole cohort. See
+[When to add Arousal](../how-to/upgrade-to-4.8.0.md#when-to-add-arousal) for
+the full text of the warning, the methods it covers and the full comparison.
 
 The reasoning, in brief:
 
-- **`Move` is masked by default** because a movement annotation marks
-  mechanical, non-neural signal — electrode and cable movement produce large
+- **`Move` was masked by default in 4.4 to 4.7 and is opt-in from 4.8.0.**
+  The reason to consider it for slow-wave and K-complex runs stands: a
+  movement annotation marks mechanical, non-neural signal — electrode and cable movement produce large
   low-frequency deflections, exactly the failure mode the amplitude-threshold
   slow-wave and K-complex detectors are most vulnerable to. This is also
   established practice: the largest published spindle study (Purcell et al.
@@ -78,7 +106,7 @@ The reasoning, in brief:
   overlapping arousal, movement or signal artefact annotation."
 - **`Resp` is opt-in, not masked by default**, for two reasons. First, the
   EEG signature of a respiratory event is its terminating arousal, which
-  `Arousal` already excludes — what remains inside a `Resp` window is
+  `Arousal` excludes when you ask for it — what remains inside a `Resp` window is
   ordinary scored sleep. Second, in a sleep-disordered-breathing cohort
   `Resp` time is proportional to disease severity: masking it by default
   would make the "clean sleep" that survives a severity-dependent

@@ -140,7 +140,7 @@ spindles = event_processor.detect_spindles(
     frequency=(11, 13),
     duration=(0.5, 3),
     stage=['NREM2', 'NREM3'],
-    reject_types=['Artefact', 'Arousal', 'Move'],  # the 4.4 default; pass explicitly to pin it
+    reject_types=['Artefact'],  # the 4.8.0 default; pass explicitly to pin it
     cat=(1, 1, 1, 0),  # concatenate across cycles, stages, and discontinuities
     save_to_annotations=False,
     json_dir='wonambi/spindle_results',
@@ -148,14 +148,41 @@ spindles = event_processor.detect_spindles(
 )
 ```
 
+!!! warning "Add `Arousal` for whole-signal-threshold methods on recordings with many arousals"
+    `Ferrarelli2007`, `Moelle2011`, `Nir2011`, `Wamsley2012`, `Martin2013`,
+    `CIRUS` and `Lacourse2018` with a negative `abs_pow_thresh` (the adaptive
+    form) take their threshold from the whole analysed signal, so arousals left
+    in raise it. These are the spindle entries of
+    `turtlewave_hdEEG.utils.WHOLE_SIGNAL_THRESHOLD_METHODS`. `Ray2015` and
+    `Lacourse2018` with its default fixed `abs_pow_thresh` are not affected.
+    With one of the affected methods, `Arousal` not excluded and scored arousals
+    in the analysed stages, the run logs one WARNING: `Moelle2011 sets its
+    threshold from the whole analysed signal, and this recording has 347 scored
+    arousals (1912 s) in the analysed stages that are not excluded. Arousals can
+    raise the threshold and hide spindles. To exclude them pass
+    reject_types=['Artefact', 'Arousal'].` (the counts depend on the run).
+    It counts events named exactly `Arousal` and does not subtract arousal time
+    that `Artefact` already covers. In
+    one night of one participant (347 scored arousals, 4.8% of N2 and N3 time),
+    `Moelle2011` found 7 spindles at 9-12 Hz on one central channel with
+    arousals left in, against 122 with `Arousal` excluded. `Lacourse2018` (default
+    form) and `Ray2015` changed little. In such cases, and whenever groups with different
+    arousal load are compared, pass `reject_types=['Artefact', 'Arousal']` and
+    keep one set for the whole cohort. See
+    [When to add Arousal](upgrade-to-4.8.0.md#when-to-add-arousal).
+
 !!! note "`reject_types` replaces `reject_artifacts`/`reject_arousals`"
     Since 4.4, the annotation event types excluded from detection (and from
     the density denominator) are a single `reject_types` list, not two
-    booleans. The default is `['Artefact', 'Arousal', 'Move']` — `Move` is new
-    in 4.4; `Resp` and `Snore` remain opt-in. `reject_artifacts=True` /
-    `reject_arousals=False` above still work as deprecated shims (they only
-    ever add or remove those two names), but they cannot express `Move`,
-    `Resp` or `Snore` — use `reject_types` for anything beyond the default.
+    booleans. The default is `['Artefact']` since 4.8.0 (4.4 to 4.7:
+    `['Artefact', 'Arousal', 'Move']`); `Arousal`, `Move`, `Resp` and `Snore`
+    are opt-in. A run that relied on the default now excludes less time, so its
+    thresholds, counts and densities differ from a 4.4 to 4.7 run: see
+    [Upgrade to 4.8.0](upgrade-to-4.8.0.md). `reject_artifacts=True` /
+    `reject_arousals=True` still work as deprecated shims (they only ever add
+    or remove those two names relative to the default), but they cannot express
+    `Move`, `Resp` or `Snore` — use `reject_types` for anything beyond the
+    default.
     See
     [Which events are rejected by default, and why](../explanation/overview.md#which-annotation-events-are-rejected-by-default)
     for the reasoning, and
@@ -225,7 +252,7 @@ from turtlewave_hdEEG.density import event_density, format_density_table
 density_df = event_density(
     existing_db_in('wonambi'), event_type='spindle', method='Moelle2011',
     stage=['NREM2', 'NREM3'], subject='sub-001',
-    reject_types=['Artefact', 'Arousal', 'Move'],  # must match the detection call
+    reject_types=['Artefact'],  # must match the detection call
 )
 print(format_density_table(density_df))
 ```

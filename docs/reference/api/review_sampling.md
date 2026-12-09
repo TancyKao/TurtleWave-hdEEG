@@ -18,6 +18,16 @@ detection scope, scores a reviewer's labels on it, and estimates precision.
 - `wilson`, `mover_difference` and `weighted_precision` are the pure estimator
   pieces.
 
+Since 4.8.0, `prepare_population`, `preview_allocation` and
+`draw_review_sample` take `recording_channels=`, the recording's full channel
+list. When it names the EGI HydroCel GSN 256 net, a scope on part of the net
+maps with the 256 region table; without it the scope's own channels decide the
+net. When no event of a scope can be sampled, the draw raises
+`NoSampleableEventsError`, a `ValueError` whose message is in words and counts
+the events by reason (outside the five scalp regions, in other stages, on
+excluded channels, inside slow oscillations). The attributes `n_population`,
+`out_of_scope` and `montage` carry the same numbers.
+
 The verdict rule in `POOLING` is a lab convention, not a published standard.
 Decisions are read from `event_reviews` by event uuid. In 4.6 that table has no
 `sample_id` column, so a decision made outside the sample on a sampled event

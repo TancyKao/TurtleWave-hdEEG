@@ -91,8 +91,10 @@ reconstructed from their neighbours before you trust them.
 **Solution:** Look for the marks, or read the log.
 
 - In the GUI's channel lists, an interpolated channel is shown in italics with
-  the tooltip "Interpolated channel (reconstructed from neighbours by the
-  cleaning pipeline)". The channel name itself is unchanged.
+  the tooltip "Interpolated: its signal was rebuilt from neighbouring channels
+  by the cleaning pipeline, not recorded." (the wording of 4.8.0; earlier
+  releases read "Interpolated channel (reconstructed from neighbours by the
+  cleaning pipeline)"). The channel name itself is unchanged.
 - In the review GUI, the Filters dock list appends ` ~` to the name (`Cz ~`).
 - Selecting an interpolated channel for a run logs
   `Note: 1 interpolated channel selected: Cz (reconstructed from neighbours by the cleaning pipeline).`
@@ -245,6 +247,18 @@ was made by another tool.
 **Solution:** TurtleWave can only see cuts that EEGLAB recorded as `boundary`
 events. Without them the file is treated as uncut, and a
 `stage events disagree` warning may be the only sign.
+
+### An older-format `.set` with a single event was read as if it had none
+
+**Problem:** The file is an older-format (non-HDF5) `.set` with exactly one
+`EEG.event`, usually one `boundary`. Before 4.8.0 the boundary was not masked as
+`Artefact`, the recording start date was not read, and the staging could come out
+all `Unknown`.
+
+**Solution:** Regenerate the scoring XML, and re-run detections made from the
+file, with 4.8.0. See
+[Upgrade to 4.8.0](upgrade-to-4.8.0.md#regenerate-files-from-older-format-set-recordings)
+for how to tell whether a file is affected.
 
 ## See also
 

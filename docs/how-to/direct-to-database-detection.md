@@ -37,7 +37,7 @@ spindles = event_processor.detect_spindles(
     frequency=(11, 13),
     duration=(0.5, 3),
     stage=["NREM2", "NREM3"],
-    reject_types=["Artefact", "Arousal", "Move"],  # the 4.4 default; pass explicitly to pin it
+    reject_types=["Artefact"],  # the 4.8.0 default; pass explicitly to pin it
     cat=(1, 1, 1, 0),
     save_to_annotations=False,
     json_dir="wonambi/spindle_results",  # locates the events database; no JSON written
@@ -200,7 +200,8 @@ derive density straight from the database. See
     own denominator row instead of one overwriting the other, and
     `detection_runs.reject_types` / `v_event_density.reject_types` expose the
     same key for provenance and SQL queries. The default set changed from
-    `Artefact,Arousal` to `Artefact,Arousal,Move` in this release; see
+    `Artefact,Arousal` to `Artefact,Arousal,Move` in 4.4, and to `Artefact`
+    in 4.8.0; see
     [Which events are rejected by default, and why](../explanation/overview.md#which-annotation-events-are-rejected-by-default)
     for the reasoning and
     [Read the database with pandas and R](read-database-with-pandas-and-r.md#the-tables-youll-query)
@@ -208,6 +209,15 @@ derive density straight from the database. See
     records which `turtlewave_hdEEG` release last opened the database for
     writing (overwritten on every write; a per-row version is still in
     `detection_runs.turtlewave_version` / `analysed_time.turtlewave_version`).
+
+!!! warning "One reject set per scope, since 4.8.0"
+    A scope is one event type, method and band. Re-detecting a scope with no
+    `reject_types` is refused when the database already holds that scope under
+    another set; the message names the stored set. To keep the scope, pass
+    that set. To move it to another set, see
+    [Upgrade to 4.8.0](upgrade-to-4.8.0.md#move-a-scope-to-another-set).
+    A read with no `reject_types` uses the one stored set, and raises when the
+    database holds more than one.
 
 ## What `events.stage` means
 
