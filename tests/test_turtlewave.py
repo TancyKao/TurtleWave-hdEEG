@@ -6121,6 +6121,76 @@ def test_deltazc_cut_position_is_exact():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_largedataset_reads_a_lone_event():
+    """An older-format .set with ONE event is read like a list of one.
+
+    ``scipy.io.loadmat(squeeze_me=True)`` returns a lone ``EEG.event`` as a
+    bare ``mat_struct``; iterating it raised and ``header['event']`` stayed
+    unset, so a single ``boundary`` was neither masked as Artefact nor used
+    as a DeltaZC cut. Zero and two events must read as before.
+    """
+    print("\nLargeDataset: a lone EEGLAB event in an older-format .set:")
+    from turtlewave_hdEEG import LargeDataset, ParalSWA, XLAnnotations
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from eeglab_fixture import write_set, event
+
+    fs, n = 128.0, int(120 * 128)
+    pad = XLAnnotations.BOUNDARY_PAD_SECONDS
+    cases = {
+        'one_boundary': [event(7717.5, 'boundary', duration=256)],
+        'one_arousal': [event(5000, 'Arousal12', duration=640)],
+        'zero': [],
+        'two_boundaries': [event(3000.5, 'boundary'),
+                           event(7717.5, 'boundary')],
+    }
+    tmp = tempfile.mkdtemp(prefix='tw_lone_')
+    try:
+        for name, evs in cases.items():
+            path = os.path.join(tmp, name + '.set')
+            write_set(path, layout='group', v73=False, n_samples=n, srate=fs,
+                      labels=['Cz'], types=None, n_good=None,
+                      data=np.zeros((1, n), dtype='f4'), events=evs)
+            ld = LargeDataset(path)
+            hdr = ld.header.get('event')
+            assert hdr is not None, f"{name}: header['event'] not set"
+            assert list(hdr['onsets']) == [e['latency'] for e in evs], \
+                (name, hdr)
+            assert list(hdr['types']) == [e['type'] for e in evs], (name, hdr)
+
+            xl = XLAnnotations(ld, os.path.join(tmp, name + '_scoring.xml'))
+            n_written, _ = xl.add_artefacts_from_events()
+            art = sorted((e['start'], e['end'])
+                         for e in xl.annotations.get_events(name='Artefact'))
+            aro = sorted((e['start'], e['end'])
+                         for e in xl.annotations.get_events(name='Arousal'))
+            b_lat = [e['latency'] for e in evs if e['type'] == 'boundary']
+            want_art = [(x / fs - pad, x / fs + pad) for x in b_lat]
+            assert len(art) == len(want_art) and all(
+                abs(a - c) < 1e-3 and abs(b - d) < 1e-3
+                for (a, b), (c, d) in zip(art, want_art)), (name, art)
+            if name == 'one_arousal':
+                assert len(aro) == 1 and abs(aro[0][0] - 5000 / fs) < 1e-3 \
+                    and abs(aro[0][1] - (5000 + 640) / fs) < 1e-3, aro
+            else:
+                assert not aro, (name, aro)
+            assert n_written == len(evs), (name, n_written)
+
+            cuts, src = ParalSWA(ld, xl.annotations,
+                                 log_level=_dz_logging.CRITICAL
+                                 )._deltazc_cut_samples()
+            want_cuts = [int(np.ceil(x - 0.5 - 1e-6)) for x in b_lat]
+            if evs:
+                assert src == 'header' and cuts == want_cuts, \
+                    (name, src, cuts, want_cuts)
+            else:
+                assert cuts == [], (name, src, cuts)
+            print(f"[ok] {name}: {len(hdr['onsets'])} event(s) in the header, "
+                  f"Artefact {[(round(a, 3), round(b, 3)) for a, b in art]}, "
+                  f"Arousal {len(aro)}, DeltaZC cuts {cuts} ({src})")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_deltazc_legacy_slow_wave_output_is_unchanged():
     """DeltaZC check 8, second half: the frozen pre-change snapshot.
 
@@ -7265,6 +7335,7 @@ if __name__ == "__main__":
     test_deltazc_percentile_after_removal()
     test_deltazc_boundary_step()
     test_deltazc_cut_position_is_exact()
+    test_largedataset_reads_a_lone_event()
     test_deltazc_artefact_edge_is_audited_not_removed()
     test_deltazc_flag_and_density()
     test_deltazc_existing_methods_unchanged()

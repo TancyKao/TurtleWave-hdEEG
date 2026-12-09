@@ -133,11 +133,13 @@ class LargeDataset:
                 self.header['stages'] = eeg.etc.stages
                 
             if hasattr(eeg, 'event'):
-                # Extract event information
-                event_onsets = [getattr(event, 'latency', None) for event in eeg.event] # sample points
-                event_types = [getattr(event, 'type', None) for event in eeg.event]
-                event_durations = [getattr(event, 'duration', None) for event in eeg.event]  
-                event_isreject = [getattr(event, 'is_reject', None) for event in eeg.event]  
+                # squeeze_me hands back a lone event as a bare mat_struct,
+                # not a length-1 array; treat it as a list of one.
+                events = np.ravel(np.atleast_1d(eeg.event))
+                event_onsets = [getattr(event, 'latency', None) for event in events] # sample points
+                event_types = [getattr(event, 'type', None) for event in events]
+                event_durations = [getattr(event, 'duration', None) for event in events]
+                event_isreject = [getattr(event, 'is_reject', None) for event in events]
                 # Create annotations object
                 annotations = {
                     'onsets': event_onsets,
