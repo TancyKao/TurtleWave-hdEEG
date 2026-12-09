@@ -387,11 +387,11 @@ def test_qc_denominator_end_to_end():
         try:
             dbwrite.ensure_analysed_time_schema(conn)
             dbwrite.record_analysed_time(conn, 'sub-10sd', 'NREM2', 1800.0,
-                                         reject_artifacts=True,
-                                         reject_arousals=True)
+                                         reject_types=['Artefact', 'Arousal',
+                                                       'Move'])
             dbwrite.record_analysed_time(conn, 'sub-10sd', 'NREM3', 1200.0,
-                                         reject_artifacts=True,
-                                         reject_arousals=True)
+                                         reject_types=['Artefact', 'Arousal',
+                                                       'Move'])
             conn.commit()
         finally:
             conn.close()

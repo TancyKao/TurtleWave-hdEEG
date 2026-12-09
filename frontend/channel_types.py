@@ -38,8 +38,9 @@ FOUND_KEYS_SHOWN = 12
 _REFERENCE_NOTE = '(as stored in the file; not changed by TurtleWave)'
 
 #: Tooltip on an interpolated channel in every channel list.
-INTERPOLATED_TOOLTIP = ('Interpolated channel (reconstructed from neighbours by '
-                        'the cleaning pipeline)')
+#: ``event_review.MARK_INTERP_LINE`` without its leading ``~  ``.
+INTERPOLATED_TOOLTIP = ('Interpolated: its signal was rebuilt from neighbouring '
+                        'channels by the cleaning pipeline, not recorded.')
 
 #: Suffix the review GUI's filter-dock list appends to an interpolated channel.
 INTERPOLATED_MARK = ' ~'

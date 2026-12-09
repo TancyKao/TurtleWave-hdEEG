@@ -61,7 +61,7 @@ try:
     # never offer a type the library does not know, nor drift from the default
     # set the detectors apply when nothing is passed.
     from turtlewave_hdEEG.utils import (DEFAULT_REJECT_TYPES,
-                                        KNOWN_REJECT_TYPES)
+                                        KNOWN_REJECT_TYPES, reject_key)
     # Published-filter slow-wave methods (Ngo2015, Staresina2015): their band
     # and duration come from Wonambi's defaults, owned by the library so the
     # GUI and the detectors agree on the stored band token.
@@ -81,8 +81,15 @@ except ImportError as e:
     print(f"Error importing TurtleWave hdEEG package: {e}")
     # Keep the module importable without the library so a missing dependency
     # shows up as one error at startup rather than a NameError per widget.
-    DEFAULT_REJECT_TYPES = ('Artefact', 'Arousal', 'Move')
+    DEFAULT_REJECT_TYPES = ('Artefact',)
     KNOWN_REJECT_TYPES = ('Artefact', 'Arousal', 'Resp', 'Move', 'Snore')
+
+    def reject_key(reject_types):
+        """The library's key: the set sorted and comma-joined."""
+        if isinstance(reject_types, str):
+            reject_types = [reject_types]
+        return ','.join(sorted({str(t).strip() for t in reject_types or ()
+                                if str(t).strip()}))
     PUBLISHED_BAND_SW_METHODS = ('Ngo2015', 'Staresina2015')
 
     def published_sw_band(method):
@@ -136,9 +143,11 @@ except ImportError:
     stored_recording_identity = check_recording_identity = None
 
 try:
-    from frontend.event_review import fmt_recording, EVENT_PLURAL
+    from frontend.event_review import (fmt_recording, EVENT_PLURAL,
+                                       turtlewave_version, VERSION_TOOLTIP)
 except ImportError:  # run as a script
-    from event_review import fmt_recording, EVENT_PLURAL
+    from event_review import (fmt_recording, EVENT_PLURAL,
+                              turtlewave_version, VERSION_TOOLTIP)
 
 # Scoring changed since a scope's events were detected (4.7). Optional like
 # the identity helpers above: an older library has no check and no refusal.
@@ -146,24 +155,6 @@ try:
     from turtlewave_hdEEG.dbwrite import stale_scoring_channels
 except ImportError:
     stale_scoring_channels = None
-
-
-def turtlewave_version():
-    """The installed version: ``turtlewave_hdEEG.__version__``, else
-    ``frontend.__version__``, else ``''``."""
-    import importlib
-    for name in ('turtlewave_hdEEG', 'frontend'):
-        try:
-            v = getattr(importlib.import_module(name), '__version__', '')
-        except Exception:
-            continue
-        if v:
-            return str(v)
-    return ''
-
-
-#: Status-bar tooltip of the version label.
-VERSION_TOOLTIP = 'TurtleWave hdEEG version'
 
 #: Database in the output folder belongs to another recording (spec 1a/1b).
 DB_OTHER_TITLE = 'Database belongs to another recording'
@@ -312,6 +303,15 @@ def _min_width(box, width=None):
                 lay.rowCount(), 0, 1, lay.columnCount())
 
 
+def _detection_settings():
+    """The detection GUI's ``QSettings`` (org ``turtlewave``, app
+    ``turtlewave_gui``) in ``QSettings.defaultFormat()``, the review GUI's
+    pattern, so a test's temporary format is honoured."""
+    return QtCore.QSettings(QtCore.QSettings.defaultFormat(),
+                            QtCore.QSettings.UserScope, 'turtlewave',
+                            'turtlewave_gui')
+
+
 def snapshot_recording_folder(path):
     """Whether ``path`` is inside a re-run snapshot, and its recording folder.
 
@@ -384,9 +384,11 @@ SPINDLE_FALLBACK_DURATION = (0.5, 3.0)
 
 #: Canonical order for every reject set this GUI builds, logs or displays.
 #:
-#: FIXED, not sorted: it is ``DEFAULT_REJECT_TYPES`` followed by the two opt-in
-#: types, so a set reads the same in the log, in the panel and in the four tab
-#: echoes no matter what order the boxes were ticked in. It is deliberately NOT
+#: FIXED, not sorted, and never derived from ``DEFAULT_REJECT_TYPES`` (4.8
+#: shrank the default to Artefact only, which would have reordered every
+#: panel, echo and log line), so a set reads the same in the log, in the panel
+#: and in the four tab echoes no matter what order the boxes were ticked in,
+#: or what the default is. It is deliberately NOT
 #: the database key order -- the library sorts the key alphabetically, where
 #: 'Arousal' precedes 'Artefact'. The rule, and the reason this GUI offers no
 #: token accessor of its own: every HUMAN-facing string comes from
@@ -394,8 +396,7 @@ SPINDLE_FALLBACK_DURATION = (0.5, 3.0)
 #: comes from :func:`turtlewave_hdEEG.utils.reject_key`, and nothing here
 #: reimplements the key. Two comma-joined spellings of one set is the class of
 #: bug this release exists to remove.
-REJECT_TYPE_ORDER = tuple(DEFAULT_REJECT_TYPES) + tuple(
-    t for t in ('Resp', 'Snore') if t not in DEFAULT_REJECT_TYPES)
+REJECT_TYPE_ORDER = ('Artefact', 'Arousal', 'Move', 'Resp', 'Snore')
 
 #: Any known type the library gained that this GUI's order does not name yet,
 #: appended so a new reject type is still offered rather than silently dropped.
@@ -420,21 +421,20 @@ REJECT_TYPE_TOOLTIPS = {
         "Segments the scorer flagged as bad signal, plus EEGLAB reject flags "
         "and splice (boundary) markers - never searched for events."),
     'Arousal': (
-        "Cortical arousals scored on the EEG - excluded because the fast, "
-        "high-amplitude activity in an arousal is not a spindle or a slow "
-        "oscillation."),
+        "Cortical arousals scored on the EEG. Not excluded by default since "
+        "4.8.0; earlier versions excluded them. Tick to leave arousal time "
+        "out of the search."),
     'Move': (
-        "Body and limb movement marked in the recording (move / leg / "
-        "biocalibration) - excluded by default because the electrode movement "
-        "it causes produces large low-frequency deflections that "
-        "amplitude-threshold slow-wave and K-complex detectors mistake for "
-        "real events."),
+        "Body movements and leg movements marked in the annotation file. Not "
+        "excluded by default since 4.8.0; earlier versions excluded them. "
+        "Electrode movement can cause large slow deflections that "
+        "amplitude-threshold slow-wave and K-complex detectors take for "
+        "events, so consider ticking it for those runs."),
     'Resp': (
         "Apnoeas, hypopnoeas and desaturations, scored on airflow and "
-        "oximetry, not on the EEG - left in by default because the arousal "
-        "that ends a respiratory event is already excluded above, and "
-        "removing all respiratory time would delete sleep in proportion to "
-        "how severe a patient's apnoea is."),
+        "oximetry, not on the EEG. Not excluded by default: removing all "
+        "respiratory time would remove sleep in proportion to how severe a "
+        "patient's apnoea is."),
     'Snore': (
         "Snoring and jaw-clench events from the acoustic/vibration channel - "
         "left in by default because snoring artefact sits around 30 Hz, above "
@@ -446,6 +446,115 @@ REJECT_TYPE_TOOLTIPS = {
 #: booleans and no way to say anything else, so this is what an unrecorded set
 #: WAS - not a guess at today's default.
 PRE_4_4_REJECT_TYPES = ('Artefact', 'Arousal')
+
+#: Tooltip of the group's Restore defaults button (4.8.0 spec 1).
+RESTORE_DEFAULTS_TIP = ("Back to Artefact only, the set every detector "
+                        "applies when nothing is passed (since 4.8.0).")
+
+#: The Setup group's notice of the 4.8.0 default change, its two buttons, and
+#: the QSettings key that remembers Got it (the running version string).
+REJECT_DEFAULT_NOTICE = (
+    "Changed in 4.8.0: only Artefact is excluded by default. Earlier versions "
+    "also excluded Arousal and Movement. Counts and densities from the two "
+    "settings cover different amounts of sleep and are not comparable. To "
+    "match runs made before 4.8.0, tick Arousal and Movement.")
+REJECT_DEFAULT_TICK = 'Tick Arousal and Movement'
+REJECT_DEFAULT_GOT_IT = 'Got it'
+REJECT_DEFAULT_TICK_LOG = (
+    "Ticked Arousal and Movement to match runs made before 4.8.0.")
+REJECT_NOTICE_KEY = 'detection/reject_default_notice_dismissed'
+#: Once per session, after a run's "Excluding: ..." line, when the ticked set
+#: is the 4.8.0 default.
+REJECT_DEFAULT_LOG = (
+    "Note: since 4.8.0 the default excludes Artefact only; earlier versions "
+    "also excluded Arousal and Movement. Do not pool this run's counts or "
+    "densities with runs made under the earlier default.")
+
+#: Pre-run check (4.8.0 spec 1, Amendment B): one scope (event type, method,
+#: band) keeps one exclusion set. Dialog 1: the scope holds one set that
+#: differs from the ticked one. Nothing is ever deleted from here.
+EXCLUSION_DIFFERS_TITLE = "Exclusion set differs from earlier runs"
+EXCLUSION_DIFFERS_TEXT = (
+    "This database holds {events} ({method} {lo:g}–{hi:g} Hz) detected "
+    "with {recorded} excluded. This run would exclude {ticked}.")
+EXCLUSION_DIFFERS_INFO = (
+    "Counts and densities from different exclusion sets cover different "
+    "amounts of sleep, so a database keeps one set for each kind of event, "
+    "method and band. The default changed in 4.8.0: earlier runs excluded "
+    "Artefact, Arousal and Movement unless set otherwise.")
+EXCLUSION_KEEP_INFO = (
+    "Use the earlier set: this run excludes {recorded}. Nothing is deleted.")
+EXCLUSION_NEW_FOLDER_INFO = (
+    "To detect with {ticked} excluded instead, cancel and choose a new Output "
+    "Directory: the run then writes a new database.")
+EXCLUSION_DETAILS = "Database: {db_path}"
+EXCLUSION_USE_EARLIER = 'Use the earlier set'
+EXCLUSION_CANCEL = 'Cancel'
+EXCLUSION_USE_LOG = (
+    "Exclusion set changed to the one recorded for earlier runs in this "
+    "database: {recorded}.")
+EXCLUSION_CANCEL_STATUS = (
+    "Detection not run: {method} {events} in this database were detected "
+    "with {recorded} excluded.")
+EXCLUSION_CANCEL_LOG = "Exclusion set check: run cancelled."
+
+#: Dialog 2: the scope already holds two or more sets. Nothing to choose.
+EXCLUSION_MIXED_TITLE = "Exclusion sets are mixed in this database"
+EXCLUSION_MIXED_TEXT = (
+    "This database holds {events} ({method} {lo:g}–{hi:g} Hz) detected under "
+    "{k} different exclusion sets: {sets}. Detection cannot add to them with "
+    "any exclusion set.")
+EXCLUSION_MIXED_INFO = (
+    "Densities for these events cannot be computed until every channel uses "
+    "one set.\n\nTo detect now, choose a new Output Directory: the run then "
+    "writes a new database.\n\nTo bring this database back to one set, "
+    "re-detect every channel holding these events with one set in a single "
+    "scripted run (see Re-run detection on channels in the documentation).")
+EXCLUSION_MIXED_DETAILS = "Database: {db_path}\nSets: {sets}"
+EXCLUSION_CLOSE = 'Close'
+EXCLUSION_MIXED_STATUS = (
+    "Detection not run: {method} {events} in this database are under {k} "
+    "exclusion sets. Choose a new Output Directory to detect them.")
+EXCLUSION_MIXED_LOG = (
+    "Exclusion set check: {method} {events} ({lo:g}–{hi:g} Hz) in {db_path} "
+    "are under {k} exclusion sets ({sets}); run not started.")
+
+#: The worker's error path when the library's reject-set check (check 4 of
+#: assert_stage_format_compatible) fires anyway. The library text goes to
+#: Show Details only.
+EXCLUSION_BACKSTOP_TITLE = "Detection stopped"
+EXCLUSION_BACKSTOP = (
+    "Detection stopped: this database holds {method} {events} detected with "
+    "another exclusion set, so TurtleWave did not add to them. Click Run "
+    "again to see the choices.")
+#: How the backstop recognises check 4 when the library has no
+#: RejectSetChangedError: a phrase of its message.
+EXCLUSION_CHECK4_PHRASE = 'detected with reject set(s)'
+
+#: Databases from before 4.4.0 record no set: no dialog, this line once per
+#: scope per session when the set they probably used differs.
+EXCLUSION_UNRECORDED_LOG = (
+    "Earlier runs of {method} {events} in this database recorded no "
+    "exclusion set (made before 4.4.0) and probably excluded {assumed}. This "
+    "run excludes {ticked}. Do not pool their counts or densities.")
+
+
+def is_reject_set_changed_error(err):
+    """Whether ``err`` is the library's reject-set refusal (check 4).
+
+    By type when ``turtlewave_hdEEG.dbwrite.RejectSetChangedError`` exists,
+    otherwise a ``ValueError`` whose message holds
+    :data:`EXCLUSION_CHECK4_PHRASE`.
+    """
+    try:
+        from turtlewave_hdEEG import dbwrite as _dbw
+        cls = getattr(_dbw, 'RejectSetChangedError', None)
+    except ImportError:
+        cls = None
+    if cls is not None and isinstance(err, cls):
+        return True
+    return (isinstance(err, ValueError)
+            and EXCLUSION_CHECK4_PHRASE in str(err))
 
 
 def reject_types_display(reject_types):
@@ -1019,6 +1128,31 @@ class TurtleWaveGUI(QMainWindow):
         blurb.setStyleSheet("color: #555555;")
         outer.addWidget(blurb)
 
+        # 4.8.0 default change, until Got it is pressed once per version
+        notice = QtWidgets.QFrame()
+        notice.setObjectName('rejectDefaultNotice')
+        notice.setStyleSheet(
+            "QFrame#rejectDefaultNotice { border: 1px solid #888888; }")
+        notice_lay = QVBoxLayout(notice)
+        notice_text = QLabel(REJECT_DEFAULT_NOTICE)
+        notice_text.setWordWrap(True)
+        notice_text.setStyleSheet("color: #888888;")    # the tab's muted warning
+        notice_lay.addWidget(notice_text)
+        notice_btns = QHBoxLayout()
+        notice_btns.addStretch(1)
+        self.reject_default_tick_btn = QPushButton(REJECT_DEFAULT_TICK)
+        self.reject_default_tick_btn.clicked.connect(
+            self.tick_pre_4_8_reject_types)
+        notice_btns.addWidget(self.reject_default_tick_btn)
+        self.reject_default_got_it_btn = QPushButton(REJECT_DEFAULT_GOT_IT)
+        self.reject_default_got_it_btn.clicked.connect(
+            self.dismiss_reject_default_notice)
+        notice_btns.addWidget(self.reject_default_got_it_btn)
+        notice_lay.addLayout(notice_btns)
+        notice.setVisible(not _detection_settings().contains(REJECT_NOTICE_KEY))
+        self.reject_default_notice = notice
+        outer.addWidget(notice)
+
         grid = QtWidgets.QGridLayout()
         grid.setColumnStretch(0, 0)
         grid.setColumnStretch(1, 1)
@@ -1057,10 +1191,7 @@ class TurtleWaveGUI(QMainWindow):
         summary_row.addWidget(self.reject_summary_label, 1)
 
         self.restore_reject_defaults_btn = QPushButton("Restore defaults")
-        self.restore_reject_defaults_btn.setToolTip(
-            "Back to "
-            + reject_types_display(DEFAULT_REJECT_TYPES)
-            + " - the set every detector applies when nothing is passed.")
+        self.restore_reject_defaults_btn.setToolTip(RESTORE_DEFAULTS_TIP)
         self.restore_reject_defaults_btn.clicked.connect(
             self.restore_reject_defaults)
         summary_row.addWidget(self.restore_reject_defaults_btn)
@@ -1155,6 +1286,210 @@ class TurtleWaveGUI(QMainWindow):
         self.write_log(
             "Restored the default excluded event types: "
             + reject_types_display(DEFAULT_REJECT_TYPES))
+
+    def tick_pre_4_8_reject_types(self):
+        """The notice's ``Tick Arousal and Movement``: ticks those two, leaves
+        the other boxes as they are and keeps the notice visible."""
+        checks = getattr(self, 'reject_type_checks', None) or {}
+        for token in ('Arousal', 'Move'):
+            if token in checks:
+                checks[token].setChecked(True)
+        self.refresh_reject_echoes()
+        self.write_log(REJECT_DEFAULT_TICK_LOG)
+
+    def dismiss_reject_default_notice(self):
+        """The notice's ``Got it``: hide it and remember that for this
+        version."""
+        self.reject_default_notice.setVisible(False)
+        _detection_settings().setValue(REJECT_NOTICE_KEY,
+                                       turtlewave_version() or 'unknown')
+
+    def _set_reject_types(self, reject_types):
+        """Tick exactly ``reject_types`` and refresh every echo."""
+        wanted = set(reject_types or ())
+        checks = getattr(self, 'reject_type_checks', None) or {}
+        for token, check in checks.items():
+            check.setChecked(token in wanted)
+        self.refresh_reject_echoes()
+
+    def _log_excluding(self, reject_types):
+        """A run's ``Excluding: ...`` line, plus :data:`REJECT_DEFAULT_LOG`
+        once per session when the set is the 4.8.0 default."""
+        self.write_log("Excluding: " + reject_types_display(reject_types))
+        if (reject_key(reject_types) == reject_key(DEFAULT_REJECT_TYPES)
+                and not getattr(self, '_reject_default_logged', False)):
+            self._reject_default_logged = True
+            self.write_log(REJECT_DEFAULT_LOG)
+
+    def _exclusion_gate(self, event_type, method, frequency):
+        """Pre-run check (4.8.0 spec 1, Amendment B): one scope (event type,
+        method, band) keeps one exclusion set.
+
+        Reads the sets of the runs that still own events of the scope
+        (``live_only``). One set equal to the ticked one, or none: no dialog
+        (a pre-4.4.0 scope gets :data:`EXCLUSION_UNRECORDED_LOG` once per
+        session). One differing set: dialog 1, ``Use the earlier set`` or
+        ``Cancel``. Two or more sets: dialog 2, ``Close`` only. Nothing here
+        deletes anything.
+
+        Returns
+        -------
+        list of str or None
+            The set to run with: the ticked one, or the recorded one after
+            ``Use the earlier set`` (then also ticked); ``None`` when the run
+            must not start.
+        """
+        ticked = self.selected_reject_types()
+        db_path = self._events_db_path()
+        if not db_path or not os.path.isfile(db_path) or not frequency:
+            return ticked
+        lo, hi = float(frequency[0]), float(frequency[1])
+        sets = self.db_run_reject_sets(db_path, event_type, method=str(method),
+                                       frequency=(lo, hi), recorded_only=True,
+                                       live_only=True)
+        if not sets:
+            self._log_unrecorded_scope(db_path, event_type, method, lo, hi,
+                                       ticked)
+            return ticked
+        if len(sets) == 1 and reject_key(sets[0]) == reject_key(ticked):
+            return ticked
+        events = EVENT_PLURAL.get(event_kind(event_type, method), event_type)
+        native = QtCore.QDir.toNativeSeparators(db_path)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        if len(sets) > 1:
+            return self._exclusion_mixed(box, sets, events, method, lo, hi,
+                                         db_path, native)
+        recorded = sets[0]
+        rec_txt = reject_types_display(recorded)
+        tick_txt = reject_types_display(ticked)
+        box.setWindowTitle(EXCLUSION_DIFFERS_TITLE)
+        box.setText(EXCLUSION_DIFFERS_TEXT.format(
+            events=events, method=method, lo=lo, hi=hi, recorded=rec_txt,
+            ticked=tick_txt))
+        box.setInformativeText("\n\n".join([
+            EXCLUSION_DIFFERS_INFO,
+            EXCLUSION_KEEP_INFO.format(recorded=rec_txt),
+            EXCLUSION_NEW_FOLDER_INFO.format(ticked=tick_txt)]))
+        box.setDetailedText(EXCLUSION_DETAILS.format(db_path=native))
+        use = box.addButton(EXCLUSION_USE_EARLIER, QMessageBox.AcceptRole)
+        cancel = box.addButton(EXCLUSION_CANCEL, QMessageBox.RejectRole)
+        box.setDefaultButton(use)
+        box.setEscapeButton(cancel)
+        _min_width(box)
+        self._exec_box(box)
+        if box.clickedButton() is use:
+            self._set_reject_types(recorded)
+            self.write_log(EXCLUSION_USE_LOG.format(recorded=rec_txt))
+            return self.selected_reject_types()
+        self.statusBar().showMessage(EXCLUSION_CANCEL_STATUS.format(
+            method=method, events=events, recorded=rec_txt))
+        self.write_log(EXCLUSION_CANCEL_LOG)
+        return None
+
+    def _exclusion_mixed(self, box, sets, events, method, lo, hi, db_path,
+                         native):
+        """Dialog 2 of :meth:`_exclusion_gate`: the scope already holds
+        ``len(sets)`` sets, so no run may add to it. Always ``None``."""
+        shown = [reject_types_display(s) for s in sets]
+        k = len(sets)
+        box.setWindowTitle(EXCLUSION_MIXED_TITLE)
+        box.setText(EXCLUSION_MIXED_TEXT.format(
+            events=events, method=method, lo=lo, hi=hi, k=k,
+            sets='; '.join(shown)))
+        box.setInformativeText(EXCLUSION_MIXED_INFO)
+        box.setDetailedText(EXCLUSION_MIXED_DETAILS.format(
+            db_path=native, sets="\n".join(shown)))
+        close = box.addButton(EXCLUSION_CLOSE, QMessageBox.RejectRole)
+        box.setDefaultButton(close)
+        box.setEscapeButton(close)
+        _min_width(box)
+        self._exec_box(box)
+        self.statusBar().showMessage(EXCLUSION_MIXED_STATUS.format(
+            method=method, events=events, k=k))
+        self.write_log(EXCLUSION_MIXED_LOG.format(
+            method=method, events=events, lo=lo, hi=hi, db_path=db_path, k=k,
+            sets='; '.join(shown)))
+        return None
+
+    def _log_unrecorded_scope(self, db_path, event_type, method, lo, hi,
+                              ticked):
+        """:data:`EXCLUSION_UNRECORDED_LOG`, once per scope per session, when
+        the scope holds events whose runs recorded no set (before 4.4.0) and
+        the set they probably used differs from the ticked one."""
+        scope = (os.path.abspath(db_path), str(event_type), str(method),
+                 lo, hi)
+        logged = getattr(self, '_unrecorded_logged', None)
+        if logged is None:
+            logged = self._unrecorded_logged = set()
+        if scope in logged:
+            return
+        if not self._scope_event_count(db_path, event_type, method, lo, hi):
+            return
+        old = self.db_run_reject_sets(db_path, event_type, method=str(method),
+                                      frequency=(lo, hi), recorded_only=False)
+        assumed = old[0] if old else list(PRE_4_4_REJECT_TYPES)
+        if reject_key(assumed) == reject_key(ticked):
+            return
+        logged.add(scope)
+        self.write_log(EXCLUSION_UNRECORDED_LOG.format(
+            method=method,
+            events=EVENT_PLURAL.get(event_kind(event_type, method),
+                                    event_type),
+            assumed=reject_types_display(assumed),
+            ticked=reject_types_display(ticked)))
+
+    def _scope_event_count(self, db_path, event_type, method, lo, hi):
+        """Events of one scope (event type, method, band); 0 when unreadable."""
+        conn = None
+        try:
+            conn = connect_events_db(db_path)
+            return int(conn.execute(
+                "SELECT COUNT(*) FROM events WHERE event_type = ? AND "
+                "method = ? AND ABS(freq_lower - ?) < 1e-6 AND "
+                "ABS(freq_upper - ?) < 1e-6",
+                (str(event_type), str(method), float(lo), float(hi))
+            ).fetchone()[0] or 0)
+        except Exception:
+            return 0
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _exclusion_backstop(self, err, event_type, method):
+        """Worker-thread error path for the library's reject-set refusal.
+
+        When ``err`` is check 4 (:func:`is_reject_set_changed_error`), log
+        :data:`EXCLUSION_BACKSTOP` (never the library text) and queue the
+        warning box with the library message under Show Details. Returns
+        ``True`` when handled, ``False`` for any other error, which then
+        keeps its own path.
+        """
+        if not is_reject_set_changed_error(err):
+            return False
+        text = EXCLUSION_BACKSTOP.format(
+            method=method,
+            events=EVENT_PLURAL.get(event_kind(event_type, method),
+                                    event_type))
+        self.write_log(text)
+        QtCore.QMetaObject.invokeMethod(
+            self, "show_exclusion_backstop", QtCore.Qt.QueuedConnection,
+            QtCore.Q_ARG(str, text), QtCore.Q_ARG(str, str(err)))
+        return True
+
+    @QtCore.pyqtSlot(str, str)
+    def show_exclusion_backstop(self, text, details):
+        """The backstop box: :data:`EXCLUSION_BACKSTOP_TITLE`, ``text``, and
+        the library message only in Show Details."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle(EXCLUSION_BACKSTOP_TITLE)
+        box.setText(text)
+        box.setDetailedText(details)
+        box.addButton(QMessageBox.Ok)
+        _min_width(box)
+        self.statusBar().showMessage(EXCLUSION_BACKSTOP_TITLE)
+        self._exec_box(box)
 
     def show_reject_types_group(self):
         """Switch to the Setup tab and focus the excluded-event-types group.
@@ -2375,6 +2710,14 @@ class TurtleWaveGUI(QMainWindow):
                 self.sw_detection_params['ptp_thresh_sigma'] = ptp_thresh_sigma
     
         
+        # runs of this scope under another exclusion set: ask first
+        reject_types = self._exclusion_gate(
+            'slow_wave', self.sw_detection_params['method'],
+            self.sw_detection_params['frequency'])
+        if reject_types is None:
+            return
+        self.sw_detection_params['reject_types'] = reject_types
+
         # the scoring as it is on disk now, read once here and used by both
         # the scoring-changed check and the run
         annot = self._fresh_annotations()
@@ -2408,9 +2751,7 @@ class TurtleWaveGUI(QMainWindow):
         # Log
         self.write_log("Starting delta wave detection..." if delta
                        else "Starting slow wave detection...")
-        self.write_log(
-            "Excluding: "
-            + reject_types_display(self.sw_detection_params['reject_types']))
+        self._log_excluding(self.sw_detection_params['reject_types'])
         
         # Start thread
         self.sw_thread = threading.Thread(target=self.detect_sw)
@@ -2608,14 +2949,18 @@ class TurtleWaveGUI(QMainWindow):
             )
             
         except Exception as e:
-            self.write_log(f"Error detecting slow waves: {str(e)}")
-            import traceback
-            traceback.print_exc()
-            QtCore.QMetaObject.invokeMethod(
-                self, "show_error", 
-                QtCore.Qt.QueuedConnection,
-                QtCore.Q_ARG(str, f"Failed to detect slow waves: {str(e)}")
-            )
+            # the library's reject-set refusal gets the plain-words box;
+            # anything else keeps the generic error path
+            if not self._exclusion_backstop(
+                    e, 'slow_wave', self.sw_detection_params.get('method')):
+                self.write_log(f"Error detecting slow waves: {str(e)}")
+                import traceback
+                traceback.print_exc()
+                QtCore.QMetaObject.invokeMethod(
+                    self, "show_error",
+                    QtCore.Qt.QueuedConnection,
+                    QtCore.Q_ARG(str, f"Failed to detect slow waves: {str(e)}")
+                )
             
             # Re-enable button in main thread
             QtCore.QMetaObject.invokeMethod(
@@ -3063,6 +3408,13 @@ class TurtleWaveGUI(QMainWindow):
             'stage': self.kc_selected_stages,
         }
 
+        reject_types = self._exclusion_gate(
+            'k_complex', self.kc_detection_params['method'],
+            self.kc_detection_params['frequency'])
+        if reject_types is None:
+            return
+        self.kc_detection_params['reject_types'] = reject_types
+
         annot = self._fresh_annotations()
         if annot is None:
             return
@@ -3085,9 +3437,7 @@ class TurtleWaveGUI(QMainWindow):
         self.progress.setRange(0, 0)
         self.detect_kc_btn.setEnabled(False)
         self.write_log("Starting K-complex detection...")
-        self.write_log(
-            "Excluding: "
-            + reject_types_display(self.kc_detection_params['reject_types']))
+        self._log_excluding(self.kc_detection_params['reject_types'])
 
         self.kc_thread = threading.Thread(target=self.detect_kc)
         self.kc_thread.daemon = True
@@ -3202,12 +3552,14 @@ class TurtleWaveGUI(QMainWindow):
                 self, "finish_kc_detection",
                 QtCore.Qt.QueuedConnection)
         except Exception as e:
-            self.write_log(f"Error detecting K-complexes: {e}")
-            import traceback
-            traceback.print_exc()
-            QtCore.QMetaObject.invokeMethod(
-                self, "show_error", QtCore.Qt.QueuedConnection,
-                QtCore.Q_ARG(str, f"Failed to detect K-complexes: {e}"))
+            if not self._exclusion_backstop(
+                    e, 'k_complex', self.kc_detection_params.get('method')):
+                self.write_log(f"Error detecting K-complexes: {e}")
+                import traceback
+                traceback.print_exc()
+                QtCore.QMetaObject.invokeMethod(
+                    self, "show_error", QtCore.Qt.QueuedConnection,
+                    QtCore.Q_ARG(str, f"Failed to detect K-complexes: {e}"))
             if self.KC_DETECTION_ENABLED:
                 QtCore.QMetaObject.invokeMethod(
                     self.detect_kc_btn, "setEnabled",
@@ -5531,9 +5883,7 @@ class TurtleWaveGUI(QMainWindow):
         self.write_log(f"Amplitude Frequency: {amp_freq[0]}-{amp_freq[1]} Hz")
         self.write_log(f"Channels: {len(selected_channels)} channels")
         self.write_log(f"IDPAC: {self.pac_analysis_params['idpac']}")
-        self.write_log(
-            "Excluding: "
-            + reject_types_display(self.pac_analysis_params['reject_types']))
+        self._log_excluding(self.pac_analysis_params['reject_types'])
         
         # Start thread
         self.pac_thread = threading.Thread(target=self.run_pac_analysis)
@@ -6072,7 +6422,12 @@ class TurtleWaveGUI(QMainWindow):
         if not selected_stages:
             QMessageBox.critical(self, "Error", "No sleep stages selected. Please select at least one stage.")
             return
-        
+
+        # runs of this scope under another exclusion set: ask first
+        if self._exclusion_gate('spindle', self.spindle_method,
+                                (self.min_freq, self.max_freq)) is None:
+            return
+
         annot = self._fresh_annotations()
         if annot is None:
             return
@@ -6115,8 +6470,7 @@ class TurtleWaveGUI(QMainWindow):
         # worker: the same reading then drives detection, the density
         # denominator, the stored scope and the summary.
         spindle_reject_types = self.selected_reject_types()
-        self.write_log(
-            "Excluding: " + reject_types_display(spindle_reject_types))
+        self._log_excluding(spindle_reject_types)
 
         # Start thread
         self.spindle_thread = threading.Thread(target=self.detect_spindles, 
@@ -6357,12 +6711,14 @@ class TurtleWaveGUI(QMainWindow):
             )
         
         except Exception as e:
-            self.write_log(f"Error detecting spindles: {str(e)}")
-            QtCore.QMetaObject.invokeMethod(
-                self, "show_error", 
-                QtCore.Qt.QueuedConnection,
-                QtCore.Q_ARG(str, f"Failed to detect spindles: {str(e)}")
-            )
+            if not self._exclusion_backstop(e, 'spindle',
+                                            self.spindle_method):
+                self.write_log(f"Error detecting spindles: {str(e)}")
+                QtCore.QMetaObject.invokeMethod(
+                    self, "show_error",
+                    QtCore.Qt.QueuedConnection,
+                    QtCore.Q_ARG(str, f"Failed to detect spindles: {str(e)}")
+                )
             
             # Re-enable button in main thread
             QtCore.QMetaObject.invokeMethod(
@@ -7489,7 +7845,8 @@ class TurtleWaveGUI(QMainWindow):
         return scopes
 
     def db_run_reject_sets(self, db_path, event_type, method=None,
-                           frequency=None):
+                           frequency=None, recorded_only=False,
+                           live_only=False):
         """The exclusion set(s) ``detection_runs`` recorded for a scope.
 
         The reject set is part of a run's identity: a density computed under
@@ -7510,6 +7867,17 @@ class TurtleWaveGUI(QMainWindow):
             matched against the band in ``params_json``. Runs whose params do
             not record a band are kept, since excluding them would lose the
             only record there is. Default ``None`` (no band filter).
+        recorded_only : bool, optional
+            Read only the ``reject_types`` column, the set the library's
+            reject-set check compares (pre-4.4.0 booleans and a set kept only
+            in ``params_json`` are skipped). Default ``False``.
+        live_only : bool, optional
+            Keep only runs whose ``run_id`` still appears on at least one
+            event of the scope (``events`` matched on event type, method and,
+            when given, band), so a run whose events were all replaced since
+            no longer counts. Falls back to every run (the ``False``
+            behaviour) when ``events`` has no ``run_id`` column or no event of
+            the scope links to a run that yields a set. Default ``False``.
 
         Returns
         -------
@@ -7535,12 +7903,15 @@ class TurtleWaveGUI(QMainWindow):
             if method is not None:
                 where.append("method = ?")
                 params.append(str(method))
+            id_col = 'run_id' if 'run_id' in columns else 'NULL'
             cur.execute(
                 f"SELECT {rt_col}, reject_artifacts, reject_arousals, "
-                f"       params_json "
+                f"       params_json, {id_col} "
                 f"FROM detection_runs WHERE {' AND '.join(where)} "
                 f"ORDER BY timestamp DESC", params)
             rows = cur.fetchall()
+            live = (self._live_run_ids(cur, event_type, method, frequency)
+                    if live_only else None)
         except Exception as e:
             self.write_log(
                 f"Could not read the recorded exclusion sets from {db_path}: "
@@ -7550,8 +7921,8 @@ class TurtleWaveGUI(QMainWindow):
             if conn is not None:
                 conn.close()
 
-        found = []
-        for rj_types, rj_a, rj_r, params_json in rows:
+        found, found_live = [], []
+        for rj_types, rj_a, rj_r, params_json, run_id in rows:
             params = {}
             if params_json:
                 try:
@@ -7567,8 +7938,10 @@ class TurtleWaveGUI(QMainWindow):
                             continue
                     except (TypeError, ValueError):
                         pass
-            if rj_types:
+            if rj_types is not None and (rj_types or recorded_only):
                 types = [t for t in str(rj_types).split(',') if t]
+            elif recorded_only:
+                continue
             elif isinstance(params.get('reject_types'), (list, tuple)):
                 types = [str(t) for t in params['reject_types']]
             elif rj_a is not None or rj_r is not None:
@@ -7581,7 +7954,29 @@ class TurtleWaveGUI(QMainWindow):
             types = order_reject_types(types)
             if types not in found:
                 found.append(types)
-        return found
+            if live and run_id in live and types not in found_live:
+                found_live.append(types)
+        return found_live or found
+
+    @staticmethod
+    def _live_run_ids(cur, event_type, method=None, frequency=None):
+        """``run_id`` values still carried by events of the scope, or
+        ``None`` when ``events`` has no ``run_id`` column."""
+        cur.execute("PRAGMA table_info(events)")
+        if 'run_id' not in {r[1] for r in cur.fetchall()}:
+            return None
+        where = ["event_type = ?", "run_id IS NOT NULL"]
+        params = [str(event_type)]
+        if method is not None:
+            where.append("method = ?")
+            params.append(str(method))
+        if frequency is not None:
+            where.append("ABS(freq_lower - ?) < 1e-6 AND "
+                         "ABS(freq_upper - ?) < 1e-6")
+            params += [float(frequency[0]), float(frequency[1])]
+        cur.execute(f"SELECT DISTINCT run_id FROM events "
+                    f"WHERE {' AND '.join(where)}", params)
+        return {r[0] for r in cur.fetchall()}
 
     def export_scope_csv(self, label, event_type):
         """Write the events and density of one stored scope out as CSV.

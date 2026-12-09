@@ -8,6 +8,7 @@ and 11) and reads what the GUI needs from ``review_sample_designs`` /
 imports without it.
 """
 
+import inspect
 import json
 import math
 
@@ -65,6 +66,30 @@ CSV_COLUMNS = ('subject', 'event_type', 'method', 'freq_lower', 'freq_upper',
 
 EVENT_PLURAL = {'spindle': 'spindles', 'slow_wave': 'slow waves',
                 'delta_wave': 'delta waves', 'k_complex': 'K-complexes'}
+
+#: Draw dialog heading over the library's refusal when no event of the scope
+#: can be sampled (4.8.0 spec 4d).
+NO_EVENTS_TITLE = 'No events to sample'
+
+
+def is_no_events_error(err):
+    """Whether a draw refusal is the "no event can be sampled" one.
+
+    ``err`` is the exception or its text. By type when the library defines
+    ``review_sampling.NoSampleableEventsError``; otherwise (or for text) by
+    the 4.8.0 wording (``... can be sampled: ...``) or the earlier
+    ``No in-scope events ...``.
+    """
+    if isinstance(err, BaseException):
+        try:
+            cls = getattr(_rs(), 'NoSampleableEventsError', None)
+        except ImportError:
+            cls = None
+        if cls is not None and isinstance(err, cls):
+            return True
+    text = str(err or '')
+    return 'can be sampled:' in text or text.startswith('No in-scope events')
+
 
 #: Draw dialog note of a delta-wave scope: only counted waves are sampled.
 DELTA_DRAW_NOTE = ('Drawn from counted delta waves only; waves inside slow '
@@ -531,14 +556,37 @@ def csv_rows(design, frames, threshold, estimate):
 # Draw preview
 # ---------------------------------------------------------------------------
 
-def prepare(conn, scope):
+def _accepts(fn, name):
+    """Whether ``fn`` takes the keyword ``name`` (an older library may not)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def channels_kw(fn, recording_channels):
+    """``{'recording_channels': [...]}`` when ``fn`` accepts it and a list is
+    known, else ``{}``: the recording's full channel list decides the montage
+    (4.8.0 spec 4e) on a library that supports it, and an older library is
+    called as before."""
+    if recording_channels is None or not _accepts(fn, 'recording_channels'):
+        return {}
+    return {'recording_channels': list(recording_channels)}
+
+
+def prepare(conn, scope, recording_channels=None):
     """The scope's population read once, when the library offers
     ``review_sampling.prepare_population`` (else ``None``). Raises
-    ``ValueError`` as the draw would."""
+    ``ValueError`` as the draw would.
+
+    ``recording_channels`` (the recording's channel labels) is passed on only
+    when the library accepts it."""
     fn = getattr(_rs(), 'prepare_population', None)
     if fn is None:
         return None
-    return fn(conn, scope=dict(scope))
+    return fn(conn, scope=dict(scope), **channels_kw(fn, recording_channels))
 
 
 def prepared_subject(prepared):
@@ -556,9 +604,12 @@ def prepared_subject(prepared):
     return getattr(prepared, 'subject', None)
 
 
-def preview(conn, scope, n_total, seed, n_shared=30, prepared=None):
+def preview(conn, scope, n_total, seed, n_shared=30, prepared=None,
+            recording_channels=None):
     """What Draw would draw, from the library's ``preview_allocation``
     (reads only). Raises ``ValueError`` as the draw would.
+    ``recording_channels`` is passed on only when the library accepts it and
+    no ``prepared`` population is given (that one already fixed it).
 
     Returns
     -------
@@ -567,8 +618,10 @@ def preview(conn, scope, n_total, seed, n_shared=30, prepared=None):
         stage order; totals; the library's preview dict (``subject``,
         ``flag_available``, ``exists``, ``sample_id`` …).
     """
-    kw = {'prepared': prepared} if prepared is not None else {}
-    pv = _rs().preview_allocation(conn, scope=dict(scope),
+    fn = _rs().preview_allocation
+    kw = ({'prepared': prepared} if prepared is not None
+          else channels_kw(fn, recording_channels))
+    pv = fn(conn, scope=dict(scope),
                                   n_total=int(n_total), seed=int(seed),
                                   n_shared=int(n_shared), **kw)
     flag = bool(pv['flag_available'])

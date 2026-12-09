@@ -709,8 +709,8 @@ check('5.5', "turtlewave_gui keeps 'The full error is in the log panel.'",
 
 # ======================================================================= 6
 say("\n== Section 6: interpolated channels")
-TIP = ('Interpolated channel (reconstructed from neighbours by the cleaning '
-       'pipeline)')
+TIP = ('Interpolated: its signal was rebuilt from neighbouring channels by '
+       'the cleaning pipeline, not recorded.')   # 4.8.0 spec 3
 check('6.0', "Dataset Information shows the interpolated line after Reference",
       'Reference: average of 220 of 257 EEG channels (as stored in the file; '
       'not changed by TurtleWave)\nInterpolated channels: 37 (AF3, F3, F1, Cz, '
@@ -829,7 +829,8 @@ try:
              rwin3.channel_list.item(i).toolTip())
             for i in range(rwin3.channel_list.count())]
     check('6.4', "filter-dock list: 'Cz ~' with tooltip, others bare",
-          rows == [('Fz', 'Fz', ''), ('Cz ~', 'Cz', TIP), ('Pz', 'Pz', '')],
+          rows == [('Fz', 'Fz', ''), ('Cz ~', 'Cz', '~  ' + TIP),
+                   ('Pz', 'Pz', '')],
           repr(rows))
     rwin3.filter_dock.decorate_channels({'Cz'}, {'Pz'})
     rows = [rwin3.channel_list.item(i).text()

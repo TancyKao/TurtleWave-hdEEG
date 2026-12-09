@@ -1,0 +1,1500 @@
+#!/usr/bin/env python3
+"""Headless acceptance checks for ``_scratch/gui_spec_4_8_0.md`` sections 1-4.
+
+1. Artefact-only default exclusion set in the detection GUI and the pre-run
+   exclusion check of Amendment B (1.1-1.19; 1.20-1.22 need a display).
+   1.10, 1.12 and 1.15 include real Moelle2011 runs through the GUI worker on
+   a synthetic five-channel EDF.
+2. Version label and About text in the review GUI (2.1-2.3).
+3. One tooltip for all marks on a channel (3.1-3.3).
+4. Small fixes from the 4.7.0 checks: 4a.1, 4b.1-4b.2, 4c.1, 4d (heading and
+   4d.1), 4e.1-4e.2, 4f.1, and the review GUI's recorded empty exclusion set
+   in the figure recomputation (4.x).
+
+Synthetic databases in a temporary folder only; QSettings isolated by
+``gui_settings_guard``.
+
+Run with:
+    QT_QPA_PLATFORM=offscreen python tests/test_gui_4_8_0.py
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, 'reconfigure'):
+        _stream.reconfigure(errors='replace')
+
+REAL_STDOUT = sys.stdout          # TurtleWaveGUI reassigns sys.stdout
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+sys.path.insert(0, HERE)
+
+import numpy as np                                            # noqa: E402
+import gui_settings_guard                                    # noqa: E402
+gui_settings_guard.isolate()      # before any frontend import
+from PyQt5 import QtCore, QtWidgets                           # noqa: E402
+from PyQt5.QtCore import Qt                                   # noqa: E402
+
+import frontend.turtlewave_gui as tg                          # noqa: E402
+import frontend.eeg_review_gui as rg                          # noqa: E402
+from frontend import event_review as er                       # noqa: E402
+from frontend import sample_review as sr                      # noqa: E402
+import turtlewave_hdEEG                                       # noqa: E402
+from turtlewave_hdEEG.utils import reject_key                 # noqa: E402
+import review_population_fixture as fx                        # noqa: E402
+
+FAILURES = []
+CHECKS = [0]
+NOT_RUN = []
+
+
+def say(*a):
+    print(*a, file=REAL_STDOUT, flush=True)
+
+
+def check(item, label, ok, detail=""):
+    CHECKS[0] += 1
+    say(f"  [{'PASS' if ok else 'FAIL'}] ({item}) {label}"
+        + (f"  -> {detail}" if detail else ""))
+    if not ok:
+        FAILURES.append(f"({item}) {label}: {detail}")
+
+
+app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+TMP = tempfile.mkdtemp(prefix='tw_gui_480_')
+TOKENS = ['Artefact', 'Arousal', 'Move', 'Resp', 'Snore']
+
+
+class LogSpy:
+    def __init__(self, win):
+        self.lines = []
+        win.write_log = lambda m: self.lines.append(str(m))
+
+    def text(self):
+        return "\n".join(self.lines)
+
+
+def title_ok(seen, expected):
+    """macOS shows no title on a QMessageBox and windowTitle() reads ''."""
+    return seen == expected or (sys.platform == 'darwin' and seen == '')
+
+
+def states(win):
+    return [win.reject_type_checks[t].isChecked() for t in TOKENS]
+
+
+def close_tg(win):
+    """Close a detection-GUI window without its modal 'Are you sure you
+    want to exit?' question (answered No: the log is not saved)."""
+    real = QtWidgets.QMessageBox.question
+    QtWidgets.QMessageBox.question = staticmethod(
+        lambda *a, **k: QtWidgets.QMessageBox.No)
+    try:
+        win.close()
+    finally:
+        QtWidgets.QMessageBox.question = real
+
+
+say("=" * 78)
+say("Headless: 4.8.0 GUI spec sections 1-4")
+say("=" * 78)
+
+# =========================================================================== 1
+say("\n== 1. Default exclusion set: Artefact only")
+win = tg.TurtleWaveGUI()
+spy = LogSpy(win)
+check('1.1', "fresh window: Artefact, Arousal, Move, Resp, Snore ticked "
+      "True, False, False, False, False",
+      states(win) == [True, False, False, False, False], repr(states(win)))
+check('1.1', "selected_reject_types() == ['Artefact'] and reject_key "
+      "'Artefact'", win.selected_reject_types() == ['Artefact']
+      and reject_key(win.selected_reject_types()) == 'Artefact',
+      repr(win.selected_reject_types()))
+
+check('1.2', "REJECT_TYPE_ORDER[:5] in both GUI modules",
+      tg.REJECT_TYPE_ORDER[:5] == tuple(TOKENS)
+      and rg.REJECT_TYPE_ORDER[:5] == tuple(TOKENS),
+      repr((tg.REJECT_TYPE_ORDER, rg.REJECT_TYPE_ORDER)))
+win.reject_type_checks['Snore'].setChecked(True)
+win.reject_type_checks['Arousal'].setChecked(True)
+check('1.2', "ticking Snore then Arousal gives ['Artefact', 'Arousal', "
+      "'Snore']", win.selected_reject_types()
+      == ['Artefact', 'Arousal', 'Snore'], repr(win.selected_reject_types()))
+
+win.reject_type_checks['Artefact'].setChecked(False)
+win.reject_type_checks['Resp'].setChecked(True)
+spy.lines.clear()
+win.restore_reject_defaults()
+check('1.3', "Restore defaults gives the state of 1.1 and logs Artefact",
+      states(win) == [True, False, False, False, False]
+      and spy.lines[-1].endswith(': Artefact'), repr((states(win), spy.lines)))
+
+notice = win.reject_default_notice
+check('1.4', "notice visible with empty QSettings, verbatim text",
+      notice.isVisibleTo(win.reject_types_group)
+      and any(lbl.text() == tg.REJECT_DEFAULT_NOTICE
+              for lbl in notice.findChildren(QtWidgets.QLabel))
+      and win.reject_default_tick_btn.text() == 'Tick Arousal and Movement'
+      and win.reject_default_got_it_btn.text() == 'Got it')
+spy.lines.clear()
+win.reject_default_tick_btn.click()
+check('1.4', "Tick Arousal and Movement gives ['Artefact', 'Arousal', "
+      "'Move'], the notice stays and the line is logged",
+      win.selected_reject_types() == ['Artefact', 'Arousal', 'Move']
+      and notice.isVisibleTo(win.reject_types_group)
+      and spy.lines == ['Ticked Arousal and Movement to match runs made '
+                        'before 4.8.0.']
+      and 'Movement' in win.spindle_reject_echo.text(),
+      repr((win.selected_reject_types(), spy.lines)))
+win.reject_default_got_it_btn.click()
+stored = tg._detection_settings().value(tg.REJECT_NOTICE_KEY)
+check('1.4', "Got it hides the notice and stores the running version",
+      not notice.isVisibleTo(win.reject_types_group)
+      and stored == turtlewave_hdEEG.__version__, repr(stored))
+win2 = tg.TurtleWaveGUI()
+check('1.4', "a new window with the key set has the notice hidden",
+      not win2.reject_default_notice.isVisibleTo(win2.reject_types_group))
+del win2
+tg._detection_settings().remove(tg.REJECT_NOTICE_KEY)
+
+tips = {t: win.reject_type_checks[t].toolTip() for t in TOKENS}
+check('1.5', "Arousal, Movement, Respiratory tooltips verbatim",
+      tips['Arousal'] == (
+          "Cortical arousals scored on the EEG. Not excluded by default since "
+          "4.8.0; earlier versions excluded them. Tick to leave arousal time "
+          "out of the search.")
+      and tips['Move'] == (
+          "Body movements and leg movements marked in the annotation file. "
+          "Not excluded by default since 4.8.0; earlier versions excluded "
+          "them. Electrode movement can cause large slow deflections that "
+          "amplitude-threshold slow-wave and K-complex detectors take for "
+          "events, so consider ticking it for those runs.")
+      and tips['Resp'] == (
+          "Apnoeas, hypopnoeas and desaturations, scored on airflow and "
+          "oximetry, not on the EEG. Not excluded by default: removing all "
+          "respiratory time would remove sleep in proportion to how severe a "
+          "patient's apnoea is."), repr(tips))
+check('1.5', "Restore defaults tooltip verbatim",
+      win.restore_reject_defaults_btn.toolTip() == (
+          "Back to Artefact only, the set every detector applies when nothing "
+          "is passed (since 4.8.0)."))
+group_tips = [w.toolTip() for w in
+              win.reject_types_group.findChildren(QtWidgets.QWidget)]
+check('1.5', "no tooltip in the group says 'already excluded above' or "
+      "'excluded by default because'",
+      not any('already excluded above' in t or 'excluded by default because'
+              in t for t in group_tips))
+win.restore_reject_defaults()
+
+
+# ---- 1.6 once-per-session note ---------------------------------------------
+note = tg.REJECT_DEFAULT_LOG
+fresh = tg.TurtleWaveGUI()
+fspy = LogSpy(fresh)
+for rt in (['Artefact'], ['Artefact', 'Arousal'], ['Artefact'], ['Artefact']):
+    fresh._log_excluding(rt)
+check('1.6', "REJECT_DEFAULT_LOG once per session, right after the first "
+      "default 'Excluding:' line",
+      fspy.lines.count(note) == 1
+      and fspy.lines[:2] == ['Excluding: Artefact', note], repr(fspy.lines))
+check('1.6', "verbatim text", note == (
+    "Note: since 4.8.0 the default excludes Artefact only; earlier versions "
+    "also excluded Arousal and Movement. Do not pool this run's counts or "
+    "densities with runs made under the earlier default."))
+close_tg(fresh)
+del fresh
+
+
+# ---- 1.7 headless and library-absent imports --------------------------------
+def py(code):
+    r = subprocess.run([sys.executable, '-c', code], cwd=ROOT,
+                       capture_output=True, text=True,
+                       env=dict(os.environ, QT_QPA_PLATFORM='offscreen'))
+    return r.returncode, (r.stdout.strip().splitlines() or [''])[-1], r.stderr
+
+
+rc, out, err = py("import sys; sys.modules['PyQt5'] = None; "
+                  "sys.modules['pyqtgraph'] = None; import turtlewave_hdEEG; "
+                  "print('lib', turtlewave_hdEEG.__version__)")
+check('1.7', "import turtlewave_hdEEG works without PyQt5",
+      rc == 0 and out.startswith('lib '), repr((rc, out, err[-300:])))
+rc, out, err = py(
+    "import sys; sys.modules['turtlewave_hdEEG'] = None; "
+    "import frontend.turtlewave_gui as tg, frontend.eeg_review_gui as rg; "
+    "print(tg.DEFAULT_REJECT_TYPES, rg.DEFAULT_REJECT_TYPES, "
+    "tg.REJECT_TYPE_ORDER[:5] == rg.REJECT_TYPE_ORDER[:5] == "
+    "('Artefact', 'Arousal', 'Move', 'Resp', 'Snore'))")
+check('1.7', "both GUI modules import with the library absent; fallback "
+      "('Artefact',)", rc == 0
+      and out == "('Artefact',) ('Artefact',) True",
+      repr((rc, out, err[-300:])))
+
+# ---- 1.8 the ticked set is not remembered -----------------------------------
+w8 = tg.TurtleWaveGUI()
+w8.reject_type_checks['Arousal'].setChecked(True)
+close_tg(w8)
+del w8
+w8b = tg.TurtleWaveGUI()
+check('1.8', "tick Arousal, close, open a new window: the state of 1.1",
+      states(w8b) == [True, False, False, False, False]
+      and w8b.selected_reject_types() == ['Artefact'], repr(states(w8b)))
+w8b.dismiss_reject_default_notice()
+det_keys = [k for k in tg._detection_settings().allKeys()
+            if k.startswith('detection/')]
+check('1.8', "the only key under detection/ is "
+      "detection/reject_default_notice_dismissed",
+      det_keys == ['detection/reject_default_notice_dismissed'],
+      repr(det_keys))
+tg._detection_settings().remove(tg.REJECT_NOTICE_KEY)
+close_tg(w8b)
+del w8b
+
+
+# ---- 1.9 - 1.18 pre-run exclusion check -------------------------------------
+AAM = 'Arousal,Artefact,Move'
+BAND = (11.0, 16.0)
+
+
+def make_db(path, runs, events, with_column=True):
+    """A spindle database: ``runs`` = ``(run_id, band, reject_types key,
+    timestamp)``; ``events`` = ``(channel, run_id, band)``, three each."""
+    con = fx.open_schema(path)
+    for run_id, band, rt, ts in runs:
+        params = {'frequency': list(band)}
+        con.execute(
+            "INSERT INTO detection_runs (run_id, subject, event_type, method, "
+            "params_json, reject_types, reject_artifacts, reject_arousals, "
+            "timestamp) VALUES (?,?,?,?,?,?,?,?,?)",
+            (run_id, 'sub-fx', 'spindle', 'Moelle2011', json.dumps(params),
+             rt, 1, 1, ts))
+    for i, (ch, run_id, band) in enumerate(events):
+        rows, _ = fx.make_rows(ch, 3, run_id, np.random.default_rng(i),
+                               band=band, t0=100.0 * i)
+        fx.insert_rows(con, rows)
+    if not with_column:
+        con.execute("UPDATE detection_runs SET reject_types = NULL")
+    con.commit()
+    con.close()
+
+
+def counts(path):
+    con = sqlite3.connect(path)
+    try:
+        return tuple(con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                     for t in ('events', 'detection_runs'))
+    finally:
+        con.close()
+
+
+C13 = [('C1', 'r1', BAND), ('C2', 'r1', BAND), ('C3', 'r1', BAND)]
+DB_ONE = os.path.join(TMP, 'one_set.db')
+make_db(DB_ONE, [('r1', BAND, AAM, '2026-10-01T10:00:00')], C13)
+DB_MIX = os.path.join(TMP, 'mixed.db')
+make_db(DB_MIX, [('r1', BAND, AAM, '2026-10-01T10:00:00'),
+                 ('r2', BAND, 'Artefact', '2026-12-01T10:00:00')],
+        [('C1', 'r1', BAND), ('C2', 'r2', BAND)])
+DB_LIVE = os.path.join(TMP, 'live.db')        # r1's events all replaced by r2
+make_db(DB_LIVE, [('r1', BAND, AAM, '2026-10-01T10:00:00'),
+                  ('r2', BAND, 'Artefact', '2026-12-01T10:00:00')],
+        [('C1', 'r2', BAND), ('C2', 'r2', BAND), ('C3', 'r2', BAND)])
+DB_PRE = os.path.join(TMP, 'pre44.db')
+make_db(DB_PRE, [('r1', BAND, None, '2025-01-01T10:00:00')], C13,
+        with_column=False)
+DB_ORPHAN = os.path.join(TMP, 'orphan.db')    # events link to no run
+make_db(DB_ORPHAN, [('r1', BAND, AAM, '2026-10-01T10:00:00'),
+                    ('r2', BAND, 'Artefact', '2026-12-01T10:00:00')],
+        [('C1', 'zz', BAND)])
+DB_NORUNID = os.path.join(TMP, 'no_run_id.db')
+shutil.copy(DB_LIVE, DB_NORUNID)
+_c = sqlite3.connect(DB_NORUNID)
+for (_ix,) in _c.execute("SELECT name FROM sqlite_master WHERE type='index' "
+                         "AND tbl_name='events' AND sql LIKE '%run_id%'"
+                         ).fetchall():
+    _c.execute(f'DROP INDEX "{_ix}"')
+_c.execute("ALTER TABLE events DROP COLUMN run_id")
+_c.commit()
+_c.close()
+
+run = tg.TurtleWaveGUI()
+rspy = LogSpy(run)
+annot = os.path.join(TMP, 'annot.xml')
+open(annot, 'w').write('<annotations/>')
+run.annot_file_path = annot
+run.output_dir = TMP
+run.dataset = object()
+run.selected_channels = ['C1', 'C2', 'C3']
+run._db_run_gate = lambda: True
+run._fresh_annotations = lambda: object()
+run._scoring_gate = lambda *a, **k: (True, None)
+run.method_combo.setCurrentText('Moelle2011')
+for c in run.stage_checks.values():
+    c.setChecked(False)
+run.stage_checks['NREM2'].setChecked(True)
+captured = []
+_RealThread = tg.threading.Thread
+
+
+class _CaptureThread:
+    """Records what the Run handler would hand its worker thread."""
+
+    def __init__(self, target=None, args=(), **_):
+        self.args = args
+
+    def start(self):
+        captured.append(list(self.args[3]))     # reject_types
+
+
+tg.threading.Thread = _CaptureThread
+boxes = []
+
+
+def snap(box):
+    def txt(b):
+        return b.text() if b is not None else None
+    return {'title': box.windowTitle(), 'text': box.text(),
+            'info': box.informativeText(), 'details': box.detailedText(),
+            # Qt's own Show Details... button (present because the
+            # dialogs carry detailed text) is not one of the dialog's choices
+            'buttons': [b.text() for b in box.buttons()
+                        if not b.text().startswith(('Show Details',
+                                                    'Hide Details'))],
+            'default': txt(box.defaultButton()),
+            'escape': txt(box.escapeButton())}
+
+
+def answer(which):
+    def _exec(box):
+        boxes.append(snap(box))
+        for b in box.buttons():
+            if b.text().replace('&', '') == which:
+                b.click()
+                return 0
+        raise AssertionError(f"no button {which!r} in {boxes[-1]}")
+    return _exec
+
+
+def run_spindles(db, band, which, channels=('C1', 'C2', 'C3'), win=None,
+                 spy=None):
+    win = win or run
+    spy = spy or rspy
+    win._events_db_path = lambda: db
+    win.selected_channels = list(channels)
+    win.min_freq_spin.setValue(band[0])
+    win.max_freq_spin.setValue(band[1])
+    win._exec_box = answer(which)
+    del captured[:]
+    del boxes[:]
+    del spy.lines[:]
+    win.statusBar().clearMessage()
+    win.detect_spindles_thread()
+
+
+def tick(win, tokens):
+    for t, cb in win.reject_type_checks.items():
+        cb.setChecked(t in tokens)
+
+
+def live_sets(db, win=None):
+    return (win or run).db_run_reject_sets(
+        db, 'spindle', method='Moelle2011', frequency=BAND,
+        recorded_only=True, live_only=True)
+
+
+DB_TXT = QtCore.QDir.toNativeSeparators(DB_ONE)
+TEXT_ONE = ("This database holds spindles (Moelle2011 11–16 Hz) detected "
+            "with Artefact, Arousal, Movement excluded. This run would "
+            "exclude Artefact.")
+INFO_ONE = (
+    "Counts and densities from different exclusion sets cover different "
+    "amounts of sleep, so a database keeps one set for each kind of event, "
+    "method and band. The default changed in 4.8.0: earlier runs excluded "
+    "Artefact, Arousal and Movement unless set otherwise.\n\n"
+    "Use the earlier set: this run excludes Artefact, Arousal, Movement. "
+    "Nothing is deleted.\n\n"
+    "To detect with Artefact excluded instead, cancel and choose a new "
+    "Output Directory: the run then writes a new database.")
+DIALOG_ONE = {'title': 'Exclusion set differs from earlier runs',
+              'text': TEXT_ONE, 'info': INFO_ONE,
+              'details': 'Database: ' + DB_TXT,
+              'buttons': ['Use the earlier set', 'Cancel'],
+              'default': 'Use the earlier set', 'escape': 'Cancel'}
+
+
+def same_dialog(b, want):
+    return (title_ok(b.get('title'), want['title'])
+            and all(b.get(k) == want[k] for k in want if k != 'title'))
+
+
+# 1.9 dialog 1, case a
+tick(run, ['Artefact'])
+run_spindles(DB_ONE, BAND, 'Use the earlier set')
+b9 = boxes[0] if boxes else {}
+check('1.9', "dialog 1: title, text, three informative paragraphs and "
+      "details verbatim (recorded Artefact, Arousal, Movement; ticked "
+      "Artefact)", same_dialog(b9, DIALOG_ONE), repr(b9))
+check('1.9', "buttons exactly 'Use the earlier set', 'Cancel' in that "
+      "order; default 'Use the earlier set'; Esc 'Cancel'; none starts "
+      "'Run with' or 'Replace'",
+      b9.get('buttons') == ['Use the earlier set', 'Cancel']
+      and b9.get('default') == 'Use the earlier set'
+      and b9.get('escape') == 'Cancel'
+      and not any(t.startswith(('Run with', 'Replace'))
+                  for t in b9.get('buttons', [])), repr(b9))
+
+# 1.10 the gate half (the real run is below)
+check('1.10', "Use the earlier set: selected_reject_types() and the worker's "
+      "set are ['Artefact', 'Arousal', 'Move']; EXCLUSION_USE_LOG filled",
+      run.selected_reject_types() == ['Artefact', 'Arousal', 'Move']
+      and captured == [['Artefact', 'Arousal', 'Move']]
+      and ('Exclusion set changed to the one recorded for earlier runs in '
+           'this database: Artefact, Arousal, Movement.') in rspy.lines,
+      repr((run.selected_reject_types(), captured, rspy.lines[:3])))
+
+# 1.11 Cancel
+tick(run, ['Artefact'])
+before = counts(DB_ONE)
+run_spindles(DB_ONE, BAND, 'Cancel')
+check('1.11', "Cancel: no detector call, row counts unchanged, status bar "
+      "EXCLUSION_CANCEL_STATUS filled, log EXCLUSION_CANCEL_LOG",
+      captured == [] and counts(DB_ONE) == before
+      and run.statusBar().currentMessage() == (
+          "Detection not run: Moelle2011 spindles in this database were "
+          "detected with Artefact, Arousal, Movement excluded.")
+      and 'Exclusion set check: run cancelled.' in rspy.lines,
+      repr((captured, before, counts(DB_ONE),
+            run.statusBar().currentMessage(), rspy.lines)))
+
+# 1.12 dialog 1, case c (channels new to the scope), gate half
+tick(run, ['Artefact'])
+run_spindles(DB_ONE, BAND, 'Use the earlier set', channels=('C4', 'C5'))
+check('1.12', "run on C4, C5: the same dialog as 1.9, string for string and "
+      "button for button; worker gets ['Artefact', 'Arousal', 'Move']",
+      boxes and boxes[0] == b9
+      and captured == [['Artefact', 'Arousal', 'Move']],
+      repr((boxes[:1], captured)))
+
+# 1.13 no dialog
+tick(run, ['Artefact', 'Arousal', 'Move'])
+run_spindles(DB_ONE, BAND, 'Cancel')
+ok_a = boxes == [] and captured == [['Artefact', 'Arousal', 'Move']]
+tick(run, ['Artefact'])
+run_spindles(DB_ONE, (9.0, 12.0), 'Cancel')
+ok_b = boxes == [] and captured == [['Artefact']]
+del boxes[:]
+run._exec_box = answer('Cancel')
+got_sw = run._exclusion_gate('slow_wave', 'Moelle2011', BAND)
+ok_c = boxes == [] and got_sw == ['Artefact']
+check('1.13', "no dialog: ticked == recorded; same method at another band; "
+      "another event type (slow_wave gate on the spindle database)",
+      ok_a and ok_b and ok_c, repr((ok_a, ok_b, ok_c, boxes)))
+
+# 1.14 dialog 2
+MIX_TEXT = ("This database holds spindles (Moelle2011 11–16 Hz) detected "
+            "under 2 different exclusion sets: Artefact; Artefact, Arousal, "
+            "Movement. Detection cannot add to them with any exclusion set.")
+MIX_INFO = (
+    "Densities for these events cannot be computed until every channel uses "
+    "one set.\n\nTo detect now, choose a new Output Directory: the run then "
+    "writes a new database.\n\nTo bring this database back to one set, "
+    "re-detect every channel holding these events with one set in a single "
+    "scripted run (see Re-run detection on channels in the documentation).")
+MIX_STATUS = ("Detection not run: Moelle2011 spindles in this database are "
+              "under 2 exclusion sets. Choose a new Output Directory to "
+              "detect them.")
+MIX_LOG = (f"Exclusion set check: Moelle2011 spindles (11–16 Hz) in {DB_MIX} "
+           f"are under 2 exclusion sets (Artefact; Artefact, Arousal, "
+           f"Movement); run not started.")
+mix_ok = []
+for ticked_set, chans in ((['Artefact'], ('C1',)),
+                          (['Artefact', 'Arousal', 'Move'], ('C1',)),
+                          (['Artefact'], ('C4',))):
+    tick(run, ticked_set)
+    before = counts(DB_MIX)
+    run_spindles(DB_MIX, BAND, 'Close', channels=chans)
+    b = boxes[0] if boxes else {}
+    mix_ok.append((
+        title_ok(b.get('title'), 'Exclusion sets are mixed in this database')
+        and b.get('text') == MIX_TEXT and b.get('info') == MIX_INFO
+        and b.get('details') == (
+            'Database: ' + QtCore.QDir.toNativeSeparators(DB_MIX)
+            + '\nSets: Artefact\nArtefact, Arousal, Movement')
+        and b.get('buttons') == ['Close'] and b.get('default') == 'Close'
+        and b.get('escape') == 'Close' and captured == []
+        and counts(DB_MIX) == before
+        and run.statusBar().currentMessage() == MIX_STATUS
+        and MIX_LOG in rspy.lines, b, rspy.lines))
+check('1.14', "dialog 2 (Artefact ticked on C1; Artefact, Arousal, Movement "
+      "ticked; a run on C4): verbatim title, text (k = 2), informative "
+      "text, details; one button Close, default and Esc; no detector call; "
+      "status and log filled", all(m[0] for m in mix_ok),
+      repr([m[1:] for m in mix_ok if not m[0]][:1]))
+
+# 1.15 live sets only
+tick(run, ['Artefact'])
+run_spindles(DB_LIVE, BAND, 'Cancel')
+ok_a = boxes == [] and captured == [['Artefact']]
+tick(run, ['Artefact', 'Arousal', 'Move'])
+run_spindles(DB_LIVE, BAND, 'Cancel')
+b = boxes[0] if boxes else {}
+ok_b = (len(boxes) == 1 and b.get('text') == (
+    "This database holds spindles (Moelle2011 11–16 Hz) detected with "
+    "Artefact excluded. This run would exclude Artefact, Arousal, Movement.")
+    and b.get('buttons') == ['Use the earlier set', 'Cancel'])
+check('1.15', "old run's row kept, its events all replaced: Artefact ticked "
+      "gives no dialog; Artefact, Arousal, Movement ticked gives dialog 1 "
+      "with recorded = Artefact (not dialog 2)", ok_a and ok_b,
+      repr((ok_a, boxes)))
+check('1.15', "db_run_reject_sets live_only: the live set only; without "
+      "live_only both; falls back to every run when no event links to a "
+      "recorded run or events has no run_id",
+      live_sets(DB_LIVE) == [['Artefact']]
+      and run.db_run_reject_sets(DB_LIVE, 'spindle', method='Moelle2011',
+                                 frequency=BAND, recorded_only=True)
+      == [['Artefact'], ['Artefact', 'Arousal', 'Move']]
+      and live_sets(DB_ORPHAN) == [['Artefact'], ['Artefact', 'Arousal',
+                                                  'Move']]
+      and live_sets(DB_NORUNID) == [['Artefact'], ['Artefact', 'Arousal',
+                                                   'Move']],
+      repr((live_sets(DB_LIVE), live_sets(DB_ORPHAN),
+            live_sets(DB_NORUNID))))
+
+# 1.16 before 4.4.0
+UNREC = ("Earlier runs of Moelle2011 spindles in this database recorded no "
+         "exclusion set (made before 4.4.0) and probably excluded Artefact, "
+         "Arousal. This run excludes Artefact. Do not pool their counts or "
+         "densities.")
+w16 = tg.TurtleWaveGUI()
+s16 = LogSpy(w16)
+for attr in ('annot_file_path', 'output_dir', 'dataset', '_db_run_gate',
+             '_fresh_annotations', '_scoring_gate'):
+    setattr(w16, attr, getattr(run, attr))
+w16.method_combo.setCurrentText('Moelle2011')
+for c in w16.stage_checks.values():
+    c.setChecked(c is w16.stage_checks['NREM2'])
+seen16 = []
+for _ in range(2):
+    run_spindles(DB_PRE, BAND, 'Cancel', win=w16, spy=s16)
+    seen16.append((list(boxes), list(captured),
+                   [ln for ln in s16.lines if ln == UNREC]))
+ok_a = (all(bx == [] and cp == [['Artefact']] for bx, cp, _ in seen16)
+        and [len(u) for _, _, u in seen16] == [1, 0])
+close_tg(w16)
+w16b = tg.TurtleWaveGUI()
+s16b = LogSpy(w16b)
+for attr in ('annot_file_path', 'output_dir', 'dataset', '_db_run_gate',
+             '_fresh_annotations', '_scoring_gate'):
+    setattr(w16b, attr, getattr(run, attr))
+w16b.method_combo.setCurrentText('Moelle2011')
+for c in w16b.stage_checks.values():
+    c.setChecked(c is w16b.stage_checks['NREM2'])
+tick(w16b, ['Artefact', 'Arousal'])
+run_spindles(DB_PRE, BAND, 'Cancel', win=w16b, spy=s16b)
+ok_b = (boxes == [] and not any('recorded no exclusion set' in ln
+                                for ln in s16b.lines))
+check('1.16', "pre-4.4.0 database, Artefact ticked: no dialog, "
+      "EXCLUSION_UNRECORDED_LOG with Artefact, Arousal once in two Runs; "
+      "Artefact and Arousal ticked: no line", ok_a and ok_b,
+      repr((seen16, ok_b)))
+close_tg(w16b)
+
+# 1.18 order of checks: exclusion gate, then the scoring-changed dialog
+order, stale_seen = [], []
+_real_scoring_gate = tg.TurtleWaveGUI._scoring_gate
+run._scoring_gate = lambda *a, **k: _real_scoring_gate(run, *a, **k)
+
+
+def fake_stale(event_type, method, frequency, stages, channels, reject_types,
+               annotations=None):
+    stale_seen.append(list(reject_types))
+    return DB_ONE, ['C1'], ['C1']
+
+
+run._stale_channels = fake_stale
+
+
+def by_text(box):
+    order.append(box.text())
+    want = ('Use the earlier set' if box.text() == TEXT_ONE
+            else 'Replace and re-run')
+    for b in box.buttons():
+        if b.text() == want:
+            b.click()
+            return 0
+    raise AssertionError(f"no {want!r} in {snap(box)}")
+
+
+tick(run, ['Artefact'])
+run._events_db_path = lambda: DB_ONE
+run.selected_channels = ['C1']
+run._exec_box = by_text
+del captured[:]
+run.detect_spindles_thread()
+check('1.18', "Use the earlier set is followed by the scoring-changed "
+      "dialog, which sees the earlier set; Replace and re-run then starts "
+      "the run with replace_channels ['C1']",
+      len(order) == 2 and order[0] == TEXT_ONE and order[1] != TEXT_ONE
+      and stale_seen == [['Artefact', 'Arousal', 'Move']]
+      and captured == [['Artefact', 'Arousal', 'Move']]
+      and run._spindle_replace_channels == ['C1'],
+      repr((order, stale_seen, captured)))
+run._scoring_gate = lambda *a, **k: (True, None)
+del run._stale_channels
+
+gate_calls = []
+_real_gate = run._exclusion_gate
+run._exclusion_gate = lambda *a, **k: gate_calls.append(a) or _real_gate(
+    *a, **k)
+run._events_db_path = lambda: DB_ONE
+run.pac_method_combo.setCurrentText('Theta-Gamma')
+for c in run.pac_stage_checks.values():
+    c.setChecked(True)
+run.pac_selected_channels = ['C1']
+pac_started = []
+
+
+class _PacThread:
+    def __init__(self, target=None, **_):
+        self.target = target
+
+    def start(self):
+        pac_started.append(getattr(self.target, '__name__', ''))
+
+
+tg.threading.Thread = _PacThread
+del boxes[:]
+run._exec_box = answer('Cancel')
+run.run_pac_analysis_thread()
+tg.threading.Thread = _CaptureThread
+check('1.18', "a PAC run into the fixture database calls no exclusion gate "
+      "and shows no dialog",
+      gate_calls == [] and boxes == [] and pac_started
+      == ['run_pac_analysis'], repr((gate_calls, boxes, pac_started)))
+run._exclusion_gate = _real_gate
+
+# 1.17 backstop
+LIB_MSG = (
+    f"{DB_ONE} already holds 9 spindle row(s) across 3 channel(s) detected "
+    f"with reject set(s) ['Arousal,Artefact,Move'], and this run rejects "
+    f"'Artefact'. The reject set is NOT part of the event uuid5, so ... "
+    f"re-detect with replace_channels=<the channels above> ... pass "
+    f"reject_types=['Arousal', 'Artefact', 'Move']")
+BACKSTOP = ("Detection stopped: this database holds Moelle2011 spindles "
+            "detected with another exclusion set, so TurtleWave did not add "
+            "to them. Click Run again to see the choices.")
+from turtlewave_hdEEG import dbwrite as _dbw                   # noqa: E402
+RSCE = getattr(_dbw, 'RejectSetChangedError', None)
+errors = []
+if RSCE is None:
+    NOT_RUN.append("1.17 RejectSetChangedError half: the library does not "
+                   "define it; only the message-phrase path was checked")
+else:
+    try:
+        errors.append(('RejectSetChangedError', RSCE(LIB_MSG)))
+    except TypeError:
+        try:
+            errors.append(('RejectSetChangedError',
+                           RSCE(LIB_MSG, channels=['C1'],
+                                recorded=[AAM], requested='Artefact')))
+        except TypeError as e:
+            NOT_RUN.append(f"1.17 RejectSetChangedError could not be built "
+                           f"by the test: {e}")
+errors.append(('ValueError', ValueError(LIB_MSG)))
+criticals = []
+_real_critical = QtWidgets.QMessageBox.critical
+QtWidgets.QMessageBox.critical = staticmethod(
+    lambda parent, title, text, *a, **k: criticals.append((title, text)))
+
+
+class _Raising:
+    exc = None
+
+    def __init__(self, *a, **k):
+        pass
+
+    def detect_spindles(self, **kw):
+        raise _Raising.exc
+
+
+class _SyncThread:
+    def __init__(self, target=None, args=(), kwargs=None, **_):
+        self.target, self.args, self.kwargs = target, args, kwargs or {}
+
+    def start(self):
+        self.target(*self.args, **self.kwargs)
+
+
+_real_pe = tg.ParalEvents
+tg.ParalEvents = _Raising
+tg.threading.Thread = _SyncThread
+run.run_db_path = lambda: DB_ONE
+run.resolve_subject = lambda *a, **k: 'sub-fx'
+run._fresh_annotations = lambda: object()
+FORBIDDEN = ('replace_channels', 'uuid5', 'reject_types=')
+for label, exc in errors:
+    _Raising.exc = exc
+    tick(run, ['Artefact', 'Arousal', 'Move'])
+    del boxes[:]
+    del criticals[:]
+    del rspy.lines[:]
+    run._exec_box = answer('OK')
+    run._events_db_path = lambda: DB_ONE
+    run.selected_channels = ['C1']
+    run.detect_spindles_thread()
+    app.processEvents()
+    b = boxes[0] if boxes else {}
+    shown = ' '.join([b.get('text', ''), b.get('info', '')]
+                     + rspy.lines)
+    check('1.17', f"backstop ({label}): title 'Detection stopped', text "
+          f"EXCLUSION_BACKSTOP filled, library message only in Show "
+          f"Details, log has the plain line and no library wording",
+          len(boxes) == 1 and title_ok(b.get('title'), 'Detection stopped')
+          and b.get('text') == BACKSTOP and b.get('info') == ''
+          and b.get('details') == LIB_MSG and BACKSTOP in rspy.lines
+          and not any(f in shown for f in FORBIDDEN) and criticals == [],
+          repr((b, rspy.lines, criticals)))
+_Raising.exc = ValueError("Some other problem with the montage.")
+del boxes[:]
+del criticals[:]
+del rspy.lines[:]
+run.detect_spindles_thread()
+app.processEvents()
+check('1.17', "any other ValueError keeps today's error path",
+      boxes == [] and criticals == [
+          ('Error', 'Failed to detect spindles: Some other problem with the '
+                    'montage.')]
+      and 'Error detecting spindles: Some other problem with the montage.'
+      in rspy.lines, repr((boxes, criticals, rspy.lines)))
+QtWidgets.QMessageBox.critical = _real_critical
+tg.ParalEvents = _real_pe
+
+
+# ---- 1.10 / 1.12 / 1.15 real runs on a synthetic recording ------------------
+def synthetic_recording(folder, n_epochs=4, s_freq=128.0):
+    """Five channels C1-C5, every epoch NREM2, one 13.5 Hz burst per epoch
+    per channel; EDF plus a scoring XML read back by CustomAnnotations."""
+    from wonambi import Dataset
+    from wonambi.attr import Annotations
+    from wonambi.attr.annotations import create_empty_annotations
+    from wonambi.ioeeg import write_edf
+    from wonambi.utils.simulate import create_data
+    chans = ['C1', 'C2', 'C3', 'C4', 'C5']
+    duration = 30.0 * n_epochs
+    data = create_data(datatype='ChanTime', n_trial=1, s_freq=s_freq,
+                       chan_name=chans, time=(0, duration))
+    t = data.axis['time'][0]
+    rng = np.random.default_rng(5)
+    for k in range(len(chans)):
+        sig = 5.0 * rng.standard_normal(len(t))
+        for i in range(n_epochs):
+            t0 = i * 30.0 + 8.0 + 2.0 * k
+            burst = (t >= t0) & (t < t0 + 1.2)
+            sig[burst] += 40.0 * np.sin(2 * np.pi * 13.5 * (t[burst] - t0))
+        data.data[0][k] = sig.astype('f')
+    edf = os.path.join(folder, 'sub-T.edf')
+    write_edf(data, edf)
+    dataset = Dataset(edf)
+    xml = os.path.join(folder, 'sub-T_scoring.xml')
+    create_empty_annotations(xml, dataset)
+    ann = Annotations(xml)
+    ann.add_rater('tester')
+    for i in range(n_epochs):
+        ann.set_stage_for_epoch(i * 30.0, 'NREM2', save=True)
+    return dataset, xml
+
+
+REAL = os.path.join(TMP, 'real')
+os.makedirs(REAL)
+real_ds, real_xml = synthetic_recording(REAL)
+
+
+def base_db(name, replace_with=None):
+    """A real database: Moelle2011 11-16 Hz on C1-C3 under Artefact,
+    Arousal, Move; ``replace_with`` then re-detects all three under that
+    set with replace_channels (a scripted full replace)."""
+    import logging
+    folder = os.path.join(REAL, name)
+    os.makedirs(folder)
+    db = os.path.join(folder, 'neural_events.db')
+    kw = dict(method='Moelle2011', chan=['C1', 'C2', 'C3'], frequency=BAND,
+              duration=(0.5, 3.0), stage=['NREM2'], cat=(1, 1, 1, 0),
+              save_to_annotations=False, json_dir=folder, db_path=db,
+              subject='sub-T')
+    _real_pe(real_ds, tg.CustomAnnotations(real_xml),
+             log_level=logging.CRITICAL).detect_spindles(
+        reject_types=['Artefact', 'Arousal', 'Move'], **kw)
+    if replace_with is not None:
+        _real_pe(real_ds, tg.CustomAnnotations(real_xml),
+                 log_level=logging.CRITICAL).detect_spindles(
+            reject_types=list(replace_with),
+            replace_channels=['C1', 'C2', 'C3'], **kw)
+    return db
+
+
+detector_kw = []
+
+
+class _RecordingPE(_real_pe):
+    def detect_spindles(self, **kw):
+        detector_kw.append(dict(kw))
+        return super().detect_spindles(**kw)
+
+
+def real_window():
+    w = tg.TurtleWaveGUI()
+    s = LogSpy(w)
+    w.dataset = real_ds
+    w.annot_file_path = real_xml
+    w.output_dir = REAL
+    w._db_run_gate = lambda: True
+    w.resolve_subject = lambda *a, **k: 'sub-T'
+    w.show_run_finished_dialog = lambda *a, **k: None
+    w.method_combo.setCurrentText('Moelle2011')
+    w.min_dur_spin.setValue(0.5)
+    w.max_dur_spin.setValue(3.0)
+    for c in w.stage_checks.values():
+        c.setChecked(c is w.stage_checks['NREM2'])
+    return w, s
+
+
+def real_run(db, channels, ticked, which):
+    w, s = real_window()
+    w.run_db_path = lambda: db
+    tick(w, ticked)
+    criticals.clear()
+    detector_kw.clear()
+    run_spindles(db, BAND, which, channels=channels, win=w, spy=s)
+    app.processEvents()
+    return w, s
+
+
+real_fail = None
+try:
+    tg.ParalEvents = _RecordingPE
+    tg.threading.Thread = _SyncThread
+    QtWidgets.QMessageBox.critical = staticmethod(
+        lambda parent, title, text, *a, **k: criticals.append((title, text)))
+    for name, chans in (('1.10', ['C1', 'C2', 'C3']),
+                        ('1.12', ['C4', 'C5'])):
+        db = base_db('case_' + name.replace('.', '_'))
+        w, s = real_run(db, chans, ['Artefact'], 'Use the earlier set')
+        kw = detector_kw[0] if detector_kw else {}
+        n_live = live_sets(db, w)
+        chans_db = sorted(r[0] for r in sqlite3.connect(db).execute(
+            "SELECT DISTINCT channel FROM events"))
+        check(name, f"real run on {', '.join(chans)} after Use the earlier "
+              f"set: the detector gets channels {chans} with ['Artefact', "
+              f"'Arousal', 'Move'] and no replace_channels; it ends without "
+              f"an error; the scope then holds exactly one set",
+              len(boxes) == 1 and kw.get('chan') == chans
+              and kw.get('reject_types') == ['Artefact', 'Arousal', 'Move']
+              and 'replace_channels' not in kw and criticals == []
+              and not any(ln.startswith('Error detecting') for ln in s.lines)
+              and n_live == [['Artefact', 'Arousal', 'Move']]
+              and set(chans) <= set(chans_db),
+              repr((len(boxes), {k: kw.get(k) for k in
+                                 ('chan', 'reject_types', 'replace_channels')},
+                    criticals, n_live, chans_db,
+                    [ln for ln in s.lines if 'rror' in ln][:3])))
+        close_tg(w)
+
+    # 1.15 on a real scripted full replace: no dialog; the library either
+    # accepts the run (check-4 fix in) or stops it into the 1.17 backstop
+    db = base_db('case_1_15', replace_with=['Artefact'])
+    w, s = real_run(db, ['C1', 'C2', 'C3'], ['Artefact'], 'OK')
+    stopped = [b for b in boxes if b.get('text') == BACKSTOP]
+    passed = (not boxes and criticals == [] and detector_kw
+              and not any(ln.startswith('Error detecting') for ln in s.lines))
+    leaked = [ln for ln in s.lines if any(f in ln for f in FORBIDDEN)]
+    check('1.15', "real scripted full replace, Artefact ticked: no exclusion "
+          "dialog; the run "
+          + ("passed the library" if passed else
+             "ended in the backstop with no library wording in the log"),
+          (passed or (len(boxes) == 1 and len(stopped) == 1
+                      and criticals == [] and not leaked)),
+          repr((boxes, criticals, leaked[:2])))
+    close_tg(w)
+except Exception as e:                     # noqa: BLE001
+    import traceback
+    real_fail = traceback.format_exc()
+    check('1.10/1.12/1.15', "real runs on the synthetic recording", False,
+          real_fail[-1500:])
+finally:
+    tg.ParalEvents = _real_pe
+    QtWidgets.QMessageBox.critical = _real_critical
+    tg.threading.Thread = _RealThread
+
+# 1.19 withdrawn strings and constants
+src_tg = open(os.path.join(ROOT, 'frontend', 'turtlewave_gui.py'),
+              encoding='utf-8').read()
+gone = ('EXCLUSION_RUN_LOG', 'EXCLUSION_USE_RECENT',
+        'EXCLUSION_DIFFERS_SEVERAL', 'exclusion_run_button',
+        'exclusion_replace_button', 'EXCLUSION_REPLACE', 'EXCLUSION_ADDED',
+        'EXCLUSION_REVIEWS', 'EXCLUSION_NO_REPLACE', 'scope_reject_summary')
+named = ('EXCLUSION_DIFFERS_TITLE', 'EXCLUSION_DIFFERS_TEXT',
+         'EXCLUSION_DIFFERS_INFO', 'EXCLUSION_KEEP_INFO',
+         'EXCLUSION_NEW_FOLDER_INFO', 'EXCLUSION_USE_EARLIER',
+         'EXCLUSION_CANCEL', 'EXCLUSION_USE_LOG', 'EXCLUSION_CANCEL_STATUS',
+         'EXCLUSION_CANCEL_LOG', 'EXCLUSION_MIXED_TITLE',
+         'EXCLUSION_MIXED_TEXT', 'EXCLUSION_MIXED_INFO', 'EXCLUSION_CLOSE',
+         'EXCLUSION_MIXED_STATUS', 'EXCLUSION_MIXED_LOG',
+         'EXCLUSION_BACKSTOP_TITLE', 'EXCLUSION_BACKSTOP',
+         'EXCLUSION_UNRECORDED_LOG')
+check('1.19', "turtlewave_gui.py holds none of the withdrawn names; every "
+      "Amendment B string is a module-level str constant",
+      not [g for g in gone if g in src_tg]
+      and all(isinstance(getattr(tg, n, None), str) for n in named),
+      repr(([g for g in gone if g in src_tg],
+            [n for n in named if not isinstance(getattr(tg, n, None), str)])))
+check('1.19', "constants verbatim (title, buttons, backstop title)",
+      (tg.EXCLUSION_MIXED_TITLE, tg.EXCLUSION_CLOSE,
+       tg.EXCLUSION_BACKSTOP_TITLE, tg.EXCLUSION_USE_EARLIER,
+       tg.EXCLUSION_CANCEL, tg.EXCLUSION_CANCEL_LOG) == (
+          'Exclusion sets are mixed in this database', 'Close',
+          'Detection stopped', 'Use the earlier set', 'Cancel',
+          'Exclusion set check: run cancelled.'))
+close_tg(run)
+
+
+# =========================================================================== 2
+say("\n== 2. Version label in the review GUI")
+rwin = rg.EventReviewGUI()
+rwin.show()
+app.processEvents()
+sb = rwin.status_bar
+lbl = rwin.version_label
+others = [w for w in sb.findChildren(QtWidgets.QWidget)
+          if w.parent() is sb and w.isVisible() and w is not lbl
+          and not isinstance(w, QtWidgets.QSizeGrip)]
+check('2.1', "rightmost status-bar segment is a QLabel 'v' + __version__ "
+      "with the tooltip",
+      isinstance(lbl, QtWidgets.QLabel)
+      and lbl.text() == 'v' + turtlewave_hdEEG.__version__
+      and lbl.toolTip() == 'TurtleWave hdEEG version'
+      and all(lbl.geometry().x() > w.geometry().x() for w in others),
+      repr((lbl and lbl.text(), lbl and lbl.geometry().x(),
+            [(type(w).__name__, w.geometry().x())
+                                 for w in others])))
+about = []
+_real_about = QtWidgets.QMessageBox.about
+QtWidgets.QMessageBox.about = staticmethod(
+    lambda parent, title, text: about.append(text))
+
+
+def trigger_about(w):
+    for a in w.menuBar().actions():
+        for b in (a.menu().actions() if a.menu() else []):
+            if b.text() == 'About':
+                b.trigger()
+
+
+trigger_about(rwin)
+check('2.1', "About text with the version line",
+      about[-1:] == ['TurtleWave hdEEG · Event Review\nVersion '
+                     f'{turtlewave_hdEEG.__version__}\n\nDocumentation: '
+                     'https://turtlewave-hdeeg.readthedocs.io/en/latest/'],
+      repr(about))
+rwin.close()
+_real_version = rg.turtlewave_version
+rg.turtlewave_version = lambda: ''
+rwin2 = rg.EventReviewGUI()
+trigger_about(rwin2)
+check('2.2', "version unknown: no version label, no Version line",
+      rwin2.version_label is None
+      and not any(re.fullmatch(r'v\d.*', w.text())
+                  for w in rwin2.status_bar.findChildren(QtWidgets.QLabel))
+      and about[-1] == ('TurtleWave hdEEG · Event Review\n\nDocumentation: '
+                        'https://turtlewave-hdeeg.readthedocs.io/en/latest/'),
+      repr(about[-1:]))
+rg.turtlewave_version = _real_version
+QtWidgets.QMessageBox.about = _real_about
+rwin2.close()
+src = open(os.path.join(ROOT, 'frontend', 'event_review.py'),
+           encoding='utf-8').read()
+check('2.3', "frontend/event_review.py imports no Qt",
+      not re.search(r'^\s*(from|import)\s+PyQt5', src, re.M))
+check('2.x', "both GUIs use the one turtlewave_version (event_review)",
+      tg.turtlewave_version is er.turtlewave_version
+      and _real_version is er.turtlewave_version)
+
+# =========================================================================== 3
+say("\n== 3. One tooltip for all marks on a channel")
+THREE = "\n".join([er.MARK_INTERP_LINE, er.MARK_EXCLUDED_LINE,
+                   er.MARK_QUEUED_LINE])
+check('3.1', "(True, True, True) is the three lines in order; (False,)*3 is "
+      "''; (False, True, False) is the excluded line",
+      er.channel_marks_tooltip(True, True, True) == THREE
+      and er.channel_marks_tooltip(False, False, False) == ''
+      and er.channel_marks_tooltip(False, True, False)
+      == er.MARK_EXCLUDED_LINE)
+check('3.1', "line texts verbatim", (
+    er.MARK_INTERP_LINE, er.MARK_EXCLUDED_LINE, er.MARK_QUEUED_LINE) == (
+    "~  Interpolated: its signal was rebuilt from neighbouring channels by "
+    "the cleaning pipeline, not recorded.",
+    "⚑  Excluded: left out of review samples, the re-run export, the flag "
+    "statistics and the topography. Its events and density are not changed.",
+    "↻  Queued for re-detection: File ▸ Export re-run package… writes it to "
+    "the re-run list."))
+check('3.x', "INTERPOLATED_TOOLTIP and INTERP_LEGEND_TIP are the line "
+      "without '~  '", rg.INTERPOLATED_TOOLTIP == er.MARK_INTERP_LINE[3:]
+      and rg.INTERP_LEGEND_TIP == er.MARK_INTERP_LINE[3:])
+check('3.x', "EXCLUDE_TIP ends without 'in 4.6.0'", rg.EXCLUDE_TIP.endswith(
+    "Event density and exported events are not changed. Click again to "
+    "include it."))
+
+CH = ['Fz', 'F3', 'Cz', 'C3', 'Pz', 'P3']
+P3 = os.path.join(TMP, 'marks.db')
+con = fx.open_schema(P3)
+fx.add_run(con, 'run-m')
+for i, ch in enumerate(CH):
+    rows, _ = fx.make_rows(ch, 30, 'run-m', np.random.default_rng(i),
+                           t0=1000.0 * i)
+    fx.insert_rows(con, rows)
+con.commit()
+con.close()
+
+
+def review_window(path):
+    w = rg.EventReviewGUI()
+    w.db = rg.EventDatabase(path)
+    w.qc_widget.evt_combo.blockSignals(True)
+    w.qc_widget.evt_combo.setCurrentText('spindle')
+    w.qc_widget.evt_combo.blockSignals(False)
+    w._ask_reviewer_name = lambda prefill: ('TK', True)
+    w.set_reviewer_name('TK')
+    w.refresh_qc_dashboard()
+    w.wait_population()
+    app.processEvents()
+    return w
+
+
+mw = review_window(P3)
+mw.load_channels()
+mw._eeg_channel_info = lambda: (CH, {}, {'Fz'})
+mw.db.set_channel_verdict('Fz', 'spindle', 'drop')
+mw.on_qc_add_redetect('Fz')
+app.processEvents()
+
+
+def dock_tip(w, ch):
+    lst = w.channel_list
+    for i in range(lst.count()):
+        if lst.item(i).data(Qt.UserRole) == ch:
+            return lst.item(i).toolTip()
+
+
+def qc_tip(w, ch, key):
+    m = w.qc_widget.model
+    for r in range(m.rowCount()):
+        if m.channel_at(r) == ch:
+            v = m.data(m.index(r, rg._QC_COL_INDEX[key]), Qt.ToolTipRole)
+            return v if isinstance(v, str) else ''
+
+
+check('3.2', "interpolated + excluded + queued: dock item and QC Status "
+      "tooltips are the three lines",
+      dock_tip(mw, 'Fz') == THREE and qc_tip(mw, 'Fz', 'verdict') == THREE,
+      repr((dock_tip(mw, 'Fz'), qc_tip(mw, 'Fz', 'verdict'))))
+check('3.2', "interpolated channel: QC Channel cell carries the same text",
+      qc_tip(mw, 'Fz', 'channel') == THREE)
+check('3.2', "a channel with no mark: empty tooltip in the dock, the Status "
+      "and the Channel cell",
+      dock_tip(mw, 'Cz') == '' and qc_tip(mw, 'Cz', 'verdict') == ''
+      and qc_tip(mw, 'Cz', 'channel') == '',
+      repr((dock_tip(mw, 'Cz'), qc_tip(mw, 'Cz', 'verdict'))))
+mw.close()
+hits = [ln for ln in open(os.path.join(ROOT, 'frontend', 'eeg_review_gui.py'),
+                          encoding='utf-8') if 'in 4.6.0' in ln]
+check('3.3', "no 'in 4.6.0' in frontend/eeg_review_gui.py", hits == [],
+      repr(hits))
+
+# =========================================================================== 4
+say("\n== 4. Small fixes from the 4.7.0 checks")
+
+
+def pick(path):
+    QtWidgets.QFileDialog.getOpenFileName = staticmethod(
+        lambda *a, **k: (path, ''))
+
+
+P4A = os.path.join(TMP, 'spindle_only.db')
+shutil.copy(P3, P4A)
+aw = rg.EventReviewGUI()
+aw._ask_reviewer_name = lambda prefill: ('TK', True)
+pick(P4A)
+aw.open_database()
+app.processEvents()
+check('4a.1', "spindle-only database opens on spindle in the QC combo, the "
+      "Epochs panel and the detail dock",
+      aw.qc_widget.current_event_type() == 'spindle'
+      and aw.epochs_panel._event_type == 'spindle'
+      and aw.detail_dock_w._event_type == 'spindle',
+      repr((aw.qc_widget.current_event_type(), aw.epochs_panel._event_type,
+            aw.detail_dock_w._event_type)))
+aw.close()
+
+check('4c.1', "no database: Resume, Exit and Precision report disabled "
+      "without opening the menu",
+      not rwin.act_resume_sample.isEnabled()
+      and not rwin.act_exit_sample.isEnabled()
+      and not rwin.act_precision_report.isEnabled())
+
+
+def sample_tables(path):
+    con = sqlite3.connect(path)
+    try:
+        return sorted(r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE "
+            "'review_sample%'"))
+    finally:
+        con.close()
+
+
+def sha(path):
+    h = hashlib.sha256()
+    for p in (path, path + '-wal'):
+        if os.path.exists(p):
+            h.update(open(p, 'rb').read())
+    return h.hexdigest()
+
+
+P4B = os.path.join(TMP, 'draw.db')
+shutil.copy(P3, P4B)
+bw = review_window(P4B)
+bw.on_qc_drill('Fz', switch_tab=True)
+app.processEvents()
+tables0, sha0 = sample_tables(P4B), sha(P4B)
+bw._exec_dialog = lambda dlg: QtWidgets.QDialog.Rejected
+bw._open_draw_dialog()
+app.processEvents()
+check('4b.1', "Draw dialog then Cancel: no review_sample* table, file "
+      "unchanged", tables0 == [] and sample_tables(P4B) == []
+      and sha(P4B) == sha0, repr((tables0, sample_tables(P4B))))
+
+
+def drive(dlg, size=40, seed=7):
+    dlg.size_spin.setValue(size)
+    dlg.seed_spin.setValue(seed)
+    dlg.refresh_preview()
+    return QtWidgets.QDialog.Accepted
+
+
+bw._exec_dialog = drive
+bw._open_draw_dialog()
+app.processEvents()
+n_rows = (sqlite3.connect(P4B).execute(
+    "SELECT COUNT(*) FROM review_samples").fetchone()[0]
+    if 'review_samples' in sample_tables(P4B) else 0)
+check('4b.2', "Draw: the tables exist and the sample is drawn",
+      {'review_sample_designs', 'review_samples'} <= set(sample_tables(P4B))
+      and bw._sample is not None and n_rows == 40, repr(n_rows))
+check('4c.1', "after drawing (sample active): Resume disabled, Exit enabled",
+      bw._sample_active and not bw.act_resume_sample.isEnabled()
+      and bw.act_exit_sample.isEnabled()
+      and bw.act_precision_report.isEnabled())
+bw._exit_sample()
+check('4c.1', "after Exit: Resume enabled, Exit disabled",
+      bw.act_resume_sample.isEnabled() and not bw.act_exit_sample.isEnabled())
+bw.close()
+
+# 4d, the GUI half: the heading over a "no event can be sampled" refusal
+old_msg = ("No in-scope events in {'event_type': 'spindle'}: every event fell "
+           "outside the five scalp regions ({'region:other': 412}).")
+new_msg = ("None of the 412 events of spindles · Moelle2011 11–16 Hz can be "
+           "sampled: 412 on channels outside the five scalp regions. The "
+           "sample needs events on frontal, central, parietal, temporal or "
+           "occipital channels in NREM2 or NREM3.")
+import frontend.review_sample_widgets as rsw                 # noqa: E402
+d1 = rsw.DrawSampleDialog('sub-fx', 'x', None, error=old_msg)
+d2 = rsw.DrawSampleDialog('sub-fx', 'x', None,
+                          error='This sample was drawn on another run.')
+
+
+def raising(size, seed):
+    raise ValueError(new_msg)
+
+
+d3 = rsw.DrawSampleDialog('sub-fx', 'x', raising)
+check('4d', "heading 'No events to sample' over the no-events refusal "
+      "(current and 4.8.0 library wording), not over other refusals",
+      d1.error_title.isVisibleTo(d1) and d3.error_title.isVisibleTo(d3)
+      and d1.error_title.text() == 'No events to sample'
+      and not d2.error_title.isVisibleTo(d2) and d3.error.text() == new_msg)
+# 4d.1: the real library refusal for a scope whose events are all on Nz
+P4D = os.path.join(TMP, 'nz.db')
+con = fx.open_schema(P4D)
+fx.add_run(con, 'run-nz')
+rows, _ = fx.make_rows('Nz', 30, 'run-nz', np.random.default_rng(11))
+fx.insert_rows(con, rows)
+con.commit()
+con.close()
+dw = review_window(P4D)
+dw.on_qc_drill('Nz', switch_tab=True)
+app.processEvents()
+seen_dlg = []
+
+
+def keep(dlg):
+    seen_dlg.append(dlg)
+    return QtWidgets.QDialog.Rejected
+
+
+dw._exec_dialog = keep
+dw._open_draw_dialog()
+dd = seen_dlg[-1] if seen_dlg else None
+etxt = dd.error.text() if dd is not None else ''
+NSE = getattr(sr._rs(), 'NoSampleableEventsError', None)
+check('4d.1', "scope all on Nz: the dialog error text contains 'can be "
+      "sampled:' and no '{', '}' or \"'\"; heading 'No events to sample'",
+      dd is not None and 'can be sampled:' in etxt
+      and not any(c in etxt for c in "{}'")
+      and dd.error_title.isVisibleTo(dd), repr(etxt))
+if NSE is not None:
+    typed = NSE('a refusal reworded later', n_population=3,
+                out_of_scope={'region:other': 3}, montage=None)
+    check('4d', "the refusal is recognised by type "
+          "(NoSampleableEventsError) even without the phrase; a plain "
+          "ValueError without it is not",
+          sr.is_no_events_error(typed)
+          and not sr.is_no_events_error(ValueError('a refusal reworded '
+                                                   'later'))
+          and sr.is_no_events_error(ValueError('x can be sampled: y')))
+else:
+    NOT_RUN.append("4d type check: the library has no "
+                   "NoSampleableEventsError")
+dw.close()
+
+# 4e.1: library region_map on part of a 256 net
+from turtlewave_hdEEG.utils import region_map                 # noqa: E402
+NET = [f'E{i}' for i in range(1, 257)]
+try:
+    rm = region_map(['E85', 'E110', 'E111'], recording_channels=NET)
+    check('4e.1', "region_map(['E85','E110','E111'], recording_channels="
+          "E1..E256): E85 central, E110 parietal",
+          rm.get('E85') == 'central' and rm.get('E110') == 'parietal',
+          repr(rm))
+except TypeError as e:
+    check('4e.1', "region_map takes recording_channels", False, repr(e))
+
+# 4e.2: Draw dialog on a database with only E85, E110, E111 events and a
+# 256-channel EEG loaded; the draw gets the preview's channel list
+P4E = os.path.join(TMP, 'egi_part.db')
+con = fx.open_schema(P4E)
+fx.add_run(con, 'run-e')
+for i, ch in enumerate(['E85', 'E110', 'E111']):
+    rows, _ = fx.make_rows(ch, 40, 'run-e', np.random.default_rng(20 + i),
+                           t0=1000.0 * i)
+    fx.insert_rows(con, rows)
+con.commit()
+con.close()
+import functools                                              # noqa: E402
+_rsm = sr._rs()
+lib_seen = {}
+
+
+def _spy(name):
+    real = getattr(_rsm, name)
+
+    @functools.wraps(real)
+    def wrapper(*a, **k):
+        lib_seen.setdefault(name, []).append(k.get('recording_channels'))
+        return real(*a, **k)
+    return real, wrapper
+
+
+_spied = {}
+for _n in ('prepare_population', 'preview_allocation', 'draw_review_sample'):
+    _spied[_n], _w = _spy(_n)
+    setattr(_rsm, _n, _w)
+try:
+    ew = review_window(P4E)
+    ew._eeg_channel_info = lambda: (list(NET), None, set())
+    ew.on_qc_drill('E85', switch_tab=True)
+    app.processEvents()
+    cells = {}
+
+    def read_preview(dlg):
+        dlg.size_spin.setValue(40)
+        dlg.seed_spin.setValue(3)
+        dlg.refresh_preview()
+        for r in range(dlg.table.rowCount()):
+            g = dlg.table.item(r, 0)
+            n = dlg.table.item(r, 1)
+            if g is not None and n is not None:
+                cells[g.text()] = n.text()
+        seen_dlg.append(dlg)
+        return QtWidgets.QDialog.Accepted
+
+    ew._exec_dialog = read_preview
+    ew._open_draw_dialog()
+    app.processEvents()
+
+    def n_of(region):
+        return sum(int(v.replace(' ', '')) for k, v in cells.items()
+                   if k.startswith(region + ' ·'))
+
+    lists = [x for v in lib_seen.values() for x in v]
+    check('4e.2', "256-channel EEG loaded, events on E85/E110/E111 only: "
+          "the preview has non-zero central and parietal cells",
+          n_of('central') > 0 and n_of('parietal') > 0, repr(cells))
+    check('4e.2', "prepare_population, preview_allocation (when called "
+          "without a prepared population) and draw_review_sample all get "
+          "the same 256-channel list; the sample is drawn",
+          lib_seen.get('prepare_population') == [NET]
+          and lib_seen.get('draw_review_sample') == [NET]
+          and all(x == NET for x in lib_seen.get('preview_allocation', [])
+                  if x is not None)
+          and ew._sample is not None,
+          repr({k: [None if x is None else len(x) for x in v]
+                for k, v in lib_seen.items()}))
+    ew._eeg_channel_info = lambda: ([], None, set())
+    check('4e', "no EEG loaded: the recording list falls back to every "
+          "channel in the database; no database gives None",
+          ew._recording_channels() == ['E110', 'E111', 'E85'])
+    ew.close()
+finally:
+    for _n, _f in _spied.items():
+        setattr(_rsm, _n, _f)
+nw = rg.EventReviewGUI()
+check('4e', "no EEG and no database: recording channels None",
+      nw._recording_channels() is None)
+nw.close()
+check('4e', "an older library without recording_channels is called "
+      "without it", sr.channels_kw(lambda conn, scope=None: 0, NET) == {}
+      and sr.channels_kw(lambda conn, **kw: 0, NET)
+      == {'recording_channels': NET}
+      and sr.channels_kw(lambda conn, recording_channels=None: 0, None)
+      == {})
+
+# 4f.1: the density scoring_changed warning caps its channel list at 12
+import logging                                                # noqa: E402
+from turtlewave_hdEEG import density as _density             # noqa: E402
+if not hasattr(_density, '_scoring_changed_identities'):
+    NOT_RUN.append("4f.1: density._scoring_changed_identities not found")
+else:
+    fcon = sqlite3.connect(':memory:')
+    fcon.executescript(
+        "CREATE TABLE analysed_time (subject TEXT, reject_types TEXT, "
+        "annotation_hash TEXT, stage TEXT);"
+        "CREATE TABLE detection_runs (run_id TEXT, annotation_hash TEXT);"
+        "CREATE TABLE events (channel TEXT, run_id TEXT, event_type TEXT, "
+        "method TEXT, stage TEXT);")
+    fcon.execute("INSERT INTO analysed_time VALUES "
+                 "('sub-fx', 'Artefact', 'new', 'NREM2')")
+    fcon.execute("INSERT INTO detection_runs VALUES ('r-old', 'old')")
+    names40 = [f'C{i:02d}' for i in range(1, 41)]
+    fcon.executemany("INSERT INTO events VALUES (?, 'r-old', 'spindle', "
+                     "'Moelle2011', 'NREM2')", [(c,) for c in names40])
+    warned = []
+
+    class _Grab(logging.Handler):
+        def emit(self, record):
+            warned.append(record.getMessage())
+
+    flog = logging.getLogger('tw_gui_480_4f')
+    flog.propagate = False
+    flog.addHandler(_Grab())
+    _density._scoring_changed_identities(
+        fcon, 'sub-fx', 'Artefact', [], [],
+        {('spindle', 'Moelle2011'): ['NREM2']}, flog)
+    fcon.close()
+    msg = warned[0] if warned else ''
+    m = re.search(r'\(channels (.*?)\)', msg)
+    listed = m.group(1) if m else ''
+    shown = re.findall(r'\bC\d\d\b', listed)
+    check('4f.1', "a warning built for 40 channels names exactly 12 and ends "
+          "its list with 'and 28 more'",
+          len(shown) == 12 and listed.endswith('and 28 more'),
+          repr(listed))
+
+# 4.x: a run's recorded empty exclusion set is honoured by the figure
+# recomputation; only an unrecorded set falls back to Artefact, Arousal
+check('4.x', "run_reject_types: column '' is [], params [] is [], column "
+      "beats params, booleans read exactly, nothing recorded is None",
+      er.run_reject_types({'reject_types': '', 'params': {}}) == []
+      and er.run_reject_types({'reject_types': None,
+                               'params': {'reject_types': []}}) == []
+      and er.run_reject_types({'reject_types': 'Arousal,Artefact,Move',
+                               'params': {'reject_types': ['Artefact']}})
+      == ['Arousal', 'Artefact', 'Move']
+      and er.run_reject_types({'reject_artifacts': 1,
+                               'reject_arousals': 0}) == ['Artefact']
+      and er.run_reject_types({'params': {}}) is None
+      and er.run_reject_types(None) is None)
+
+from turtlewave_hdEEG import event_metrics as _em            # noqa: E402
+asked, got_rej = [], []
+
+
+class _Ann:
+    def get_events(self, name=None):
+        asked.append(name)
+        return [{'start': 12.0, 'end': 13.0}]
+
+
+class _Fig:
+    def as_dict(self):
+        return {}
+
+
+_real_ef = _em.event_figures
+
+
+def _fake_ef(*a, **k):
+    got_rej.append(k.get('reject_intervals'))
+    return _Fig()
+
+
+_em.event_figures = _fake_ef
+xw = rg.EventReviewGUI()
+try:
+    xw.annotations = _Ann()
+    xw._eeg_channel_info = lambda: (['Cz'], None, set())
+    sf_ = 100.0
+    ts_ = np.arange(0, 30, 1 / sf_)
+    xw._read_eeg_channels = lambda chans, a, b: (
+        ts_, np.zeros((1, len(ts_))), sf_, ['Cz'])
+    row = {'start_time': 10.0, 'end_time': 11.0, 'channel': 'Cz',
+           'run_id': 'r', 'uuid': 'u', 'freq_lower': 11.0,
+           'freq_upper': 16.0, 'method': 'Moelle2011'}
+    out = []
+    for run_ in ({'reject_types': '', 'params': {}},
+                 {'reject_types': None, 'params': {}},
+                 {'reject_types': 'Arousal,Artefact,Move', 'params': {}}):
+        del asked[:]
+        del got_rej[:]
+        xw._compute_figures(row, run_)
+        out.append((list(asked), got_rej[-1] if got_rej else 'not called'))
+    check('4.x', "_compute_figures: recorded empty set asks for no "
+          "annotation events and passes no reject intervals; nothing "
+          "recorded uses Artefact, Arousal (pre-4.4.0); a recorded set is "
+          "used as recorded",
+          out == [([], None),
+                  (['Artefact', 'Arousal'], [(12.0, 13.0), (12.0, 13.0)]),
+                  (['Arousal', 'Artefact', 'Move'],
+                   [(12.0, 13.0)] * 3)], repr(out))
+finally:
+    _em.event_figures = _real_ef
+    xw.close()
+
+say("\n" + "=" * 78)
+check('settings', "the real review-GUI preferences file was not touched",
+      *gui_settings_guard.untouched())
+say(f"{CHECKS[0] - len(FAILURES)}/{CHECKS[0]} checks passed")
+for f in FAILURES:
+    say("  FAILED: " + f)
+for n in NOT_RUN:
+    say("  NOT RUN: " + n)
+say("=" * 78)
+shutil.rmtree(TMP, ignore_errors=True)
+
+if __name__ == "__main__":
+    sys.exit(1 if FAILURES else 0)

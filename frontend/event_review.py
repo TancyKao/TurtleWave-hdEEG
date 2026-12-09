@@ -17,6 +17,61 @@ import numpy as np
 import pandas as pd
 
 # ---------------------------------------------------------------------------
+# Version (both GUIs' status bars and About boxes)
+# ---------------------------------------------------------------------------
+
+#: Status-bar tooltip of the version label.
+VERSION_TOOLTIP = 'TurtleWave hdEEG version'
+
+#: Help ▸ About of the review GUI.
+DOCS_URL = 'https://turtlewave-hdeeg.readthedocs.io/en/latest/'
+
+
+def turtlewave_version():
+    """The installed version: ``turtlewave_hdEEG.__version__``, else
+    ``frontend.__version__``, else ``''``."""
+    import importlib
+    for name in ('turtlewave_hdEEG', 'frontend'):
+        try:
+            v = getattr(importlib.import_module(name), '__version__', '')
+        except Exception:
+            continue
+        if v:
+            return str(v)
+    return ''
+
+
+def review_about_text(version):
+    """The review GUI's About text; no ``Version`` line when ``version`` is
+    empty."""
+    head = 'TurtleWave hdEEG · Event Review\n'
+    if version:
+        head += f'Version {version}\n'
+    return f'{head}\nDocumentation: {DOCS_URL}'
+
+
+# ---------------------------------------------------------------------------
+# Channel marks (left dock list and QC table, 4.8.0 spec 3)
+# ---------------------------------------------------------------------------
+
+MARK_INTERP_LINE = ("~  Interpolated: its signal was rebuilt from neighbouring "
+                    "channels by the cleaning pipeline, not recorded.")
+MARK_EXCLUDED_LINE = ("⚑  Excluded: left out of review samples, the re-run "
+                      "export, the flag statistics and the topography. Its "
+                      "events and density are not changed.")
+MARK_QUEUED_LINE = ("↻  Queued for re-detection: File ▸ Export re-run "
+                    "package… writes it to the re-run list.")
+
+
+def channel_marks_tooltip(interpolated, excluded, queued):
+    """One line per mark a channel carries (interpolated, excluded, queued,
+    in that order), joined by newlines; ``''`` with no mark."""
+    return '\n'.join(line for on, line in (
+        (interpolated, MARK_INTERP_LINE), (excluded, MARK_EXCLUDED_LINE),
+        (queued, MARK_QUEUED_LINE)) if on)
+
+
+# ---------------------------------------------------------------------------
 # Reasons
 # ---------------------------------------------------------------------------
 
@@ -1108,6 +1163,40 @@ def run_ref_chan(run):
     if not v:
         return []
     return [v] if isinstance(v, str) else list(v)
+
+
+def run_reject_types(run):
+    """The exclusion set one run recorded, or ``None`` when it recorded none.
+
+    In order: the ``reject_types`` column (``''`` is a recorded empty set,
+    "excluded nothing"), ``params_json['reject_types']`` when it is a list
+    (``[]`` likewise), then the pre-4.4.0 booleans ``reject_artifacts`` /
+    ``reject_arousals`` (exact for those runs: they could name nothing
+    else). An empty result is a real answer; only ``None`` means "not
+    recorded".
+
+    Parameters
+    ----------
+    run : dict or None
+        ``get_run_info``-style dict.
+
+    Returns
+    -------
+    list of str or None
+        Stored tokens in stored order.
+    """
+    run = run or {}
+    col = run.get('reject_types')
+    if col is not None:
+        return [t for t in str(col).split(',') if t]
+    params = run.get('params') or {}
+    listed = params.get('reject_types')
+    if isinstance(listed, (list, tuple)):
+        return [str(t) for t in listed]
+    rj_a, rj_r = run.get('reject_artifacts'), run.get('reject_arousals')
+    if rj_a is None and rj_r is None:
+        return None
+    return (['Artefact'] if rj_a else []) + (['Arousal'] if rj_r else [])
 
 
 def rereference(data, labels, target, ref):

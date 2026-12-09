@@ -89,13 +89,14 @@ check(1, "keys are exactly the five known types",
       str(keys))
 states = {k: win.reject_type_checks[k].isChecked()
           for k in ['Artefact', 'Arousal', 'Move', 'Resp', 'Snore']}
-check(1, "defaults are True, True, True, False, False",
-      list(states.values()) == [True, True, True, False, False], str(states))
+# 4.8.0: only Artefact is excluded by default (was Artefact, Arousal, Move)
+check(1, "defaults are True, False, False, False, False",
+      list(states.values()) == [True, False, False, False, False], str(states))
 
 # ---------------------------------------------------------------- 2
 say("\n-- 2. accessors on a freshly constructed window")
 check(2, "selected_reject_types()",
-      win.selected_reject_types() == ['Artefact', 'Arousal', 'Move'],
+      win.selected_reject_types() == ['Artefact'],
       repr(win.selected_reject_types()))
 from turtlewave_hdEEG.utils import reject_key as _reject_key   # noqa: E402
 # The GUI offers NO token accessor of its own: a display-ordered
@@ -107,7 +108,7 @@ check(2, "no GUI-side reject_types_token()",
       hasattr(win, 'reject_types_token') is False,
       repr(getattr(win, 'reject_types_token', None)))
 check(2, "the database key comes from turtlewave_hdEEG.utils.reject_key",
-      _reject_key(win.selected_reject_types()) == 'Arousal,Artefact,Move',
+      _reject_key(win.selected_reject_types()) == 'Artefact',
       repr(_reject_key(win.selected_reject_types())))
 check(2, "ticked_reject_types() matches selected_reject_types()",
       win.ticked_reject_types() == win.selected_reject_types(),
@@ -115,6 +116,8 @@ check(2, "ticked_reject_types() matches selected_reject_types()",
 
 # ---------------------------------------------------------------- 3
 say("\n-- 3. order is stable and independent of click order")
+win.reject_type_checks['Move'].setChecked(True)
+win.reject_type_checks['Arousal'].setChecked(True)
 win.reject_type_checks['Resp'].setChecked(True)
 check(3, "ticking Resp appends it in canonical order",
       win.selected_reject_types() == ['Artefact', 'Arousal', 'Move', 'Resp'],
@@ -137,9 +140,9 @@ win.restore_reject_defaults()
 after = {k: win.reject_type_checks[k].isChecked()
          for k in ['Artefact', 'Arousal', 'Move', 'Resp', 'Snore']}
 check(4, "state matches item (1)",
-      list(after.values()) == [True, True, True, False, False], str(after))
+      list(after.values()) == [True, False, False, False, False], str(after))
 check(4, "logs the restored set",
-      'Artefact, Arousal, Movement' in spy.text(), spy.text())
+      spy.text().endswith('excluded event types: Artefact'), spy.text())
 
 # ---------------------------------------------------------------- 5
 say("\n-- 5. the old per-tab boolean widgets are gone")
@@ -161,7 +164,7 @@ check(6, "all four exist", all(have), str(dict(zip(names, have))))
 echoes = [getattr(fresh, n) for n in names]
 check(6, "all four are distinct objects", len({id(e) for e in echoes}) == 4)
 bad = [n for n, e in zip(names, echoes)
-       if 'Artefact, Arousal, Movement' not in e.text()]
+       if e.text() != 'Excluded event types:  Artefact']
 check(6, "each text() names the default set with NO interaction", bad == [],
       str({n: getattr(fresh, n).text() for n in names}))
 btns = [n + '_change_btn' for n in names]
@@ -169,8 +172,7 @@ check(6, "each has its own Change button",
       all(hasattr(fresh, b) for b in btns)
       and len({id(getattr(fresh, b)) for b in btns}) == 4)
 check(6, "the Setup summary is painted at construction too",
-      fresh.reject_summary_label.text()
-      == 'Excluding: Artefact, Arousal, Movement',
+      fresh.reject_summary_label.text() == 'Excluding: Artefact',
       repr(fresh.reject_summary_label.text()))
 # NOT fresh.close(): TurtleWaveGUI.closeEvent raises a modal
 # "Are you sure you want to exit?" QMessageBox, which blocks forever with no
@@ -225,6 +227,9 @@ win.db_run_ids = lambda *a, **k: set()
 tg.ParalSWA = lambda **k: _FakeProcessor('sw')
 tg.ParalKC = lambda **k: _FakeProcessor('kc')
 tg.ParalEvents = lambda **k: _FakeProcessor('spindle')
+# a three-type set, so the check proves the ticked set is passed through and
+# not just the default
+win.tick_pre_4_8_reject_types()
 
 run_specs = [
     ('detect_slow_waves', lambda: (
@@ -270,6 +275,7 @@ try:
 except Exception:
     pass
 _tw.ParalPAC = _orig_pac
+win.restore_reject_defaults()
 
 for name in ('detect_spindles', 'detect_slow_waves', 'detect_kcomplexes',
              'analyze_pac'):
@@ -328,6 +334,7 @@ spy.clear()
 win.report_db_density("Spindle", _fake_db_path, 'spindle',
                       'Moelle2011', (11.0, 16.0), ['NREM2'], 'sub-test',
                       ['Artefact', 'Arousal', 'Move'])
+mismatch_3 = sum('not the set currently ticked' in l for l in spy.lines)
 hdr = [l for l in spy.lines if l.startswith("Spindle density")]
 check(9, "header names the exclusion set",
       bool(hdr) and 'excluding Artefact, Arousal, Movement' in hdr[0],
@@ -340,6 +347,12 @@ check(9, "event_density got reject_types= and no booleans",
       and 'reject_artifacts' not in _fake_density.kwargs
       and 'reject_arousals' not in _fake_density.kwargs,
       str(sorted(k for k in _fake_density.kwargs if 'reject' in k)))
+check(9, "a set other than the ticked default emits the mismatch note",
+      mismatch_3 == 1, f"{mismatch_3} line(s)")
+spy.clear()
+win.report_db_density("Spindle", _fake_db_path, 'spindle',
+                      'Moelle2011', (11.0, 16.0), ['NREM2'], 'sub-test',
+                      ['Artefact'])
 check(9, "matching set emits NO mismatch note",
       sum('not the set currently ticked' in l for l in spy.lines) == 0)
 
@@ -568,6 +581,7 @@ class _AnnotNoMove:
         return [] if name == 'Move' else [object()] * 12
 
 
+win.reject_type_checks['Move'].setChecked(True)   # opt-in since 4.8.0
 spy.clear()
 win.write_log_once('reject_types_empty', None)     # reset the once-filter
 counts = win.refresh_reject_counts(_AnnotNoMove())

@@ -139,10 +139,18 @@ class DrawSampleDialog(QtWidgets.QDialog):
         self.existing.setWordWrap(True)
         self.existing.setVisible(bool(existing_note))
         lay.addWidget(self.existing)
-        self.error = QtWidgets.QLabel(error or '')
+        # heading over the "no event can be sampled" refusal only
+        self.error_title = QtWidgets.QLabel(sr.NO_EVENTS_TITLE)
+        self.error_title.setStyleSheet(f"color:{_WARN};font-weight:bold;")
+        # error: the refusal's text, or the exception itself (then the
+        # library's NoSampleableEventsError is recognised by type)
+        self.error_title.setVisible(error is not None and bool(str(error))
+                                    and sr.is_no_events_error(error))
+        lay.addWidget(self.error_title)
+        self.error = QtWidgets.QLabel(str(error) if error is not None else '')
         self.error.setWordWrap(True)
         self.error.setStyleSheet(f"color:{_WARN};")
-        self.error.setVisible(bool(error))
+        self.error.setVisible(error is not None and bool(str(error)))
         lay.addWidget(self.error)
         box = QtWidgets.QDialogButtonBox()
         box.addButton('Cancel', QtWidgets.QDialogButtonBox.RejectRole)
@@ -173,9 +181,11 @@ class DrawSampleDialog(QtWidgets.QDialog):
         except Exception as err:       # refusals, or a closed database
             self.error.setText(str(err))
             self.error.setVisible(True)
+            self.error_title.setVisible(sr.is_no_events_error(err))
             self.draw_btn.setEnabled(False)
             return
         self.error.setVisible(False)
+        self.error_title.setVisible(False)
         self.draw_btn.setEnabled(True)
         self.table.setRowCount(len(rows) + 1)
 

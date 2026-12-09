@@ -76,6 +76,8 @@ try:
     from frontend import event_review as _er
 except ImportError:  # run as a script
     import event_review as _er
+#: module-level so a test can patch the version the window shows
+turtlewave_version = _er.turtlewave_version
 CHECK_COLUMNS = _er.CHECK_COLUMNS
 CHECK_N = _er.CHECK_N
 CHECK_MIN_N = _er.CHECK_MIN_N
@@ -214,14 +216,20 @@ try:
     from turtlewave_hdEEG.utils import DEFAULT_REJECT_TYPES as _DEFAULT_REJECTS
     DEFAULT_REJECT_TYPES = tuple(_DEFAULT_REJECTS)
 except ImportError:
-    DEFAULT_REJECT_TYPES = ('Artefact', 'Arousal', 'Move')
+    DEFAULT_REJECT_TYPES = ('Artefact',)
 
-#: Fixed order for every set this GUI shows or returns: the defaults, then the
-#: opt-in types. NOT alphabetical - a set must read the same here as it does in
-#: the detection GUI, and comparisons are made on sets, never on this order.
-REJECT_TYPE_ORDER = tuple(DEFAULT_REJECT_TYPES) + tuple(
-    t for t in ('Artefact', 'Arousal', 'Move', 'Resp', 'Snore')
-    if t not in DEFAULT_REJECT_TYPES)
+#: Fixed order for every set this GUI shows or returns, never derived from the
+#: default (4.8 shrank it to Artefact only). NOT alphabetical - a set must read
+#: the same here as it does in the detection GUI, and comparisons are made on
+#: sets, never on this order. Any type the library knows beyond these five
+#: follows them.
+REJECT_TYPE_ORDER = ('Artefact', 'Arousal', 'Move', 'Resp', 'Snore')
+try:
+    from turtlewave_hdEEG.utils import KNOWN_REJECT_TYPES as _KNOWN_REJECTS
+    REJECT_TYPE_ORDER += tuple(t for t in _KNOWN_REJECTS
+                               if t not in REJECT_TYPE_ORDER)
+except ImportError:
+    pass
 
 #: What every run before 4.4.0 excluded. Those runs had two booleans and no way
 #: to name anything else, so a file that records no set ANYWHERE is by
@@ -2162,12 +2170,9 @@ SAMPLE_HIDDEN_TIP = 'Hidden while you review the sample.'
 #: ``channel_qc.verdict`` values that mean "excluded" ('drop' is what the
 #: Exclude channel toggle writes; 'channel_artefact' is from older versions)
 EXCLUDED_VERDICTS = ('drop', 'channel_artefact')
-QUEUED_TIP = ('Queued for re-detection. Use File ▸ Export re-run package… '
-              'to re-run these channels.')
 EXCLUDE_TIP = ('Leaves this channel out of review samples, the re-run export, '
                'the flag statistics and the topography. Event density and '
-               'exported events are unchanged in 4.6.0. Click again to '
-               'include it.')
+               'exported events are not changed. Click again to include it.')
 EXCLUDE_TIME_TIP = ('Excludes this time from analysis for every channel. It '
                     'takes effect when you export a re-run package (File ▸ '
                     'Export re-run package…) and re-detect with it. Events '
@@ -2190,8 +2195,7 @@ SAMPLE_BANNER_TEXT = ('Review sample in progress: channel checks are hidden. '
 SAMPLE_STAGE_TIP = ('Stages apply to the channel checks, which are hidden '
                     'while you review the sample.')
 INTERP_LEGEND = '~ = interpolated'
-INTERP_LEGEND_TIP = ('Interpolated channel: its signal was rebuilt from '
-                     'neighbouring channels, not recorded.')
+INTERP_LEGEND_TIP = INTERPOLATED_TOOLTIP
 REDETECT_ADD_TIP = 'Add this channel to the re-detect queue (F).'
 REDETECT_REMOVE_TIP = 'Remove this channel from the re-detect queue (F).'
 QUEUE_HARD_TIP = ('Add every channel with a hard amp flag to the re-detect '
@@ -2416,15 +2420,19 @@ class ChannelQCModel(QAbstractTableModel):
         self.df = pd.DataFrame(columns=[c[0] for c in _QC_COLS])
         self._records = []   # list[dict] — O(1) cell access (no pandas .iloc)
         self._redetect = set()   # channels queued for re-detection
+        self._interp = set()     # channels the cleaning pipeline interpolated
         self._event_type = ''
         # population-check context (ChannelQCWidget.set_checks_context)
         self._checks = {'recorded': False, 'method': '', 'ratio': True,
                         'tips': {}, 'pending': False, 'medians': {},
                         'bounds': None}
 
-    def set_data(self, qc_df, verdicts=None, redetect=None, event_type=''):
+    def set_data(self, qc_df, verdicts=None, redetect=None, event_type='',
+                 interp=None):
         self.beginResetModel()
         self._redetect = {str(c) for c in (redetect or ())}
+        if interp is not None:
+            self._interp = {str(c) for c in interp}
         self._event_type = str(event_type or '')
         df = qc_df.copy() if qc_df is not None else pd.DataFrame()
         if 'verdict' not in df.columns:
@@ -2470,8 +2478,12 @@ class ChannelQCModel(QAbstractTableModel):
             return -1 if role == Qt.UserRole else QVariant()
         val = rec.get(key, '')
         queued = str(rec.get('channel', '')) in self._redetect
-        if key == 'verdict' and role == Qt.ToolTipRole and queued:
-            return QUEUED_TIP
+        if role == Qt.ToolTipRole and key in ('verdict', 'channel'):
+            interp = str(rec.get('channel', '')) in self._interp
+            # Status: any mark; Channel: only when interpolated
+            if key == 'verdict' or interp:
+                return _er.channel_marks_tooltip(interp, dropped,
+                                                 queued) or QVariant()
         if key == 'verdict' and role == _STATUS_HTML_ROLE:
             head = (f"<span style='color:{THEME['bad']}'>× excluded</span>"
                     if dropped else 'kept')
@@ -4374,7 +4386,8 @@ class ChannelQCWidget(QWidget):
         self.model.headerDataChanged.emit(Qt.Horizontal, 0,
                                           len(_QC_COLS) - 1)
 
-    def set_data(self, qc_df, events_df, verdicts, redetect_set=None):
+    def set_data(self, qc_df, events_df, verdicts, redetect_set=None,
+                 interp_set=None):
         keep = self._current_channel()     # a refresh keeps the selection
         self._qc_full = qc_df
         self._events_slice = events_df
@@ -4382,7 +4395,7 @@ class ChannelQCWidget(QWidget):
         if redetect_set is not None:
             self._redetect_ref = redetect_set
         self.model.set_data(qc_df, self._verdicts, self._redetect_ref,
-                            self.current_event_type())
+                            self.current_event_type(), interp=interp_set)
         self._apply_show_filter()
         self._update_counts()
         if keep is not None and not self.table.currentIndex().isValid():
@@ -7611,7 +7624,8 @@ class FilterDock(QDockWidget):
     def decorate_channels(self, artefact_set=None, redetect_set=None,
                           interp_set=None):
         """Append ⚑ (channel-artefact verdict) / ↻ (re-detect queued) /
-        `` ~`` (interpolated by the cleaning pipeline, with a tooltip).
+        `` ~`` (interpolated by the cleaning pipeline); the tooltip explains
+        every mark the item carries (``_er.channel_marks_tooltip``).
 
         ``interp_set`` is remembered, so later calls that pass only the two
         review sets keep the interpolated marks.
@@ -7632,7 +7646,8 @@ class FilterDock(QDockWidget):
             if base in redetect_set:
                 tag += " ↻"
             it.setText(base + tag)
-            it.setToolTip(INTERPOLATED_TOOLTIP if base in interp else "")
+            it.setToolTip(_er.channel_marks_tooltip(
+                base in interp, base in artefact_set, base in redetect_set))
         self.interp_legend.setVisible(any(
             str(self.channel_list.item(i).data(Qt.UserRole)) in interp
             for i in range(self.channel_list.count())))
@@ -8001,6 +8016,8 @@ class EventReviewGUI(QMainWindow):
         self.setup_keyboard_shortcuts()
         # Empty channel list plus a hint until a database or EEG file loads.
         self.load_channels()
+        # sample actions start disabled, before the Review menu is ever shown
+        self._update_review_menu()
 
     # ------------------------------------------------------------------
     # Chrome helpers (title / toolbar pills / subject)
@@ -8156,8 +8173,7 @@ class EventReviewGUI(QMainWindow):
         m_help.addAction(a)
         a = QAction('About', self)
         a.triggered.connect(lambda: QtWidgets.QMessageBox.about(
-            self, "About",
-            "TurtleWave hdEEG · Event Review\nQC-by-outlier-triage GUI"))
+            self, "About", _er.review_about_text(turtlewave_version())))
         m_help.addAction(a)
 
     def setup_toolbar(self):
@@ -8823,7 +8839,9 @@ class EventReviewGUI(QMainWindow):
         shared = self._shared_verdicts(evt)
         self.qc_widget.shared_verdicts = shared
         self.epochs_panel.shared_verdicts = shared
-        self.qc_widget.set_data(qc, df, verdicts, self._redetect_queue)
+        interp = self._eeg_channel_info()[2]
+        self.qc_widget.set_data(qc, df, verdicts, self._redetect_queue,
+                                interp_set=interp)
         self.epochs_panel.set_channel_excluded(
             str(self.epochs_panel._channel) in excluded)
         self.detail_dock_w.set_event_type(evt)
@@ -8843,7 +8861,7 @@ class EventReviewGUI(QMainWindow):
         artefact_set = {c for (c, e2), v in all_verdicts.items()
                         if v in EXCLUDED_VERDICTS}
         self.filter_dock.decorate_channels(artefact_set, self._redetect_queue,
-                                           interp_set=self._eeg_channel_info()[2])
+                                           interp_set=interp)
         self._refresh_event_counts()
         self._refresh_status_segments()
         self._refresh_toolbar_state()
@@ -9271,8 +9289,15 @@ class EventReviewGUI(QMainWindow):
                             if b > start - pad and a < end + pad]
         reject = []
         if self.annotations is not None:
-            params = (run or {}).get('params') or {}
-            for t in params.get('reject_types') or ['Artefact', 'Arousal']:
+            # exclusion (c) of the figures: the time THIS run excluded. A
+            # recorded empty set means it excluded nothing. Only a run that
+            # recorded nothing at all falls back, and such a run predates
+            # 4.4.0, when every run excluded Artefact and Arousal: that is
+            # why the fallback is PRE_4_4_REJECT_TYPES, not today's default.
+            types = _er.run_reject_types(run)
+            if types is None:
+                types = list(PRE_4_4_REJECT_TYPES)
+            for t in types:
                 try:
                     for e in self.annotations.get_events(name=t) or []:
                         reject.append((float(e['start']), float(e['end'])))
@@ -10325,7 +10350,30 @@ class EventReviewGUI(QMainWindow):
                       else _sr.weight_tooltip(srow.get('weight')))
 
     # ---- draw dialog and report ------------------------------------------
+    # _sample / _sample_active are properties so the Review menu's enabled
+    # state follows every change, not only the menu's aboutToShow (4.8.0
+    # spec 4c).
+    @property
+    def _sample(self):
+        return self.__dict__.get('_sample_state')
+
+    @_sample.setter
+    def _sample(self, value):
+        self.__dict__['_sample_state'] = value
+        self._update_review_menu()
+
+    @property
+    def _sample_active(self):
+        return self.__dict__.get('_sample_active_state', False)
+
+    @_sample_active.setter
+    def _sample_active(self, value):
+        self.__dict__['_sample_active_state'] = bool(value)
+        self._update_review_menu()
+
     def _update_review_menu(self):
+        if getattr(self, 'act_precision_report', None) is None:
+            return                       # menus not built yet
         has = self._sample is not None
         self.act_resume_sample.setEnabled(has and not self._sample_active)
         self.act_exit_sample.setEnabled(self._sample_active)
@@ -10345,9 +10393,15 @@ class EventReviewGUI(QMainWindow):
             self.status_bar.showMessage(
                 'Drill into a channel of one detection run first.')
             return
+        # Nothing is written until Draw: draw_review_sample creates the
+        # review-sample tables itself, and every read below treats missing
+        # tables as "no sample" (4.8.0 spec 4b).
         from turtlewave_hdEEG import review_sampling as _rsm
-        _rsm.ensure_review_sampling_schema(self.db.conn)
         conn = self.db.conn
+        # the montage is decided on the recording's whole channel list, so a
+        # run on a few channels of a 256 net still maps to regions (4.8.0
+        # spec 4e); the preview and the draw get the same list
+        rec_chans = self._recording_channels()
 
         err, subject, prepared = None, self.subject, None
         QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -10356,20 +10410,22 @@ class EventReviewGUI(QMainWindow):
         try:
             # read the scope once when the library can hand the population
             # to each preview; otherwise each preview reads it again
-            prepared = _sr.prepare(conn, scope)
+            prepared = _sr.prepare(conn, scope, recording_channels=rec_chans)
             if prepared is not None:
                 subject = _sr.prepared_subject(prepared) or subject
             else:
-                subject = _sr.preview(conn, scope, 120, 1)[2].get(
-                    'subject') or subject
+                subject = _sr.preview(
+                    conn, scope, 120, 1,
+                    recording_channels=rec_chans)[2].get('subject') or subject
         except ValueError as e:
-            err = str(e)
+            err = e
         finally:
             QApplication.restoreOverrideCursor()
             self.status_bar.clearMessage()
 
         def preview_fn(size, seed, _sc=scope, _p=prepared):
-            return _sr.preview(conn, _sc, size, seed, prepared=_p)
+            return _sr.preview(conn, _sc, size, seed, prepared=_p,
+                               recording_channels=rec_chans)
         designs = _sr.samples_for_scope(self.db.conn, scope)
         note = None
         if designs:
@@ -10391,8 +10447,9 @@ class EventReviewGUI(QMainWindow):
         size, seed = dlg.size_spin.value(), dlg.seed_spin.value()
         before = {d['sample_id'] for d in designs}
         try:
-            sid = _rsm.draw_review_sample(self.db.conn, scope=scope,
-                                          n_total=size, seed=seed)
+            sid = _rsm.draw_review_sample(
+                self.db.conn, scope=scope, n_total=size, seed=seed,
+                **_sr.channels_kw(_rsm.draw_review_sample, rec_chans))
         except ValueError as e:
             self.status_bar.showMessage(f"Sample not drawn: {e}")
             return
@@ -10409,6 +10466,20 @@ class EventReviewGUI(QMainWindow):
             f"(seed {seed})." if sid not in before else
             f"This size and seed give the sample drawn on "
             f"{str(design['drawn_at'])[:10]}; reopened it.")
+
+    def _recording_channels(self):
+        """The recording's channel labels for the sampler's montage decision:
+        the loaded EEG's labels, else every channel the database holds (one
+        subject per database; the library refuses a second), else ``None``
+        (the sampler then falls back to the scope's channels)."""
+        try:
+            eeg = [str(c) for c in self._eeg_channel_info()[0]]
+        except Exception:
+            eeg = []
+        if eeg:
+            return eeg
+        db_chans = self._all_db_channels() if self.db is not None else []
+        return [str(c) for c in db_chans] or None
 
     def _draw_scope_note(self, scope, prepared=None):
         """The delta-wave draw note, said only when it is true: the scope's
@@ -11415,6 +11486,12 @@ class EventReviewGUI(QMainWindow):
         # these; keep them off the bar so the text is harmlessly absorbed)
         self.db_size_label = QLabel()
         self.last_saved_label = QLabel()
+        # rightmost: the running version, absent when unknown
+        self.version_label = None
+        version = turtlewave_version()
+        if version:
+            self.version_label = _seg(f"v{version}")
+            self.version_label.setToolTip(_er.VERSION_TOOLTIP)
         self.status_bar.showMessage("Ready — Open database to begin")
 
     def _refresh_status_segments(self):

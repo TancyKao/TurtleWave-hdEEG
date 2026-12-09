@@ -509,8 +509,7 @@ def n_checks_included(df):
 
 EXC_TIP = ('Leaves this channel out of review samples, the re-run export, '
            'the flag statistics and the topography. Event density and '
-           'exported events are unchanged in 4.6.0. Click again to include '
-           'it.')
+           'exported events are not changed. Click again to include it.')
 qcw.select_channel('E62')
 check('103a', "[103] an included channel: 'Exclude channel', not checked, "
       "with the tooltip", qcw.btn_exclude.text() == 'Exclude channel'
@@ -617,8 +616,7 @@ check('110b', "[110] Add to re-detect queue: button reads 'Remove from "
       and qcw.btn_redetect.isChecked()
       and col_cell(win, 'E75', 'verdict') == 'kept · ↻ re-detect'
       and col_cell(win, 'E75', 'verdict', Qt.ToolTipRole) ==
-      'Queued for re-detection. Use File ▸ Export re-run package… to re-run '
-      'these channels.'
+      rg._er.MARK_QUEUED_LINE                 # 4.8.0 spec 3
       and '↻ re-detect' in col_cell(win, 'E75', 'verdict',
                                     rg._STATUS_HTML_ROLE)
       and 'Queued for re-detect (1)' in shows,
@@ -1951,9 +1949,10 @@ leg_on = (fd.interp_legend.isVisibleTo(fd), fd.interp_legend.text(),
 fd.decorate_channels(interp_set=set())
 check('148', "[148] '~ = interpolated' under the channel list with its "
       "tooltip while a listed channel is interpolated; hidden with none",
-      leg_on == (True, '~ = interpolated', 'Interpolated channel: its '
-                 'signal was rebuilt from neighbouring channels, not '
-                 'recorded.') and not fd.interp_legend.isVisibleTo(fd),
+      leg_on == (True, '~ = interpolated', 'Interpolated: its signal was '
+                 'rebuilt from neighbouring channels by the cleaning '
+                 'pipeline, not recorded.')     # 4.8.0 spec 3
+      and not fd.interp_legend.isVisibleTo(fd),
       repr(leg_on))
 row_texts = [w.text() for w in qcw.action_row.findChildren(QtWidgets.QLabel)]
 q0 = set(win._redetect_queue)
