@@ -48,6 +48,21 @@ GEOMETRY = {
     'slow_wave': {'S': 30.0, 'P': 10.0, 'L': 2.0, 'g': 0.5, 'n_min': 8},
 }
 GEOMETRY['k_complex'] = GEOMETRY['slow_wave']
+# DeltaZC delta waves (Method Spec 3.1, R16): a 3 s edge guard, which matches
+# the measured extent of edge excess and of the 1.25-4.5 Hz filter's ringing.
+# The background windows are kept for the record but not used: at 35-47
+# events/min almost no event-free 2 s window exists, so every
+# background-dependent figure is NULL for this family (NO_BACKGROUND).
+GEOMETRY['delta_wave'] = {'S': 30.0, 'P': 3.0, 'L': 2.0, 'g': 0.5,
+                          'n_min': 8}
+
+#: Families whose background-dependent figures are not computed (NULL).
+NO_BACKGROUND = {
+    'delta_wave': ('at delta-wave rates (tens of waves per minute) there '
+                   'are too few event-free 2 s windows to estimate a '
+                   'background, so the background-dependent figures are not '
+                   'computed'),
+}
 
 HALFWAVE_K = 2.5          #: M1 gate, multiples of background band RMS
 LOW_PROMINENCE_DB = 10.0  #: M2 ``low_prominence`` cutoff
@@ -71,7 +86,8 @@ def figure_config(event_type):
     Parameters
     ----------
     event_type : str
-        ``'spindle'``, ``'slow_wave'`` or ``'k_complex'``.
+        ``'spindle'``, ``'slow_wave'``, ``'k_complex'`` or ``'delta_wave'``
+        (DeltaZC; see :data:`NO_BACKGROUND`).
 
     Returns
     -------
@@ -80,7 +96,16 @@ def figure_config(event_type):
         ``detection_runs.params_json['event_figures']``.
     """
     geo = _geometry(event_type)
+    extra = {}
+    if event_type in NO_BACKGROUND:
+        extra = {'background_figures': 'NULL',
+                 'background_figures_reason': NO_BACKGROUND[event_type],
+                 'null_figures': ['bg_rms', 'bg_n_windows', 'bg_stage_mixed',
+                                  'amp_ratio', 'halfwaves_above_bg',
+                                  'cycles_nominal', 'peak_freq_ap',
+                                  'prominence_db', 'low_prominence']}
     return {
+        **extra,
         'spec_revision': SPEC_REVISION,
         'event_type': event_type,
         'surround_s': geo['S'], 'edge_guard_s': geo['P'],
@@ -770,7 +795,7 @@ def _figures_on_track(track, start, end, band, event_type, others, allowed,
         if start - t_r0 < P - 0.5 / fs or t_r1 - end < P - 0.5 / fs:
             status = 'near'
     fig.near_splice = status != 'ok'
-    if fig.near_splice:
+    if fig.near_splice or event_type in NO_BACKGROUND:
         return fig
 
     y = track.xb[l0:l1]
@@ -925,8 +950,14 @@ def channel_event_figures(segments, events, band, event_type, stage_epochs,
             thr = thresholds_by_seg.get((ev.get('method'), si))
         # The event itself is in `others`; its own [start - g, end + g]
         # exclusion already covers it, so it is not removed.
+        # DeltaZC rows are stored as slow waves but take the delta geometry
+        # (R16), chosen per event from its method.
+        family = event_type
+        if event_type == 'slow_wave':
+            from .utils import event_kind
+            family = event_kind(event_type, ev.get('method'))
         fig = _figures_on_track(
-            tracks[si], start, end, band, event_type, others, allowed, None,
+            tracks[si], start, end, band, family, others, allowed, None,
             method=ev.get('method'), event_values=ev, thresholds=thr,
             duration_bounds=ev.get('_duration_bounds'))
         rows.append(fig.to_row())

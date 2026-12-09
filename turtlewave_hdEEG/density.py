@@ -115,6 +115,45 @@ def format_density_table(df, max_rows=None, float_fmt='%.3f'):
     return "\n".join(lines)
 
 
+def _attach_method_notes(rows, log):
+    """Add the DeltaZC P-rule caveat to a density frame, when it applies.
+
+    A trailing ``note`` column, appended only when some row's method is a
+    P-rule DeltaZC token: that row carries
+    :data:`~turtlewave_hdEEG.utils.DELTAZC_P_RULE_WARNING`, every other row
+    an empty string. A frame without such a method keeps exactly
+    :data:`DENSITY_COLUMNS`, so existing readers see no change, and a reader
+    that selects columns by name ignores the extra one. The notes are also in
+    ``rows.attrs['notes']`` and logged at WARNING.
+
+    Parameters
+    ----------
+    rows : pandas.DataFrame
+        The density frame.
+    log : logging.Logger
+        Logger for the warning.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``rows``, with the ``note`` column when it applies.
+    """
+    from .utils import deltazc_density_note
+
+    if rows.empty or 'method' not in rows.columns:
+        return rows
+    notes = [deltazc_density_note(m) for m in rows['method']]
+    distinct = sorted({n for n in notes if n})
+    if not distinct:
+        return rows
+    rows = rows.copy()
+    rows['note'] = [n or '' for n in notes]
+    rows.attrs['notes'] = distinct
+    for note in distinct:
+        log.warning(note)
+    return rows
+
+
 def _resolve_subject(conn, subject):
     """Resolve which subject's denominators to use.
 
@@ -671,6 +710,12 @@ def event_density(db_path, event_type=None, method=None, stage=None,
         channels. Rows written before 4.7 carry no hash and read False, as
         does a zero-event row (no run can be attributed to it) unless the
         denominator mixes two scorings.
+        When some row's method is a P-rule DeltaZC token
+        (``'DeltaZC-P75'``), a trailing ``note`` column is added: those rows
+        carry the warning that P-rule counts are a fixed share of candidate
+        waves and not comparable between subjects or groups, every other row
+        an empty string. Without such a method the columns are exactly the
+        ones above.
         Empty (with those columns) when no event matches the scope and no
         channel was processed. Rows whose ``stage`` is ``None`` are events the
         detector could not attribute to a scored epoch; they carry
@@ -808,6 +853,24 @@ def event_density(db_path, event_type=None, method=None, stage=None,
                          "%s are left out of the counts.", int(n_rej),
                          f"reviewer {reviewer!r}" if reviewer
                          else "any reviewer")
+        # DeltaZC waves flagged inside a slow oscillation (so_overlap = 1)
+        # stay stored for audit but are not counted (Method Spec 3.1, R11).
+        # Gated on the column: a database without it holds no DeltaZC row.
+        so_where = []
+        if 'so_overlap' in {r[1] for r in conn.execute(
+                "PRAGMA table_info(events)")}:
+            from .dbwrite import SO_OVERLAP_COUNTED_SQL
+            so_where = [SO_OVERLAP_COUNTED_SQL.format(col='')]
+            n_so = conn.execute(
+                "SELECT COUNT(*) FROM events"
+                + (" WHERE " + " AND ".join(where) if where else "")
+                + (" AND " if where else " WHERE ") + "so_overlap = 1",
+                params).fetchone()[0]
+            if n_so:
+                log.info("%d DeltaZC wave(s) in scope lie inside a slow "
+                         "oscillation (so_overlap = 1) and are left out of "
+                         "the counts.", int(n_so))
+        rej_where = rej_where + so_where
         where = where + rej_where
         params = params + rej_params
         clause = (" WHERE " + " AND ".join(where)) if where else ""
@@ -1274,6 +1337,7 @@ def event_density(db_path, event_type=None, method=None, stage=None,
 
     rows = rows[list(DENSITY_COLUMNS)].sort_values(
         ['event_type', 'method', 'stage', 'channel']).reset_index(drop=True)
+    rows = _attach_method_notes(rows, log)
     log.info(
         "Density for %d channel/stage row(s) from %s (denominator: "
         "artefact-free analysed time, subject=%s)",

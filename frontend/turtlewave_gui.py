@@ -68,6 +68,13 @@ try:
     from turtlewave_hdEEG.utils import (PUBLISHED_BAND_SW_METHODS,
                                         published_sw_band,
                                         published_sw_duration)
+    # DeltaZC (delta waves): the library builds and reads the method token
+    # and owns the fixed band, duration and filter; the GUI formats none of
+    # them.
+    from turtlewave_hdEEG.utils import (DELTAZC_METHOD, deltazc_token,
+                                        parse_deltazc_token, event_kind,
+                                        fixed_sw_band, fixed_sw_duration,
+                                        DELTAZC_FILTER_ORDER, MAD_SCALE)
 
     #from wonambi.dataset import Dataset as WonambiDataset
 except ImportError as e:
@@ -85,6 +92,30 @@ except ImportError as e:
     def published_sw_duration(method):
         raise RuntimeError("TurtleWave hdEEG library not available; "
                            f"cannot look up the published duration of {method}")
+
+    DELTAZC_METHOD = 'DeltaZC'
+    DELTAZC_FILTER_ORDER = None
+    MAD_SCALE = 1.4826
+
+    def deltazc_token(rule='P', value=75):
+        raise RuntimeError("TurtleWave hdEEG library not available; "
+                           "cannot build a DeltaZC method name")
+
+    def parse_deltazc_token(token):
+        raise RuntimeError("TurtleWave hdEEG library not available; "
+                           f"cannot read the DeltaZC method name {token}")
+
+    def fixed_sw_band(method):
+        raise RuntimeError("TurtleWave hdEEG library not available; "
+                           f"cannot look up the fixed band of {method}")
+
+    def fixed_sw_duration(method):
+        raise RuntimeError("TurtleWave hdEEG library not available; "
+                           f"cannot look up the fixed duration of {method}")
+
+    def event_kind(event_type, method):
+        """Library absent: no delta waves, every row is its event type."""
+        return event_type
 
 try:
     from frontend.db_connect import connect_events_db
@@ -508,6 +539,123 @@ def plan_annotation_actions(process_artifacts, process_arousals, process_stages)
 #: Tooltip on the read-only duration boxes of Ngo2015 / Staresina2015.
 PUBLISHED_DURATION_TIP = ("Published value; the detector does not take a "
                           "custom duration for this method.")
+
+#: Tooltip on DeltaZC's read-only band and duration (not a published method).
+FIXED_DELTAZC_TIP = ("Fixed for DeltaZC; the detector does not take a custom "
+                     "band or duration for this method.")
+
+#: DeltaZC texts of the slow-wave tab (spec _scratch/delta_events_gui_spec.md
+#: section 1). No citation: the method is adapted, not published.
+DELTAZC_ITEM_TIP = "Delta waves, 1.25–4.5 Hz. Adapted method."
+DELTAZC_DESCRIPTION = (
+    "Delta waves: zero-crossing waves of 0.22–0.8 s in a 1.25–4.5 Hz "
+    "band-pass. This is an adapted method, not a published one. Waves are "
+    "kept by the amplitude rule you choose below. A wave whose trough lies "
+    "inside a slow oscillation on the same channel is flagged and left out "
+    "of density. For slow oscillations (0.5–1.25 Hz), use Staresina2015.")
+DELTAZC_P_TIP = (
+    "Keep candidate waves whose peak-to-peak amplitude is at or above this "
+    "percentile of all candidates on the same channel. 75 keeps the top 25%. "
+    "The cut-off is relative to each channel's own amplitudes, so the count "
+    "is a fixed share of candidates and cannot be compared between people or "
+    "groups. Amplitudes can.")
+DELTAZC_F_TIP = (
+    "Keep waves whose peak-to-peak amplitude is at least this many "
+    "microvolts (µV), on every channel. Counts then rise and fall with wave "
+    "size, which also depends on age, skull, electrode contact and "
+    "reference. Compare only runs with the same montage, reference and "
+    "value.")
+DELTAZC_M_TIP = (
+    "Keep waves above the channel's median peak-to-peak plus k times the MAD "
+    "(median absolute deviation) of peak-to-peak, computed per channel. The "
+    "MAD is scaled by {scale}, so k = 3 is about three standard deviations "
+    "for normally spread amplitudes. Counts follow each night's own "
+    "amplitude spread, so they are less sensitive to overall signal size "
+    "than a fixed value.")
+DELTAZC_P_WARNING = (
+    "Under a percentile rule the count is a fixed share of all candidate "
+    "waves on each channel. Delta counts and densities therefore cannot be "
+    "compared between people or groups. Amplitudes can.")
+#: Run-time messages (titles and texts).
+DELTAZC_NEEDED_TITLE = "Amplitude value needed"
+DELTAZC_NEEDED_TEXT = (
+    "Enter a fixed amplitude for DeltaZC, in microvolts (µV) peak-to-peak, "
+    "between 1 and 300. Or choose the percentile or median + k × MAD rule.")
+DELTAZC_RANGE_TITLE = "Amplitude value out of range"
+DELTAZC_RANGE_TEXT = (
+    "{value} µV is below the 1 µV minimum for a fixed DeltaZC amplitude. "
+    "Enter a value between 1 and 300 µV, with at most two decimals.")
+DELTAZC_REFUSED_TITLE = "Amplitude value not accepted"
+DELTAZC_REFUSED_TEXT = (
+    "{value} cannot be stored in the method name. Use at most two decimals, "
+    "for example 24.5 or 24.25; values are not rounded for you.")
+DELTAZC_ALONE_TITLE = "DeltaZC runs alone"
+DELTAZC_ALONE_TEXT = (
+    "DeltaZC must be the only method in its run. Run DeltaZC on its own, "
+    "then run the other slow-wave methods separately. Nothing was written "
+    "to the database.")
+#: The GUI's floor and ceiling of a fixed DeltaZC amplitude (µV). The
+#: library accepts F0, which keeps every candidate: not offered here.
+DELTAZC_F_MIN, DELTAZC_F_MAX = 1.0, 300.0
+#: The stored-name label while the fixed amplitude is unset or below 1 µV.
+DELTAZC_NO_NAME = "Stored as method: — (enter a fixed amplitude)"
+#: PAC tab: delta-wave phase sources are opt-in.
+SHOW_DELTA_LABEL = "Show delta-wave methods"
+SHOW_DELTA_TIP = ("Delta waves are not slow oscillations. Pick one only if "
+                  "you mean to couple to delta waves.")
+
+
+def is_delta_method(method):
+    """True when the library calls ``method`` a delta-wave method."""
+    return event_kind('slow_wave', method) == 'delta_wave'
+
+
+def deltazc_rule_note(method):
+    """The run-log / export note of a DeltaZC method's amplitude rule
+    (spec section 2), or ``''`` for another method."""
+    if not is_delta_method(method):
+        return ''
+    try:
+        rule, value = parse_deltazc_token(method)
+    except (ValueError, RuntimeError):
+        return ''
+    if rule == 'P':
+        return (f"Note: {method} keeps the top {100 - int(value)}% of "
+                f"candidate waves on each channel, so its counts and "
+                f"densities are a fixed share of candidates. Do not compare "
+                f"them between people or groups; compare amplitudes instead. "
+                f"Waves within 3 s of rejected time are kept but marked "
+                f"near_splice, because filtering can carry artefact energy "
+                f"into them.")
+    if rule == 'F':
+        return (f"Note: {method} counts waves of at least {value:g} µV "
+                f"peak-to-peak. Counts depend on wave size, which also "
+                f"depends on age, skull and reference; compare only runs "
+                f"with the same montage, reference and value.")
+    return (f"Note: {method} keeps waves above each channel's median + "
+            f"{value:g} × MAD of peak-to-peak; counts follow each night's "
+            f"own amplitude spread.")
+
+
+def deltazc_rule_words(method):
+    """``top 25% per channel`` / ``at least 25 µV`` / ``median + 3 × MAD``
+    for the ``Using method:`` log line."""
+    try:
+        rule, value = parse_deltazc_token(method)
+    except (ValueError, RuntimeError):
+        return ''
+    if rule == 'P':
+        return f"top {100 - int(value)}% per channel"
+    if rule == 'F':
+        return f"at least {value:g} µV peak-to-peak"
+    return f"median + {value:g} × MAD per channel"
+
+
+def sw_scope_label(method, lo, hi, stage):
+    """A slow-wave scope as a picker shows it: ``Delta waves · DeltaZC-P75
+    (1.25-4.5Hz), NREM2NREM3`` for a delta method, else as before."""
+    text = f"{method} ({lo}-{hi}Hz), {stage}"
+    return f"Delta waves · {text}" if is_delta_method(method) else text
 
 
 class LoggingOutput(QtCore.QObject):
@@ -1263,7 +1411,17 @@ class TurtleWaveGUI(QMainWindow):
         method_layout = QHBoxLayout()
         method_layout.addWidget(QLabel("Detection Method:"))
         self.sw_method_combo = QComboBox()
-        self.sw_method_combo.addItems(["Massimini2004", "AASM/Massimini2004", "Ngo2015", "Staresina2015"])
+        self.sw_method_combo.addItems(["Massimini2004", "AASM/Massimini2004",
+                                       "Ngo2015", "Staresina2015",
+                                       DELTAZC_METHOD])
+        # The combo text is not the stored name for DeltaZC: the stored name
+        # is built from the amplitude rule at Run (deltazc_token).
+        self.sw_method_combo.setItemData(
+            self.sw_method_combo.findText(DELTAZC_METHOD), DELTAZC_ITEM_TIP,
+            QtCore.Qt.ToolTipRole)
+        # DeltaZC's rule and its three values, kept across method switches
+        # for the session (not saved across restarts)
+        self._deltazc_rule = {'rule': 'P', 'p': 75, 'uv': 0.0, 'k': 3.0}
         method_layout.addWidget(self.sw_method_combo)
         params_form.addLayout(method_layout)
         
@@ -1409,6 +1567,9 @@ class TurtleWaveGUI(QMainWindow):
         # Import the detector class to access parameters
         try:
             
+            if method_name == DELTAZC_METHOD:
+                self._build_deltazc_panel()
+                return
             # Create a temporary detector with the selected method to access its parameters
             detector = ImprovedDetectSlowWave(method=method_name)
             
@@ -1764,6 +1925,219 @@ class TurtleWaveGUI(QMainWindow):
             # Log the change
             self.write_log(f"Updated parameters for {method_name} slow wave detection method")
 
+    # ------------------------------------------------------------------
+    # DeltaZC (delta waves): fixed band and duration, a chosen amplitude rule
+    # ------------------------------------------------------------------
+    def _build_deltazc_panel(self):
+        """The DeltaZC branch of :meth:`update_sw_params_for_method`:
+        description, read-only duration and band, the amplitude rule, the
+        stored-name label and Invert Signal. Band and duration come from the
+        library; the token from :func:`deltazc_token`."""
+        lay = self.method_params_layout
+        self.sw_param_widgets = {}
+        desc = QLabel(DELTAZC_DESCRIPTION)
+        desc.setWordWrap(True)
+        desc.setStyleSheet("color: #333; font-style: italic; "
+                           "background-color: #f0f4f7; padding: 8px; "
+                           "border-radius: 4px;")
+        lay.addWidget(desc)
+        lay.addSpacing(10)
+        head = QLabel(f"<b>Parameters for {DELTAZC_METHOD}:</b>")
+        head.setAlignment(QtCore.Qt.AlignCenter)
+        lay.addWidget(head)
+
+        # --- Wave Duration (read-only, from the library) ---------------
+        d_lo, d_hi = fixed_sw_duration(DELTAZC_METHOD)
+        dur_group = QGroupBox("Wave Duration")
+        dur_lay = QHBoxLayout()
+        boxes = {}
+        for key, label, val in (('min', "Min (s):", d_lo),
+                                ('max', "Max (s):", d_hi)):
+            dur_lay.addWidget(QLabel(label))
+            spin = QDoubleSpinBox()
+            spin.setDecimals(3)          # before setValue: it rounds
+            spin.setRange(0.01, 10.0)
+            spin.setValue(float(val))
+            spin.setEnabled(False)
+            spin.setToolTip(FIXED_DELTAZC_TIP)
+            dur_lay.addWidget(spin)
+            boxes[key] = spin
+        dur_group.setToolTip(FIXED_DELTAZC_TIP)
+        dur_group.setLayout(dur_lay)
+        lay.addWidget(dur_group)
+        self.sw_param_widgets["duration"] = boxes
+
+        # --- Frequency Band (fixed) -----------------------------------
+        b_lo, b_hi = fixed_sw_band(DELTAZC_METHOD)
+        band_group = QGroupBox("Frequency Band (fixed)")
+        band_lay = QVBoxLayout()
+        self.sw_band_label = QLabel(
+            f"{b_lo:g}–{b_hi:g} Hz band-pass · fixed for this method")
+        self.sw_band_label.setAlignment(QtCore.Qt.AlignCenter)
+        self.sw_band_label.setWordWrap(True)
+        self.sw_band_label.setToolTip(FIXED_DELTAZC_TIP)
+        band_lay.addWidget(self.sw_band_label)
+        if DELTAZC_FILTER_ORDER:
+            order_lbl = QLabel(
+                f"{self._ordinal(DELTAZC_FILTER_ORDER)}-order Butterworth, "
+                f"zero phase")
+            order_lbl.setAlignment(QtCore.Qt.AlignCenter)
+            order_lbl.setStyleSheet("color: #888888;")
+            order_lbl.setToolTip(FIXED_DELTAZC_TIP)
+            band_lay.addWidget(order_lbl)
+            self.sw_param_widgets["filter_order_label"] = order_lbl
+        band_group.setToolTip(FIXED_DELTAZC_TIP)
+        band_group.setLayout(band_lay)
+        lay.addWidget(band_group)
+
+        # --- Amplitude Rule -------------------------------------------
+        st = self._deltazc_rule
+        rule_group = QGroupBox("Amplitude Rule")
+        grid = QtWidgets.QGridLayout()
+        self.deltazc_group = QtWidgets.QButtonGroup(rule_group)
+        self.deltazc_group.setExclusive(True)
+        r_p = QtWidgets.QRadioButton("Top share per channel")
+        r_f = QtWidgets.QRadioButton("Fixed amplitude")
+        r_m = QtWidgets.QRadioButton("Median + k × MAD")
+        p_spin = QSpinBox()
+        p_spin.setRange(1, 99)
+        p_spin.setSingleStep(1)
+        p_spin.setSuffix("th")
+        p_spin.setValue(int(st['p']))
+        f_spin = QDoubleSpinBox()
+        f_spin.setDecimals(2)            # the method name holds two decimals
+        f_spin.setRange(0.0, DELTAZC_F_MAX)
+        f_spin.setSingleStep(0.5)
+        f_spin.setSuffix(" µV")
+        f_spin.setSpecialValueText("not set")   # 0 = not set
+        f_spin.setValue(float(st['uv']))
+        k_spin = QDoubleSpinBox()
+        k_spin.setDecimals(2)
+        k_spin.setRange(0.25, 10.0)
+        k_spin.setSingleStep(0.5)
+        k_spin.setValue(float(st['k']))
+        for radio, tip in ((r_p, DELTAZC_P_TIP), (r_f, DELTAZC_F_TIP),
+                           (r_m, DELTAZC_M_TIP.format(scale=MAD_SCALE))):
+            radio.setToolTip(tip)
+        p_spin.setToolTip(DELTAZC_P_TIP)
+        f_spin.setToolTip(DELTAZC_F_TIP)
+        k_spin.setToolTip(DELTAZC_M_TIP.format(scale=MAD_SCALE))
+        for i, r in enumerate((r_p, r_f, r_m)):
+            self.deltazc_group.addButton(r, i)
+        grid.addWidget(r_p, 0, 0)
+        grid.addWidget(QLabel("percentile"), 0, 1)
+        grid.addWidget(p_spin, 0, 2)
+        hint = QLabel("")
+        hint.setStyleSheet("color: #888888;")
+        grid.addWidget(hint, 1, 0, 1, 3)
+        grid.addWidget(r_f, 2, 0)
+        grid.addWidget(QLabel("at least"), 2, 1)
+        grid.addWidget(f_spin, 2, 2)
+        grid.addWidget(r_m, 3, 0)
+        grid.addWidget(QLabel("k ="), 3, 1)
+        grid.addWidget(k_spin, 3, 2)
+        stored = QLabel("")
+        stored.setStyleSheet("font-family: monospace;")
+        grid.addWidget(stored, 4, 0, 1, 3)
+        warn = QLabel(DELTAZC_P_WARNING)
+        warn.setWordWrap(True)
+        warn.setStyleSheet("color: #888888;")    # the tab's muted warning
+        grid.addWidget(warn, 5, 0, 1, 3)
+        rule_group.setLayout(grid)
+        lay.addWidget(rule_group)
+        {'P': r_p, 'F': r_f, 'M': r_m}[st['rule']].setChecked(True)
+        self.sw_param_widgets["deltazc"] = {
+            'radios': {'P': r_p, 'F': r_f, 'M': r_m},
+            'boxes': {'P': p_spin, 'F': f_spin, 'M': k_spin},
+            'hint': hint, 'stored': stored, 'warning': warn}
+        self.deltazc_group.buttonToggled.connect(
+            lambda *_: self._deltazc_changed())
+        for box in (p_spin, f_spin, k_spin):
+            box.valueChanged.connect(lambda *_: self._deltazc_changed())
+        self._deltazc_changed()
+
+        # --- Signal Processing Options (as for every method) -------------
+        options_group = QGroupBox("Signal Processing Options")
+        options_layout = QHBoxLayout()
+        invert_check = QCheckBox("Invert Signal")
+        invert_check.setChecked(False)
+        options_layout.addWidget(invert_check)
+        options_group.setLayout(options_layout)
+        lay.addWidget(options_group)
+        self.sw_param_widgets["invert"] = invert_check
+        lay.addStretch(1)
+
+    @staticmethod
+    def _ordinal(n):
+        n = int(n)
+        suffix = 'th' if 10 <= n % 100 <= 20 else \
+            {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')
+        return f"{n}{suffix}"
+
+    def _deltazc_rule_choice(self):
+        """``(rule, value)`` of the DeltaZC panel as it stands."""
+        w = self.sw_param_widgets["deltazc"]
+        rule = next(r for r, b in w['radios'].items() if b.isChecked())
+        box = w['boxes'][rule]
+        value = int(box.value()) if rule == 'P' else float(box.value())
+        return rule, value
+
+    def _deltazc_changed(self):
+        """A radio or value changed: enable only the chosen row's box,
+        remember the rule, refresh the hint, the stored name and the
+        percentile warning."""
+        w = (getattr(self, 'sw_param_widgets', None) or {}).get("deltazc")
+        if not w:
+            return
+        rule, value = self._deltazc_rule_choice()
+        for r, box in w['boxes'].items():
+            box.setEnabled(r == rule)
+        self._deltazc_rule = {'rule': rule,
+                              'p': int(w['boxes']['P'].value()),
+                              'uv': float(w['boxes']['F'].value()),
+                              'k': float(w['boxes']['M'].value())}
+        p = int(w['boxes']['P'].value())
+        w['hint'].setText(
+            f"keeps the top {100 - p}% of candidate waves on each channel")
+        w['warning'].setVisible(rule == 'P')
+        # A fixed value under the 1 µV floor (or not set) is a name Run
+        # refuses, so no name is shown for it. k needs no guard: every value
+        # the box allows (0.25-10, two decimals) is accepted.
+        if rule == 'F' and value < DELTAZC_F_MIN:
+            w['stored'].setText(DELTAZC_NO_NAME)
+            return
+        try:
+            name = deltazc_token(rule, value)
+        except (ValueError, RuntimeError):
+            name = "—"
+        w['stored'].setText(f"Stored as method: {name}")
+
+    def _deltazc_method_or_warn(self):
+        """The stored DeltaZC name for the panel's rule, or ``None`` after
+        telling the user why there is none (the run does not start)."""
+        w = self.sw_param_widgets["deltazc"]
+        rule, value = self._deltazc_rule_choice()
+        f_box = w['boxes']['F']
+        if rule == 'F' and value <= 0:
+            QMessageBox.warning(self, DELTAZC_NEEDED_TITLE,
+                                DELTAZC_NEEDED_TEXT)
+            f_box.setFocus()
+            return None
+        if rule == 'F' and value < DELTAZC_F_MIN:
+            QMessageBox.warning(self, DELTAZC_RANGE_TITLE,
+                                DELTAZC_RANGE_TEXT.format(value=f"{value:g}"))
+            f_box.setFocus()
+            return None
+        try:
+            return deltazc_token(rule, value)
+        except ValueError:
+            QMessageBox.warning(self, DELTAZC_REFUSED_TITLE,
+                                DELTAZC_REFUSED_TEXT.format(
+                                    value=f"{value:g}"))
+            if rule == 'F':
+                f_box.setFocus()
+            return None
+
     def detect_sw_thread(self):
         """Start slow wave detection in a separate thread"""
         if not self.dataset:
@@ -1802,6 +2176,15 @@ class TurtleWaveGUI(QMainWindow):
         if not self.selected_stages:
             QMessageBox.critical(self, "Error", "No sleep stages selected. Please select at least one stage.")
             return
+
+        # DeltaZC: the stored name is built here, once, from the amplitude
+        # rule (deltazc_token); every later use takes it, never the combo text
+        delta = self.sw_method == DELTAZC_METHOD
+        if delta:
+            token = self._deltazc_method_or_warn()
+            if token is None:
+                return
+            self.sw_method = token
         
 
 
@@ -1811,7 +2194,17 @@ class TurtleWaveGUI(QMainWindow):
             polar = 'opposite' if self.sw_param_widgets.get("invert", QCheckBox()).isChecked() else 'normal'
             
             # ===  Method-specific parameters ===
-            if self.sw_method in ["Massimini2004", "AASM/Massimini2004"]:
+            if delta:
+                # Fixed band and duration, and an amplitude rule carried by
+                # the method name alone: nothing else is sent. The band is
+                # kept here for the scoring gate, counts and density; the
+                # detector call sends frequency=None (detect_sw).
+                frequency = fixed_sw_band(self.sw_method)
+                trough_duration = None
+                min_dur = max_dur = None
+                neg_peak_thresh = p2p_thresh = None
+                peak_thresh_sigma = ptp_thresh_sigma = None
+            elif self.sw_method in ["Massimini2004", "AASM/Massimini2004"]:
                 # Get filter parameters
                 filter_widgets = self.sw_param_widgets["filter"]
                 frequency = (filter_widgets["min_freq"].value(), filter_widgets["max_freq"].value())
@@ -1888,11 +2281,20 @@ class TurtleWaveGUI(QMainWindow):
                 p2p_thresh = 140.0
                 
             # Log the processed parameters
-            self.write_log(f"Using method: {self.sw_method}")
+            if delta:
+                self.write_log(
+                    f"Using method: {self.sw_method} (delta waves, adapted "
+                    f"method; {deltazc_rule_words(self.sw_method)})")
+            else:
+                self.write_log(f"Using method: {self.sw_method}")
             self.write_log(f"Frequency range: {frequency} Hz")
             
             #  Log the appropriate duration parameter based on method 
-            if self.sw_method in ["Massimini2004", "AASM/Massimini2004"]:
+            if delta:
+                d_lo, d_hi = fixed_sw_duration(self.sw_method)
+                self.write_log(f"Duration range: {d_lo:g}-{d_hi:g} s "
+                               f"(fixed for DeltaZC)")
+            elif self.sw_method in ["Massimini2004", "AASM/Massimini2004"]:
                 self.write_log(f"Trough duration: {trough_duration[0]:.2f}-{trough_duration[1]:.2f} s")
             elif self.sw_method in PUBLISHED_BAND_SW_METHODS:
                 d_lo, d_hi = published_sw_duration(self.sw_method)
@@ -1905,7 +2307,11 @@ class TurtleWaveGUI(QMainWindow):
             # from this tab. Ngo2015 and Staresina2015 run on their published
             # criteria with no absolute μV floor, so logging a μV number for
             # them would put a false record in the log tab.
-            if self.sw_method in ["Massimini2004", "AASM/Massimini2004"]:
+            if delta:
+                self.write_log(
+                    "Amplitude criteria: the rule in the method name only "
+                    "(no band, duration or amplitude argument is sent).")
+            elif self.sw_method in ["Massimini2004", "AASM/Massimini2004"]:
                 self.write_log(f"Negative peak threshold: {neg_peak_thresh} μV")
                 self.write_log(f"Peak-to-peak threshold: {p2p_thresh} μV")
             elif self.sw_method == "Staresina2015":
@@ -1990,7 +2396,9 @@ class TurtleWaveGUI(QMainWindow):
         # Start detection
         self.statusBar().showMessage(
             self._replace_status('slow_wave', self.sw_detection_params['method'],
-                                 replace) or "Detecting slow waves...")
+                                 replace)
+            or (f"Detecting delta waves ({self.sw_method})..." if delta
+                else "Detecting slow waves..."))
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)  # Indeterminate progress
         
@@ -1998,7 +2406,8 @@ class TurtleWaveGUI(QMainWindow):
         self.detect_sw_btn.setEnabled(False)
         
         # Log
-        self.write_log("Starting slow wave detection...")
+        self.write_log("Starting delta wave detection..." if delta
+                       else "Starting slow wave detection...")
         self.write_log(
             "Excluding: "
             + reject_types_display(self.sw_detection_params['reject_types']))
@@ -2043,8 +2452,15 @@ class TurtleWaveGUI(QMainWindow):
             detect_kwargs = {k: v for k, v in params.items() if k not in ['min_dur', 'max_dur', 
                                                                           'trough_duration', 'peak_thresh_sigma', 
                                                                           'ptp_thresh_sigma']}
+            delta = is_delta_method(params['method'])
+            label = "Delta wave" if delta else "Slow wave"
             # Method-specific parameters
-            if params['method'] in ["Massimini2004", "AASM/Massimini2004"]:
+            if delta:
+                # the method name carries the rule; band, duration and
+                # amplitude arguments stay None
+                for k in ('frequency', 'neg_peak_thresh', 'p2p_thresh'):
+                    detect_kwargs[k] = None
+            elif params['method'] in ["Massimini2004", "AASM/Massimini2004"]:
                 # For Massimini methods, use trough_duration
                 self.write_log(f"Using trough_duration: {params['trough_duration']}")
                 detect_kwargs['trough_duration'] = params['trough_duration']
@@ -2080,10 +2496,20 @@ class TurtleWaveGUI(QMainWindow):
             # this run writes can be told apart from rows an earlier run left.
             runs_before = self.db_run_ids(db_path, 'slow_wave', params['method'])
 
-            slow_waves = event_processor.detect_slow_waves(**detect_kwargs)
+            try:
+                slow_waves = event_processor.detect_slow_waves(**detect_kwargs)
+            except ValueError as e:
+                if delta and "only method of its run" in str(e):
+                    # DeltaZC refused alongside another method: raised before anything is
+                    # written; say so, reset nothing on the tab
+                    self.write_log(f"{DELTAZC_ALONE_TITLE}: {e}")
+                    QtCore.QMetaObject.invokeMethod(
+                        self, "show_deltazc_alone", QtCore.Qt.QueuedConnection)
+                    return
+                raise
             self.log_review_carryover(event_processor,
                                       params.get('replace_channels'))
-            sw_count = self.log_event_count("Slow wave", slow_waves)
+            sw_count = self.log_event_count(label, slow_waves)
 
             # The method is kept UNESCAPED for every database query: that is how
             # the detector stores it, so 'AASM/Massimini2004' must not be
@@ -2101,14 +2527,14 @@ class TurtleWaveGUI(QMainWindow):
                 params['stage'], run_ids=new_runs)
 
             sw_coverage = self.verify_db_channels(
-                "Slow wave", db_path, 'slow_wave', params['method'],
+                label, db_path, 'slow_wave', params['method'],
                 params['chan'], params['frequency'], params['stage'])
 
             # Density from the database, not from JSON. The denominator is the
             # searched time this run stored in analysed_time, selected by the
             # run's own exclusion set.
             self.report_db_density(
-                "Slow wave", db_path, 'slow_wave', params['method'],
+                label, db_path, 'slow_wave', params['method'],
                 params['frequency'], params['stage'], subject,
                 params['reject_types'])
 
@@ -2144,6 +2570,9 @@ class TurtleWaveGUI(QMainWindow):
                         # name the duration the detector actually used
                         parameters_summary['duration'] = list(
                             published_sw_duration(params['method']))
+                    elif delta:
+                        parameters_summary['duration'] = list(
+                            fixed_sw_duration(params['method']))
                     if params['method'] == "Ngo2015":
                         parameters_summary['peak_thresh_sigma'] = params.get('peak_thresh_sigma')
                         parameters_summary['ptp_thresh_sigma'] = params.get('ptp_thresh_sigma')
@@ -3578,6 +4007,14 @@ class TurtleWaveGUI(QMainWindow):
         # Will be populated from database with method, freq range, and stage
         sw_method_layout.addWidget(self.sw_method_pac_combo)
         event_layout.addLayout(sw_method_layout)
+        # Delta waves are not slow oscillations: a DeltaZC scope is a phase
+        # source only when the user asks for one
+        self.pac_show_delta_check = QCheckBox(SHOW_DELTA_LABEL)
+        self.pac_show_delta_check.setChecked(False)
+        self.pac_show_delta_check.setToolTip(SHOW_DELTA_TIP)
+        self.pac_show_delta_check.toggled.connect(
+            lambda *_: self.populate_detection_methods())
+        event_layout.addWidget(self.pac_show_delta_check)
         
         # Spindle method selection (for SW-Spindle coupling)
         spindle_method_layout = QHBoxLayout()
@@ -4102,6 +4539,15 @@ class TurtleWaveGUI(QMainWindow):
          
 
     
+    @QtCore.pyqtSlot()
+    def show_deltazc_alone(self):
+        """DeltaZC was asked to run with another method. Nothing was
+        written; the tab keeps every setting."""
+        QMessageBox.warning(self, DELTAZC_ALONE_TITLE, DELTAZC_ALONE_TEXT)
+        self.statusBar().showMessage(DELTAZC_ALONE_TITLE)
+        self.detect_sw_btn.setEnabled(True)
+        self.progress.setVisible(False)
+
     @QtCore.pyqtSlot(str)
     def show_error(self, message):
         """Show error message"""
@@ -4767,10 +5213,17 @@ class TurtleWaveGUI(QMainWindow):
             
             # Create display names that include method and frequency range
             sw_display_names = []
+            prev_sw = (getattr(self, 'sw_methods_info', None) or {}).get(
+                self.sw_method_pac_combo.currentText())
             self.sw_methods_info = {}  # Store complete info for each display name
+            show_delta = bool(getattr(self, 'pac_show_delta_check', None)
+                              and self.pac_show_delta_check.isChecked())
             
             for method, freq_lower, freq_upper, stage, count in sw_results:
-                display_name = f"{method} ({freq_lower}-{freq_upper}Hz), {stage}"
+                if is_delta_method(method) and not show_delta:
+                    continue        # opt-in only: "Show delta-wave methods"
+                display_name = sw_scope_label(method, freq_lower, freq_upper,
+                                              stage)
                 sw_display_names.append(display_name)
                 self.sw_methods_info[display_name] = {
                     'method': method,
@@ -4807,6 +5260,27 @@ class TurtleWaveGUI(QMainWindow):
                     combo.addItems(names)
                 finally:
                     combo.blockSignals(blocked)
+            # keep the slow-wave source across a rebuild; a delta source
+            # hidden by the opt-in falls back to the first non-delta scope
+            if prev_sw:
+                keep = next((n for n, i in self.sw_methods_info.items()
+                             if (i['method'], i['freq_range'], i['stage'])
+                             == (prev_sw['method'], prev_sw['freq_range'],
+                                 prev_sw['stage'])), None)
+                blocked = self.sw_method_pac_combo.blockSignals(True)
+                try:
+                    if keep is not None:
+                        self.sw_method_pac_combo.setCurrentText(keep)
+                    elif is_delta_method(prev_sw['method']):
+                        self.sw_method_pac_combo.setCurrentIndex(
+                            0 if self.sw_method_pac_combo.count() else -1)
+                        self.write_log(
+                            f"PAC: delta-wave methods hidden, so the "
+                            f"slow-wave phase source changed from "
+                            f"{prev_sw['method']} to "
+                            f"{self.sw_method_pac_combo.currentText() or 'none'}.")
+                finally:
+                    self.sw_method_pac_combo.blockSignals(blocked)
 
             # Connect selection changes to update channels - exactly once per
             # session. This method is re-run after every detection and on every
@@ -6641,7 +7115,7 @@ class TurtleWaveGUI(QMainWindow):
                 conn.close()
 
     def count_db_events(self, db_path, event_type, method, frequency,
-                        stage_list, run_ids=None):
+                        stage_list, run_ids=None, so_overlap_only=False):
         """Count the rows a detection run left in ``events``.
 
         Parameters
@@ -6703,6 +7177,13 @@ class TurtleWaveGUI(QMainWindow):
                 run_ids = sorted(run_ids)
                 where.append("run_id IN (%s)" % ",".join("?" * len(run_ids)))
                 params += run_ids
+            if so_overlap_only:
+                # DeltaZC waves inside a slow oscillation; a database without
+                # the column holds none
+                if 'so_overlap' not in {r[1] for r in conn.execute(
+                        "PRAGMA table_info(events)")}:
+                    return (0, 0)
+                where.append("so_overlap = 1")
             cur = conn.cursor()
             cur.execute(
                 "SELECT COUNT(*), COUNT(DISTINCT channel) FROM events "
@@ -6881,9 +7362,19 @@ class TurtleWaveGUI(QMainWindow):
                 f"run's scope.")
             return df
 
-        self.write_log(
-            f"{label} density (events per minute of searched time, excluding "
-            f"{mask_text}, from {db_path}):")
+        delta = is_delta_method(method)
+        if delta:
+            n_so, _ = self.count_db_events(db_path, event_type, method,
+                                           frequency, stage_list,
+                                           so_overlap_only=True)
+            self.write_log(
+                f"{label} density (events per minute of searched time, "
+                f"excluding {mask_text}, and excluding {n_so or 0} waves "
+                f"inside slow oscillations, from {db_path}):")
+        else:
+            self.write_log(
+                f"{label} density (events per minute of searched time, "
+                f"excluding {mask_text}, from {db_path}):")
         for stage_name, grp in df.groupby('stage', dropna=False):
             dens = grp['density_per_min'].dropna()
             minutes = grp['analysed_minutes'].dropna()
@@ -6902,6 +7393,9 @@ class TurtleWaveGUI(QMainWindow):
                 f"{minutes.iloc[0]:.1f} searched min, "
                 f"median {dens.median():.2f}/min "
                 f"(range {dens.min():.2f}-{dens.max():.2f})")
+        if delta:
+            # the rule's own note; the library logs its P-rule line itself
+            self.write_log(deltazc_rule_note(method))
         return df
 
     def remember_run_scope(self, label, **scope):
@@ -7218,6 +7712,7 @@ class TurtleWaveGUI(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
 
+        rule_note = deltazc_rule_note(scope['method'])
         if written:
             QMessageBox.information(
                 self, "Export complete",
@@ -7225,7 +7720,8 @@ class TurtleWaveGUI(QMainWindow):
                 + "\n".join(written)
                 + "\n\nThe database remains the store of record; these files "
                   "are a snapshot of it."
-                + (f"\n\n{mismatch_note}" if mismatch_note else ""))
+                + (f"\n\n{mismatch_note}" if mismatch_note else "")
+                + (f"\n\n{rule_note}" if rule_note else ""))
         else:
             QMessageBox.warning(
                 self, "Nothing exported",
@@ -7277,7 +7773,8 @@ class TurtleWaveGUI(QMainWindow):
         entries = []
         for scope, types, recorded in choices:
             entries.append(
-                f"{scope['method']}  ·  "
+                ("Delta waves · " if is_delta_method(scope['method']) else "")
+                + f"{scope['method']}  ·  "
                 f"{fmt_freq_token(scope['frequency'][0], scope['frequency'][1])}"
                 f"  ·  "
                 f"{'+'.join(scope['stage']) if scope['stage'] else 'all stages'}"

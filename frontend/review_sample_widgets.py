@@ -91,7 +91,7 @@ class DrawSampleDialog(QtWidgets.QDialog):
     """
 
     def __init__(self, subject, events_line, preview_fn, existing_note=None,
-                 seed=None, parent=None, error=None):
+                 seed=None, parent=None, error=None, scope_note=None):
         super().__init__(parent)
         self.setWindowTitle('Draw review sample')
         self.preview_fn = preview_fn
@@ -101,6 +101,13 @@ class DrawSampleDialog(QtWidgets.QDialog):
         self.subject_lbl = QtWidgets.QLabel(str(subject or '—'))
         form.addRow('Subject', self.subject_lbl)
         form.addRow('Events', QtWidgets.QLabel(events_line))
+        # what the scope's population is drawn from (delta waves: counted
+        # waves only); hidden when there is nothing to say
+        self.scope_note = QtWidgets.QLabel(scope_note or '')
+        self.scope_note.setWordWrap(True)
+        self.scope_note.setStyleSheet(f"color:{_MUTED};font-size:11px;")
+        self.scope_note.setVisible(bool(scope_note))
+        form.addRow('', self.scope_note)
         self.size_spin = QtWidgets.QSpinBox()
         self.size_spin.setRange(20, 2000)
         self.size_spin.setValue(120)

@@ -35,6 +35,27 @@ Re-run any analysis that used `detrend=True`, and any detection GUI session in w
 - Detection GUI cached the scoring at the first Run and ignored later changes (another recording, Generate Annotations, a re-score, another annotation file); re-run such sessions.
 - Review GUI's subject check also compared the folders between a file and its `sub-` folder, so a file could match the wrong subject.
 
+### Delta-wave detector (planned for 4.8.0)
+
+Upgrade every environment that reads a database before writing `DeltaZC` rows into it; older releases count flagged delta waves in density and can use delta waves as the PAC phase source. See `docs/how-to/upgrade-before-delta-waves.md`.
+
+#### Added
+
+- `DeltaZC` delta-wave detector: 1.25–4.5 Hz band-pass, negative-going zero-crossing waves of 0.22–0.8 s, with an amplitude per wave; an adapted method, not a published one.
+- The amplitude rule is a setting stored in the method name: top 25% per channel (`DeltaZC-P75`, default), fixed microvolts (`DeltaZC-F<µV>`), or median plus k times MAD (`DeltaZC-M<k>`).
+- Delta waves are stored as event type `slow_wave` under their `DeltaZC` method name.
+- New `so_overlap` column flags delta waves that lie inside a slow oscillation; flagged waves are left out of density and of review samples.
+- Density output for a percentile rule carries a note that its counts are a fixed share of candidate waves and cannot be compared between people or groups.
+- Detection GUI offers `DeltaZC` in the slow-wave method list.
+- Review GUI shows delta waves as their own "Delta wave" kind in the filter dock, the QC dashboard and the Epochs panel, which can hide waves inside slow oscillations.
+
+#### Changed
+
+- Review GUI dashboard method and band lists show only the methods of the event kind being viewed.
+- PAC leaves `DeltaZC` events out as a phase source unless the method is named; the detection GUI lists them only with "Show delta-wave methods" ticked.
+- `DeltaZC` must be the only method in its run; run NREM2 and NREM3 together, as separate runs give different per-stage densities.
+- Docs: `Staresina2015` and `Ngo2015` with a 1–4.5 Hz band do not detect delta waves; the upper bound replaces the published low-pass but the duration gate stays published.
+
 ## [4.6.3] — 2026-10-18
 
 Re-run PAC (library or GUI) if your database holds more than one band of a method. Do not pool new Massimini2004 K-complex rows, or Ngo2015/Staresina2015 slow-wave rows detected with the default band, with older ones.

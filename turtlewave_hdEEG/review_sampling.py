@@ -14,11 +14,15 @@ Implements revision 2 of ``_scratch/research/event-review/sample_spec.md``
 * **Flag**, frozen at draw time from the stored review figures (spindles):
   ``in_band = 0`` or ``low_prominence = 1`` or ``amp_ratio < 2.0`` or
   ``amp_ratio`` NULL or ``near_splice = 1``. Slow waves / K-complexes drop the
-  ``low_prominence`` term. ``near_bound`` is display-only. A scope without
-  figures is stratified by region x stage only (``flagged`` NULL); inside a
+  ``low_prominence`` term; DeltaZC delta waves (``event_kind`` 'delta_wave')
+  also drop the ``amp_ratio`` term, which they store as NULL by design.
+  ``near_bound`` is display-only. A scope without figures is stratified by region x stage only (``flagged`` NULL); inside a
   scope with figures, events whose figures were not computed
   (``near_splice`` NULL) are neither flagged nor unflagged and form a third
   sub-cell per region x stage with a proportional share.
+* **Delta waves inside a slow oscillation** (``so_overlap = 1``) are not in
+  the drawable population, as they are not counted in density; they are
+  reported under ``inside_slow_oscillation`` with the other exclusions.
 * **Allocation.** Equal over region x stage cells (``floor(T/H)``, remainder to
   the largest cells, census when a cell is smaller than its share, surplus
   redistributed). Inside a cell the flagged half takes
@@ -47,7 +51,7 @@ from collections import Counter, defaultdict
 import numpy as np
 
 from . import dbwrite
-from .utils import detect_montage, region_map
+from .utils import detect_montage, event_kind, region_map
 
 logger = logging.getLogger('turtlewave_hdEEG.review_sampling')
 
@@ -635,16 +639,25 @@ def _population(conn, sc, exclude_channels=None, use_channel_qc=True,
     stage_expr = ("COALESCE(epoch_stage, stage)" if 'epoch_stage' in ev_cols
                   else 'stage')
     spindle = str(sc['event_type']).startswith('spindle')
+    delta = event_kind(sc['event_type'], sc['method']) == 'delta_wave'
     fig_needed = ['in_band', 'amp_ratio', 'near_splice'] + (
         ['low_prominence'] if spindle else [])
     fig_present = all(c in ev_cols for c in fig_needed)
     fig_sel = ', '.join(fig_needed) if fig_present else ', '.join(
         ['NULL'] * len(fig_needed))
+    # Delta waves inside a slow oscillation (so_overlap = 1) are not counted
+    # in density, so they are not drawn either: they leave the population as
+    # an exclusion reason ('inside_slow_oscillation'). Only for DeltaZC scopes
+    # on a database that has the column; every other scope reads exactly the
+    # columns it always did. COALESCE keeps a NULL flag in the population.
+    so_present = delta and 'so_overlap' in ev_cols
+    so_sel = ", COALESCE(so_overlap, 0)" if so_present else ""
     spellings = list(dbwrite.method_spellings(sc['method']))
     ph = ', '.join('?' * len(spellings))
     rows = conn.execute(
         f"SELECT uuid, channel, start_time, end_time, run_id, {stage_expr}, "
-        f"{fig_sel} FROM events WHERE event_type = ? AND method IN ({ph}) "
+        f"{fig_sel}{so_sel} FROM events WHERE event_type = ? "
+        f"AND method IN ({ph}) "
         f"AND freq_lower IS ? AND freq_upper IS ? AND stage IS ?",
         [sc['event_type']] + spellings
         + [sc['freq_lower'], sc['freq_upper'], sc['stage']]).fetchall()
@@ -700,7 +713,11 @@ def _population(conn, sc, exclude_channels=None, use_channel_qc=True,
     if montage == 'egi256':
         log.info("Scope %s: EGI HydroCel GSN 256 labels; regions from the "
                  "built-in 256 table", sc)
-    for (uid, chan, start, end, run, stage, *figs) in rows:
+    for (uid, chan, start, end, run, stage, *rest) in rows:
+        figs = rest[:len(fig_needed)]
+        if so_present and int(rest[len(fig_needed)]) == 1:
+            out_counts['inside_slow_oscillation'] += 1
+            continue
         if chan in excluded:
             out_counts['channel_excluded'] += 1
             continue
@@ -724,8 +741,13 @@ def _population(conn, sc, exclude_channels=None, use_channel_qc=True,
             if spindle and f['low_prominence'] is not None and int(
                     f['low_prominence']) == 1:
                 comps.append('low_prominence')
+            # DeltaZC writes amp_ratio as NULL by design (R16), so for
+            # delta waves the term is dropped, as slow waves
+            # drop low_prominence; near_splice and in_band still flag.
             amp = f['amp_ratio']
-            if amp is None or not np.isfinite(float(amp)):
+            if delta:
+                pass
+            elif amp is None or not np.isfinite(float(amp)):
                 comps.append('amp_ratio_missing')
             elif float(amp) < amp_ratio_cutoff:
                 comps.append('low_amp_ratio')

@@ -137,8 +137,11 @@ More negative/higher values make detection more stringent.
 
 **Method Selection:**
 
-The method dropdown offers `Massimini2004`, `AASM/Massimini2004`, `Ngo2015`
-and `Staresina2015`. `Ngo2015` and `Staresina2015` show different controls —
+The method dropdown offers `Massimini2004`, `AASM/Massimini2004`, `Ngo2015`,
+`Staresina2015` and `DeltaZC`. `DeltaZC` detects delta waves of 1.25 to 4.5 Hz
+and has its own controls; see
+[How to detect and review delta waves](detect-delta-waves.md). `Ngo2015` and
+`Staresina2015` show different controls —
 a **Lowpass Filter** group and a **Slow Wave Duration** group (`min_dur` /
 `max_dur`) instead of trough duration and amplitude thresholds. Two
 limitations to know about on those two methods:
@@ -210,7 +213,9 @@ slow_waves = event_processor.detect_slow_waves(
 )
 ```
 
-`method` also accepts `'AASM/Massimini2004'`, `'Ngo2015'`, or `'Staresina2015'`.
+`method` also accepts `'AASM/Massimini2004'`, `'Ngo2015'`, or `'Staresina2015'`,
+or a `DeltaZC` token for delta waves (see
+[How to detect and review delta waves](detect-delta-waves.md)).
 `polar='opposite'` is available for inverted-reference recordings.
 
 !!! note "`reject_types` replaces `reject_artifacts`/`reject_arousals`"
@@ -249,6 +254,20 @@ separately.
     a 4 Hz low-pass and stored `0.1-4Hz`, not their published band. Events
     detected with default arguments differ from a 4.6.3 run. See
     [Upgrade to 4.6.3](upgrade-to-4.6.3.md).
+
+!!! warning "Staresina2015 and Ngo2015 do not detect delta waves, even with a 1 to 4.5 Hz band"
+    The upper bound you pass as `frequency` replaces the published low-pass of
+    `Staresina2015` (1.25 Hz) and `Ngo2015` (3.5 Hz). The lower bound is not
+    applied. The duration gate stays at the published zero-crossing interval,
+    0.8 to 2.0 s for `Staresina2015` and 0.833 to 2.0 s for `Ngo2015`. A
+    `Staresina2015` run labelled `1-4.5Hz` therefore still finds waves of 0.8 to
+    2 s, which are not delta waves. It is also not a standard `Staresina2015`
+    run: the filter differs, so the top-25% amplitude threshold differs too. Do
+    not pool it with runs at the published band. **Results from an
+    earlier run labelled that way must not be analysed as delta activity.** To
+    detect delta waves use `DeltaZC`, see
+    [How to detect and review delta waves](detect-delta-waves.md) and
+    [About delta wave events](../explanation/delta-wave-events.md).
 
 To read the band yourself:
 

@@ -82,6 +82,17 @@ _RUN_ID_COLUMN = ('run_id', 'TEXT')
 # annotation XML still existing and being unedited.
 _EPOCH_STAGE_COLUMN = ('epoch_stage', 'TEXT')
 
+# DeltaZC slow-oscillation flag (Method Spec 3.1, R9-R11): 1 when the delta
+# wave's trough lies inside a Staresina2015 slow oscillation on the same
+# channel, 0 otherwise. DeltaZC never writes NULL; NULL means another method
+# or an older row. Density counts COALESCE(so_overlap, 0) = 0 only. Additive,
+# nullable, in no key and no index.
+_SO_OVERLAP_COLUMN = ('so_overlap', 'INTEGER')
+
+#: SQL predicate that keeps the rows density counts: everything except
+#: DeltaZC events flagged inside a slow oscillation.
+SO_OVERLAP_COUNTED_SQL = 'COALESCE({col}so_overlap, 0) = 0'
+
 # Detector-own per-event values added in 4.6, additive and nullable, in no key
 # and no index. Spindles: Wonambi's make_spindles fields. peak_val_det and
 # rms_det are in the units of the method's DETECTION signal (see
@@ -225,6 +236,11 @@ _CITATIONS = {
     'AASM/Massimini2004': 'AASM 2007 / Massimini et al. 2004',
     'Ngo2015': 'Ngo et al. 2015, J Neurosci 35(17):6630-6638',
     'Staresina2015': 'Staresina et al. 2015, Nat Neurosci 18(11):1679-1686',
+    # Delta waves: an adapted method, not a published one.
+    'DeltaZC': ("DeltaZC: TurtleWave's zero-crossing delta-wave detector "
+                '(1.25-4.5 Hz band-pass, waves of 0.22-0.8 s), adapted from '
+                'established methods; not a published method. See the '
+                'documentation page "Delta wave events".'),
 }
 
 
@@ -307,6 +323,8 @@ def method_citation(method):
     cites = []
     # Recombine escaped slash-methods (e.g. 'AASM_Massimini2004') when possible.
     for token in [str(method)] + parts:
+        if str(token).startswith('DeltaZC-'):
+            token = 'DeltaZC'
         if token in _CITATIONS and _CITATIONS[token] not in cites:
             cites.append(_CITATIONS[token])
     if not cites:
@@ -3523,7 +3541,8 @@ def ensure_direct_write_schema(conn, logger=None):
     if existing:  # events table exists (fresh DBs get it via initialize_*)
         added = []
         for col, col_type in (_DET_MORPH_COLUMNS
-                              + (_RUN_ID_COLUMN, _EPOCH_STAGE_COLUMN)
+                              + (_RUN_ID_COLUMN, _EPOCH_STAGE_COLUMN,
+                                 _SO_OVERLAP_COLUMN)
                               + _DET_VALUE_COLUMNS
                               + _EVENT_FIGURE_COLUMNS):
             if col not in existing:
@@ -3855,6 +3874,12 @@ def ensure_density_view(conn, logger=None, source='events'):
             f"got {source!r}")
     view = _DENSITY_VIEW_SOURCES[source]
     n_comp = _SQL_STAGE_N_COMPONENTS.format(col='e.stage')
+    # DeltaZC events flagged inside a slow oscillation stay stored for audit
+    # but are not counted (R11). Gated on the column so a database that
+    # predates it (and therefore holds no DeltaZC row) still gets its view.
+    so_filter = ''
+    if _SO_OVERLAP_COLUMN[0] in _table_columns(conn, 'events'):
+        so_filter = ' AND ' + SO_OVERLAP_COUNTED_SQL.format(col='e.')
     try:
         conn.execute(f"DROP VIEW IF EXISTS {view}")
         conn.execute(f'''
@@ -3912,7 +3937,7 @@ def ensure_density_view(conn, logger=None, source='events'):
                   END) > 0
             GROUP BY t.stage, a.subject, a.reject_types
         ) d ON d.token = e.stage
-        WHERE e.stage IS NOT NULL
+        WHERE e.stage IS NOT NULL{so_filter}
         GROUP BY d.subject, e.channel, e.event_type, e.method, e.stage,
                  e.freq_lower, e.freq_upper, d.reject_types
         ''')
@@ -5851,6 +5876,16 @@ def write_channel_events(conn, run_id, event_type, channel, method,
     has_epoch_stage = _EPOCH_STAGE_COLUMN[0] in present_columns
     if has_epoch_stage:
         insert_columns.append(_EPOCH_STAGE_COLUMN[0])
+    has_so_overlap = _SO_OVERLAP_COLUMN[0] in present_columns
+    if has_so_overlap:
+        insert_columns.append(_SO_OVERLAP_COLUMN[0])
+    elif any(ev.get('so_overlap') is not None for ev in events):
+        # A DeltaZC flag must never be dropped silently: density would then
+        # count the flagged waves.
+        raise ValueError(
+            "events table has no so_overlap column but this channel carries "
+            "DeltaZC slow-oscillation flags; open the database through "
+            "ensure_direct_write_schema first.")
     # The 4.6 detector values, gated the same way and for the same reason.
     det_value_columns = [col for col, _ in _DET_VALUE_COLUMNS
                          if col in present_columns]
@@ -5923,6 +5958,9 @@ def write_channel_events(conn, run_id, event_type, channel, method,
                 # joint token in `stage`. None when no scored epoch contains
                 # the event (the detectors count and report those).
                 row = row + (ev.get('epoch_stage'),)
+            if has_so_overlap:
+                flag = ev.get('so_overlap')
+                row = row + (None if flag is None else int(flag),)
             row = row + tuple(ev.get(col) for col in det_value_columns)
             row = row + tuple(ev.get(col) for col in figure_columns)
             conn.execute(sql, row)

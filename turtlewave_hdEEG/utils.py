@@ -307,6 +307,378 @@ def published_sw_duration(method):
     return (float(lo), float(hi))
 
 
+# ---------------------------------------------------------------------------
+# DeltaZC: delta-wave events (docs/explanation/delta-wave-events.md;
+# rules R1-R16 of the Method Spec)
+# ---------------------------------------------------------------------------
+
+#: Base name of the delta-wave method. Never stored on its own: every stored
+#: method is a full token from :func:`deltazc_token` (``'DeltaZC-P75'``).
+DELTAZC_METHOD = 'DeltaZC'
+
+#: Fixed detection band (Hz) of DeltaZC. Its band token is
+#: ``fmt_freq_token(1.25, 4.5) == '1.25-4.5Hz'``.
+DELTAZC_BAND = (1.25, 4.5)
+
+#: Fixed whole-wave duration gate (s) of DeltaZC, both ends inclusive.
+DELTAZC_DURATION = (0.22, 0.8)
+
+#: Butterworth order handed to ``scipy.signal.butter``. A 3rd-order
+#: band-pass design is a 6th-order filter, applied forward and backward.
+DELTAZC_FILTER_ORDER = 3
+
+#: Plain description of the DeltaZC filter, for read-only labels and
+#: provenance.
+DELTAZC_FILTER_DESCRIPTION = (
+    "3rd-order Butterworth band-pass 1.25-4.5 Hz, zero phase "
+    "(scipy.signal.butter(3, [1.25, 4.5], btype='bandpass', output='sos') "
+    "applied with scipy.signal.sosfiltfilt)")
+
+#: Scale from the median absolute deviation to a standard deviation for
+#: normal data, used by the DeltaZC ``M<k>`` rule.
+MAD_SCALE = 1.4826
+
+#: Default DeltaZC amplitude rule: the per-channel 75th percentile.
+DELTAZC_DEFAULT_RULE = ('P', 75)
+
+#: Fewest candidate waves a channel needs under the P and M rules.
+DELTAZC_MIN_CANDIDATES = 20
+
+#: The line the density exports print for every P-rule DeltaZC token.
+DELTAZC_P_RULE_WARNING = (
+    "DeltaZC-P counts are a fixed share of candidate waves per channel; not "
+    "comparable between subjects or groups as incidence.")
+
+_DELTAZC_RULES = ('P', 'F', 'M')
+
+
+def is_deltazc(method):
+    """Whether ``method`` names the DeltaZC delta-wave detector.
+
+    Parameters
+    ----------
+    method : object
+        A method name as passed to a detector or stored in ``events.method``.
+
+    Returns
+    -------
+    bool
+        True for ``'DeltaZC'`` and for any string starting ``'DeltaZC-'``
+        (valid or not; :func:`parse_deltazc_token` validates).
+    """
+    if not isinstance(method, str):
+        return False
+    return method == DELTAZC_METHOD or method.startswith(DELTAZC_METHOD + '-')
+
+
+def _deltazc_decimal(value, what):
+    """Canonical fixed-point text of a DeltaZC F or M value."""
+    import decimal
+
+    if isinstance(value, bool):
+        raise ValueError(f"DeltaZC {what} must be a number, got {value!r}")
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"DeltaZC {what} must be a number, got {value!r}") from None
+    if not np.isfinite(v):
+        raise ValueError(f"DeltaZC {what} must be finite, got {value!r}")
+    d = decimal.Decimal(repr(v))
+    if d.as_tuple().exponent < -2:
+        raise ValueError(
+            f"DeltaZC {what} {value!r} has more than two decimal places; "
+            f"it is refused, not rounded.")
+    text = format(d.normalize(), 'f')
+    if text in ('-0', '-0.0'):
+        text = '0'
+    return v, text
+
+
+def deltazc_token(rule='P', value=75):
+    """Canonical stored method name of a DeltaZC amplitude rule.
+
+    The only place a DeltaZC token is built; the GUI and scripts call it and
+    never format the token themselves, so a rule and its stored name cannot
+    disagree.
+
+    Parameters
+    ----------
+    rule : {'P', 'F', 'M'}, optional
+        ``'P'``: per-channel percentile of candidate peak-to-peak amplitude;
+        ``'F'``: a fixed peak-to-peak value in microvolts; ``'M'``: median +
+        k x 1.4826 x MAD of candidate peak-to-peak. Default ``'P'``.
+    value : int or float, optional
+        ``P``: an integer percentile from 1 to 99 (an integral float such as
+        ``75.0`` is accepted); ``F``: microvolts, ``>= 0``; ``M``: k,
+        ``> 0``. F and M values may have at most two decimal places and are
+        refused, not rounded, otherwise. Default ``75``.
+
+    Returns
+    -------
+    str
+        ``'DeltaZC-P<q>'``, ``'DeltaZC-F<v>'`` or ``'DeltaZC-M<k>'``, with
+        no sign, no exponent, no trailing zeros and no trailing point
+        (``'DeltaZC-F24.5'``, ``'DeltaZC-F0'``, ``'DeltaZC-M2.5'``).
+
+    Raises
+    ------
+    ValueError
+        For an unknown rule or a value outside the rule's range or with more
+        than two decimal places.
+
+    Examples
+    --------
+    >>> deltazc_token('P', 75)
+    'DeltaZC-P75'
+    >>> deltazc_token('F', 40.0)
+    'DeltaZC-F40'
+    """
+    rule = str(rule).upper() if isinstance(rule, str) else rule
+    if rule not in _DELTAZC_RULES:
+        raise ValueError(f"DeltaZC rule must be one of {_DELTAZC_RULES}, "
+                         f"got {rule!r}")
+    if rule == 'P':
+        if isinstance(value, bool):
+            raise ValueError(f"DeltaZC percentile must be an integer, got "
+                             f"{value!r}")
+        try:
+            q = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"DeltaZC percentile must be an integer, got "
+                             f"{value!r}") from None
+        if not np.isfinite(q) or not q.is_integer():
+            raise ValueError(f"DeltaZC percentile must be an integer, got "
+                             f"{value!r}")
+        q = int(q)
+        if not 1 <= q <= 99:
+            raise ValueError(f"DeltaZC percentile must lie in 1-99, got {q}")
+        return f"{DELTAZC_METHOD}-P{q}"
+    what = 'fixed amplitude' if rule == 'F' else 'MAD factor k'
+    v, text = _deltazc_decimal(value, what)
+    if rule == 'F' and v < 0:
+        raise ValueError(f"DeltaZC fixed amplitude must be >= 0 uV, got "
+                         f"{value!r}")
+    if rule == 'M' and v <= 0:
+        raise ValueError(f"DeltaZC MAD factor k must be > 0, got {value!r}")
+    return f"{DELTAZC_METHOD}-{rule}{text}"
+
+
+def parse_deltazc_token(token):
+    """Rule and value of a DeltaZC method token.
+
+    A token is accepted only if it is exactly what :func:`deltazc_token`
+    writes for its own rule and value, so non-canonical spellings
+    (``'DeltaZC-F24.50'``, ``'DeltaZC-P075'``, ``'DeltaZC-M3.0'``,
+    ``'DeltaZC-F1e2'``) are refused rather than silently stored as a second
+    name for one rule. The bare name ``'DeltaZC'`` is accepted and means the
+    default rule, ``P75``.
+
+    Parameters
+    ----------
+    token : str
+        ``'DeltaZC'`` or ``'DeltaZC-<rule><value>'``.
+
+    Returns
+    -------
+    tuple
+        ``(rule, value)``: ``rule`` is ``'P'``, ``'F'`` or ``'M'``;
+        ``value`` is an int for P and a float for F and M.
+
+    Raises
+    ------
+    ValueError
+        If ``token`` is not a canonical DeltaZC token.
+    """
+    import re
+
+    if not isinstance(token, str):
+        raise ValueError(f"Not a DeltaZC token: {token!r}")
+    if token == DELTAZC_METHOD:
+        return DELTAZC_DEFAULT_RULE
+    m = re.fullmatch(r'DeltaZC-([PFM])([0-9.]+)', token)
+    if m is None:
+        raise ValueError(
+            f"Not a DeltaZC token: {token!r}; expected DeltaZC-P<q>, "
+            f"DeltaZC-F<uV> or DeltaZC-M<k> (e.g. DeltaZC-P75).")
+    rule, text = m.group(1), m.group(2)
+    try:
+        value = int(text) if rule == 'P' else float(text)
+    except ValueError:
+        raise ValueError(f"Not a DeltaZC token: {token!r}") from None
+    try:
+        canonical = deltazc_token(rule, value)
+    except ValueError as exc:
+        raise ValueError(f"Not a valid DeltaZC token: {token!r} ({exc})") \
+            from None
+    if canonical != token:
+        raise ValueError(
+            f"Non-canonical DeltaZC token {token!r}; the canonical spelling "
+            f"of this rule is {canonical!r}.")
+    return rule, value
+
+
+def canonical_deltazc_token(method):
+    """Validate a DeltaZC method name and return the name that is stored.
+
+    Parameters
+    ----------
+    method : str
+        ``'DeltaZC'`` or a canonical token.
+
+    Returns
+    -------
+    str
+        The canonical token; ``'DeltaZC'`` becomes ``'DeltaZC-P75'``.
+
+    Raises
+    ------
+    ValueError
+        As :func:`parse_deltazc_token`.
+    """
+    return deltazc_token(*parse_deltazc_token(method))
+
+
+def check_deltazc_arguments(frequency=None, **fixed):
+    """Refuse every DeltaZC criterion except the token's amplitude rule.
+
+    The one place the rule lives, shared by
+    :class:`~turtlewave_hdEEG.extensions.ImprovedDetectSlowWave`,
+    :func:`resolve_sw_frequency` and ``ParalSWA.detect_slow_waves``.
+
+    Parameters
+    ----------
+    frequency : tuple of float or None, optional
+        Must be ``None`` or numerically ``(1.25, 4.5)``.
+    **fixed
+        Named criteria (``min_dur=...``, ``p2p_thresh=...``); each must be
+        ``None``.
+
+    Raises
+    ------
+    ValueError
+        If any named criterion is not ``None``, or ``frequency`` is another
+        band.
+    """
+    given = sorted(k for k, v in fixed.items() if v is not None)
+    if given:
+        raise ValueError(
+            f"DeltaZC has fixed criteria; {', '.join(given)} cannot be set "
+            f"(pass None). The amplitude rule is set by the method token, "
+            f"e.g. DeltaZC-P75, DeltaZC-F24.5 or DeltaZC-M3.")
+    if frequency is not None and not (
+            len(frequency) == 2
+            and float(frequency[0]) == DELTAZC_BAND[0]
+            and float(frequency[1]) == DELTAZC_BAND[1]):
+        raise ValueError(
+            f"DeltaZC detects in the fixed band {DELTAZC_BAND[0]}-"
+            f"{DELTAZC_BAND[1]} Hz; frequency={frequency!r} cannot be "
+            f"honoured. Pass frequency=None.")
+
+
+def fixed_sw_band(method):
+    """``(lower, upper)`` Hz of a slow-wave method whose band is fixed.
+
+    Unlike :func:`published_sw_band` this needs no Wonambi detector, and it
+    is not called "published": DeltaZC is an adapted method.
+
+    Parameters
+    ----------
+    method : str
+        ``'DeltaZC'`` or a DeltaZC token.
+
+    Returns
+    -------
+    tuple of float
+        :data:`DELTAZC_BAND`.
+
+    Raises
+    ------
+    ValueError
+        If ``method`` has no fixed band.
+    """
+    if not is_deltazc(method):
+        raise ValueError(f"{method!r} has no fixed band; only DeltaZC does")
+    return DELTAZC_BAND
+
+
+def fixed_sw_duration(method):
+    """Whole-wave duration gate ``(min_s, max_s)`` of a fixed-band method.
+
+    Parameters
+    ----------
+    method : str
+        ``'DeltaZC'`` or a DeltaZC token.
+
+    Returns
+    -------
+    tuple of float
+        :data:`DELTAZC_DURATION`, both ends inclusive.
+
+    Raises
+    ------
+    ValueError
+        If ``method`` has no fixed duration.
+    """
+    if not is_deltazc(method):
+        raise ValueError(f"{method!r} has no fixed duration; only DeltaZC "
+                         f"does")
+    return DELTAZC_DURATION
+
+
+def event_kind(event_type, method):
+    """The kind of wave a stored row is, for labels and per-kind rules.
+
+    Delta waves are stored with event type ``'slow_wave'`` and told apart
+    only by their method. This is the one place that test lives; nothing
+    else restates the ``'DeltaZC-'`` prefix check.
+
+    Channel exclusions in review are shared between slow oscillations and
+    delta waves, so the verdict stays keyed on the stored event type, not on
+    the kind: excluding a channel for slow waves also excludes it for delta
+    waves.
+
+    Parameters
+    ----------
+    event_type : str or None
+        ``events.event_type``.
+    method : str or None
+        ``events.method``.
+
+    Returns
+    -------
+    str or None
+        ``'delta_wave'`` for a slow-wave row of a DeltaZC method, otherwise
+        ``event_type`` unchanged.
+    """
+    if event_type == 'slow_wave' and is_deltazc(method):
+        return 'delta_wave'
+    return event_type
+
+
+def deltazc_density_note(method):
+    """The density-export note for a method, or None.
+
+    Parameters
+    ----------
+    method : str or None
+        A stored method name.
+
+    Returns
+    -------
+    str or None
+        :data:`DELTAZC_P_RULE_WARNING` for a P-rule DeltaZC token (or the
+        bare name, which means P75), else ``None``.
+    """
+    if not is_deltazc(method):
+        return None
+    try:
+        rule, _ = parse_deltazc_token(method)
+    except ValueError:
+        return None
+    return DELTAZC_P_RULE_WARNING if rule == 'P' else None
+
+
 def resolve_sw_frequency(method, frequency=None):
     """Detection band for a slow-wave run, filling in the method's default.
 
@@ -316,11 +688,13 @@ def resolve_sw_frequency(method, frequency=None):
         Slow-wave method(s) of the run. A run stores ONE band token, so with
         several methods they must all resolve to the same band.
     frequency : tuple of float or None
-        Explicit ``(lower, upper)`` Hz; always honoured as given.
+        Explicit ``(lower, upper)`` Hz; honoured as given, except for a
+        DeltaZC run (see Returns).
 
     Returns
     -------
     tuple of float
+        For a DeltaZC run, always :data:`DELTAZC_BAND`. Otherwise
         ``frequency`` when given, returned unchanged (its exact values feed
         the band token, so ``4`` and ``4.0`` are not coerced). Otherwise :func:`published_sw_band` for
         Ngo2015 / Staresina2015 and :data:`DEFAULT_MASSIMINI_SW_BAND` for
@@ -331,11 +705,17 @@ def resolve_sw_frequency(method, frequency=None):
     ValueError
         If ``frequency`` is ``None`` and no method is given, or the methods
         resolve to different bands -- one run cannot store two band tokens,
-        so the caller must choose.
+        so the caller must choose. For a DeltaZC run, if ``frequency`` is
+        given and is not numerically ``(1.25, 4.5)``.
     """
+    methods = [method] if isinstance(method, str) else list(method or [])
+    if any(is_deltazc(m) for m in methods):
+        # DeltaZC has ONE band, so its band token is always '1.25-4.5Hz'
+        # whatever spelling of the same numbers a caller passes.
+        check_deltazc_arguments(frequency)
+        return DELTAZC_BAND
     if frequency is not None:
         return frequency
-    methods = [method] if isinstance(method, str) else list(method or [])
     if not methods:
         raise ValueError("No slow-wave method given; cannot resolve a "
                          "detection band.")

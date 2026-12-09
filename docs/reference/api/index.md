@@ -14,6 +14,7 @@ This section provides detailed technical documentation for all TurtleWave hdEEG 
 - [**Spindle Processor**](eventprocessor.md) - Core spindle detection functionality
 - [**Detector Extensions**](extensions.md) - `ImprovedDetectSpindle` / `ImprovedDetectSlowWave`, Wonambi subclasses with re-applied thresholds and method notes
 - [**Slow Wave Processor**](swprocessor.md) - Slow wave detection algorithms
+- [**DeltaZC (Delta-Wave Events)**](deltazc.md) - Delta wave detection method: tokens, fixed settings, stored fields and public names
 - [**PAC Processor**](pacprocessor.md) - Phase-amplitude coupling analysis
 
 ### Database & Provenance

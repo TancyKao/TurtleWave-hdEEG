@@ -5774,6 +5774,1430 @@ def test_annotation_hash_flags_a_rescored_xml():
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
+
+# ---------------------------------------------------------------------------
+# DeltaZC delta-wave detector (Method Spec 3.1, acceptance checks 1-24,
+# _scratch/research/delta-events/method_spec.md)
+# ---------------------------------------------------------------------------
+
+import json
+import logging as _dz_logging
+
+
+class _DzLog(_dz_logging.Handler):
+    """Collects (level, message) from a library logger."""
+
+    def __init__(self):
+        super().__init__(level=_dz_logging.DEBUG)
+        self.msgs = []
+
+    def emit(self, record):
+        self.msgs.append((record.levelno, record.getMessage()))
+
+
+def _dz_attach(logger_name):
+    """Attach a fresh collecting handler to a library logger."""
+    import logging as _lg
+    rec = _DzLog()
+    _lg.getLogger(logger_name).addHandler(rec)
+    return rec
+
+
+def _dz_edf(tmp, sigs, s_freq, stages, artefacts=(), name='sub-D',
+            physical_max=1000):
+    """Write a scored multi-channel EDF and open it (Dataset, Annotations).
+
+    Parameters
+    ----------
+    tmp : str
+        Output directory.
+    sigs : dict
+        ``{channel: signal}``, all the same length (uV).
+    s_freq : float
+        Sampling frequency (Hz).
+    stages : sequence of str
+        Stage of each 30 s epoch; the signal must cover them.
+    artefacts : sequence of (float, float), optional
+        ``Artefact`` events (s).
+    name : str, optional
+        File stem.
+    physical_max : float, optional
+        EDF physical range (uV).
+
+    Returns
+    -------
+    tuple
+        ``(dataset, annotations)``.
+    """
+    from wonambi import Dataset
+    from wonambi.attr import Annotations
+    from wonambi.attr.annotations import create_empty_annotations
+    from wonambi.ioeeg import write_edf
+    from wonambi.utils.simulate import create_data
+
+    chans = list(sigs)
+    duration = 30.0 * len(stages)
+    data = create_data(datatype='ChanTime', n_trial=1, s_freq=s_freq,
+                       chan_name=chans, time=(0, duration))
+    n = len(data.axis['time'][0])
+    data.data[0] = np.vstack([np.asarray(sigs[c], dtype='f')[:n]
+                              for c in chans])
+    edf = os.path.join(tmp, name + '.edf')
+    write_edf(data, edf, physical_max=physical_max)
+    dataset = Dataset(edf)
+    xml = os.path.join(tmp, name + '_scoring.xml')
+    create_empty_annotations(xml, dataset)
+    annot = Annotations(xml)
+    annot.add_rater('tester')
+    for i, stg in enumerate(stages):
+        annot.set_stage_for_epoch(i * 30.0, stg, save=True)
+    for a, b in artefacts:
+        annot.add_event('Artefact', (float(a), float(b)))
+    annot.save()
+    return dataset, Annotations(xml)
+
+
+def _dz_run(dataset, annot, out, method='DeltaZC-P75', db=True, **kw):
+    """One ParalSWA run on channel Cz over NREM2+NREM3."""
+    import logging as _lg
+    from turtlewave_hdEEG import ParalSWA
+
+    os.makedirs(out, exist_ok=True)
+    args = dict(method=method, chan=kw.pop('chan', ['Cz']),
+                stage=kw.pop('stage', ['NREM2', 'NREM3']), json_dir=out,
+                cat=(1, 1, 1, 0))
+    if db:
+        args.update(db_path=os.path.join(out, 'neural_events.db'),
+                    subject='sub-D')
+    else:
+        args.update(write_db=False)
+    args.update(kw)
+    return ParalSWA(dataset, annot, log_level=_lg.CRITICAL) \
+        .detect_slow_waves(**args)
+
+
+def _dz_rows(db, method=None, cols='*'):
+    conn = sqlite3.connect(db)
+    try:
+        sql = f"SELECT {cols} FROM events"
+        params = []
+        if method:
+            sql += " WHERE method = ?"
+            params = [method]
+        return conn.execute(sql + " ORDER BY start_time", params).fetchall()
+    finally:
+        conn.close()
+
+
+def _dz_sine(f, amp, fs, dur, phase=0.0):
+    t = np.arange(int(round(dur * fs))) / fs
+    return amp * np.sin(2 * np.pi * f * t + phase)
+
+
+def test_deltazc_sines_and_percentile_share():
+    """DeltaZC checks 1-3: a 2 Hz sine, a 0.8 Hz sine, and the P75 share."""
+    print("\nDeltaZC checks 1-3: sines and the percentile share:")
+    from scipy.signal import sosfiltfilt
+    from turtlewave_hdEEG.extensions import (ImprovedDetectSlowWave,
+                                             detect_deltazc, deltazc_sos)
+
+    for fs in (500.0, 256.0):
+        det = ImprovedDetectSlowWave('DeltaZC-F0')
+        ev = det(_make_chantime(_dz_sine(2.0, 50.0, fs, 120.0), fs)).events
+        inner = [e for e in ev if 10.0 < e['start'] < 110.0]
+        assert abs(len(inner) - 200) <= 1, (fs, len(inner))
+        dur = np.median([e['dur'] for e in inner])
+        ptp = np.median([e['ptp'] for e in inner])
+        assert abs(dur - 0.50) <= 0.01, (fs, dur)
+        assert abs(ptp - 100.0) <= 10.0, (fs, ptp)
+        ev08 = det(_make_chantime(_dz_sine(0.8, 50.0, fs, 120.0), fs)).events
+        assert not [e for e in ev08 if 10.0 < e['start'] < 110.0], fs
+        print(f"[ok] {fs:g} Hz: 2 Hz sine -> {len(inner)} interior events, "
+              f"dur {dur:.3f} s, ptp {ptp:.1f} uV; 0.8 Hz sine -> none")
+
+    rng = np.random.default_rng(3)
+    x = sosfiltfilt(deltazc_sos(100.0), rng.standard_normal(60000) * 20)
+    ev, info = detect_deltazc(x, 100.0, rule='P', value=75)
+    share = len(ev) / info['n_candidates']
+    assert abs(share - 0.25) <= 0.005, share
+    print(f"[ok] P75 on band-passed noise keeps {share:.4f} of "
+          f"{info['n_candidates']} candidates")
+
+
+def _dz_candidates_reference(y, fs, analysed):
+    """Independent R5 candidate list (plain loop), for checks 4 and 22."""
+    n_lo = int(np.ceil(0.22 * fs - 1e-9))
+    n_hi = int(np.floor(0.8 * fs + 1e-9))
+    starts = [i for i in range(1, len(y)) if y[i - 1] >= 0 and y[i] < 0]
+    out = []
+    for s, e in zip(starts[:-1], starts[1:]):
+        if not (n_lo <= e - s <= n_hi) or not analysed[s:e].all():
+            continue
+        z = next(i for i in range(s, e) if y[i] >= 0)
+        tr = s + int(np.argmin(y[s:z]))
+        pk = z + int(np.argmax(y[z:e]))
+        out.append((s, z, e, tr, pk, y[pk] - y[tr]))
+    return out
+
+
+def test_deltazc_percentile_after_removal():
+    """DeltaZC check 4: the P75 threshold is taken over analysed candidates."""
+    print("\nDeltaZC check 4: percentile after artefact removal:")
+    from scipy.signal import sosfiltfilt
+    from wonambi.trans import fetch
+    from turtlewave_hdEEG.extensions import deltazc_sos
+
+    fs = 128.0
+    tmp = tempfile.mkdtemp(prefix='tw_dz4_')
+    try:
+        rng = np.random.default_rng(4)
+        x = (sosfiltfilt(deltazc_sos(fs), rng.standard_normal(int(120 * fs)))
+             * 30.0)
+        x[int(50 * fs):int(52 * fs)] += 400.0 * np.sin(
+            2 * np.pi * 3 * np.arange(int(2 * fs)) / fs)
+        dataset, annot = _dz_edf(tmp, {'Cz': x}, fs, ('NREM2',) * 4,
+                                 artefacts=[(49.0, 53.0)])
+        out = os.path.join(tmp, 'w')
+        _dz_run(dataset, annot, out, stage=['NREM2'])
+        db = os.path.join(out, 'neural_events.db')
+        conn = sqlite3.connect(db)
+        thr = conn.execute("SELECT value FROM detection_thresholds WHERE "
+                           "name = 'threshold_uV'").fetchone()[0]
+        conn.close()
+        segs = fetch(dataset, annot, cat=(1, 1, 1, 0),
+                     stage=['NREM2'], reject_epoch=True,
+                     reject_artf=['Arousal', 'Artefact', 'Move'])
+        segs.read_data(['Cz'], [], grp_name='eeg')
+        n = int(dataset.header['n_samples'])
+        analysed = np.zeros(n, bool)
+        for seg in segs:
+            analysed[np.rint(np.hstack(seg['data'].axis['time']) * fs)
+                     .astype(int)] = True
+        raw = dataset.read_data(chan=['Cz']).data[0][0].astype('f8')
+        y = sosfiltfilt(deltazc_sos(fs), raw)
+        ref = _dz_candidates_reference(y, fs, analysed)
+        expect = float(np.percentile([c[-1] for c in ref], 75))
+        assert abs(thr - expect) < 1e-6, (thr, expect)
+        rows = _dz_rows(db, cols='start_time, end_time')
+        assert rows and not [r for r in rows if r[1] > 49.0 and r[0] < 53.0]
+        print(f"[ok] P75 threshold {thr:.3f} uV equals an independent "
+              f"percentile over {len(ref)} analysed candidates; no event "
+              f"overlaps the artefact")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _dz_eeglab(tmp, sig, fs, n_epochs, boundary_sample=None, name='rec'):
+    """EEGLAB recording (one channel Cz) with an optional boundary event."""
+    from wonambi.attr import Annotations
+    from wonambi.attr.annotations import create_empty_annotations
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from eeglab_fixture import write_set, event
+    from turtlewave_hdEEG.eeglab_io import open_dataset
+
+    path = os.path.join(tmp, name + '.set')
+    events = None
+    if boundary_sample is not None:
+        # EEGLAB puts a boundary half-way between two samples (1-based).
+        events = [event(boundary_sample + 0.5, 'boundary')]
+    write_set(path, layout='group', v73=False, n_samples=len(sig), srate=fs,
+              labels=['Cz'], types=None, n_good=None,
+              data=np.asarray(sig, dtype='f4')[None, :], events=events)
+    dataset = open_dataset(path)
+    xml = os.path.join(tmp, name + '_scoring.xml')
+    create_empty_annotations(xml, dataset)
+    annot = Annotations(xml)
+    annot.add_rater('tester')
+    for i in range(n_epochs):
+        annot.set_stage_for_epoch(i * 30.0, 'NREM2', save=True)
+    return dataset, Annotations(xml)
+
+
+def test_deltazc_boundary_step():
+    """DeltaZC check 5: filtering never crosses an EEGLAB boundary."""
+    print("\nDeltaZC check 5: a 1,000 uV step at an EEGLAB boundary:")
+    fs = 128.0
+    tmp = tempfile.mkdtemp(prefix='tw_dz5_')
+    try:
+        n = int(120 * fs)
+        b = int(60 * fs) + 37            # boundary not on a wave edge
+        tb = b / fs
+        # A quarter-sample phase keeps the sine's zero crossings off the
+        # sample grid, so float32 storage of the 1,000 uV offset cannot move
+        # a crossing by one sample.
+        base = _dz_sine(2.0, 40.0, fs, 120.0, phase=2 * np.pi * 2.0 * 0.25 / fs)
+        step = base.copy()
+        step[b:] += 1000.0
+        runs = {}
+        for label, sig in (('step', step), ('flat', base)):
+            d = os.path.join(tmp, label)
+            os.makedirs(d)
+            dataset, annot = _dz_eeglab(d, sig, fs, 4, boundary_sample=b)
+            _dz_run(dataset, annot, os.path.join(d, 'w'), method='DeltaZC-F0',
+                    stage=['NREM2'])
+            db = os.path.join(d, 'w', 'neural_events.db')
+            runs[label] = _dz_rows(
+                db, cols='start_time, end_time, det_trough_time, duration, '
+                         'det_ptp')
+            conn = sqlite3.connect(db)
+            pj = json.loads(conn.execute(
+                "SELECT params_json FROM detection_runs").fetchone()[0])
+            conn.close()
+            assert pj['deltazc']['boundaries_source'] in ('header',
+                                                          'read_markers'), pj
+        ev = runs['step']
+        assert not [r for r in ev if r[0] < tb <= r[1]], "an event spans it"
+        # More than 2 s from the boundary AND from the recording's own
+        # edges, which are part edges too (R2) and carry the filter's start
+        # and end transients.
+        far2 = [r for r in ev if abs(r[2] - tb) > 2.0
+                and 2.0 < r[2] < 118.0]
+        assert all(abs(r[3] - 0.5) <= 0.01 for r in far2), far2[:3]
+        assert all(abs(r[4] - 80.0) <= 8.0 for r in far2), \
+            [r[4] for r in far2 if abs(r[4] - 80) > 8][:5]
+        far5 = lambda rows: [tuple(round(v, 6) for v in r) for r in rows
+                             if abs(r[2] - tb) > 5.0]
+        a, c = far5(runs['step']), far5(runs['flat'])
+        assert len(a) == len(c) and all(
+            all(abs(p - q) < 1e-3 for p, q in zip(r1[:4], r2[:4]))
+            and abs(r1[4] - r2[4]) < 0.05 for r1, r2 in zip(a, c)), \
+            (len(a), len(c))
+        print(f"[ok] no event spans the boundary; {len(far2)} events beyond "
+              f"2 s are 0.50 s / 80 uV; {len(a)} events beyond 5 s match the "
+              f"recording without the step")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_deltazc_cut_position_is_exact():
+    """DeltaZC R2: the split sample is exact for both boundary sources.
+
+    An EEGLAB ``boundary`` at latency L (1-based, half-way between two
+    samples) cuts at sample ``ceil(L - 0.5 - 1e-6)``: the first sample after
+    the splice. Check 5 cannot see a cut that is a few samples late, so this
+    pins the sample itself.
+    """
+    print("\nDeltaZC R2: the cut sample is exact for both boundary sources:")
+    from turtlewave_hdEEG import LargeDataset, ParalSWA
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from eeglab_fixture import write_set, event
+
+    fs = 128.0
+    n = int(120 * fs)
+    b = int(60 * fs) + 37                        # 7717, off any wave edge
+    tmp = tempfile.mkdtemp(prefix='tw_dzcut_')
+    try:
+        # Wonambi read_markers() path: open_dataset has no header['event'].
+        dataset, annot = _dz_eeglab(tmp, np.zeros(n), fs, 4,
+                                    boundary_sample=b)
+        assert not dataset.header.get('event')
+        cuts, src = ParalSWA(dataset, annot,
+                             log_level=_dz_logging.CRITICAL
+                             )._deltazc_cut_samples()
+        assert src == 'read_markers' and cuts == [b], (src, cuts)
+        print(f"[ok] read_markers path: cut at sample {cuts[0]} "
+              f"(boundary latency {b + 0.5})")
+
+        # header['event'] path: LargeDataset, MATLAB 7.3 and the older
+        # layout. The older layout needs two events (see the note below).
+        for v73, lats in ((True, [b + 0.5]), (True, [3000.5, b + 0.5]),
+                          (False, [3000.5, b + 0.5])):
+            path = os.path.join(tmp, f'ld_{v73}_{len(lats)}.set')
+            write_set(path, layout='group', v73=v73, n_samples=n, srate=fs,
+                      labels=['Cz'], types=None, n_good=None,
+                      data=np.zeros((1, n), dtype='f4'),
+                      events=[event(x, 'boundary') for x in lats])
+            ld = LargeDataset(path)
+            assert ld.header.get('event'), 'LargeDataset kept no events'
+            cuts, src = ParalSWA(ld, annot, log_level=_dz_logging.CRITICAL
+                                 )._deltazc_cut_samples()
+            want = [int(np.ceil(x - 0.5 - 1e-6)) for x in lats]
+            assert src == 'header' and cuts == want == sorted(want), \
+                (v73, lats, src, cuts, want)
+            assert cuts[-1] == b, cuts
+        print(f"[ok] header path (LargeDataset): cut at sample {b}, the same "
+              f"sample as the read_markers path")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_deltazc_legacy_slow_wave_output_is_unchanged():
+    """DeltaZC check 8, second half: the frozen pre-change snapshot.
+
+    The legacy slow-wave CSV keeps the same columns, and
+    ``event_population_summary`` of the pre-change database is the same as
+    when it was captured from the base source (``tests/fixtures/
+    delta_baseline/README.md``).
+    """
+    print("\nDeltaZC check 8: legacy CSV columns and population summary:")
+    from turtlewave_hdEEG import ParalSWA, dbwrite
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    fx = os.path.join(here, 'fixtures', 'delta_baseline')
+    snap = json.load(open(os.path.join(fx, 'prechange_snapshot.json')))
+    assert snap['sw_csv_columns'] and \
+        not snap['sw_csv_columns'][0].startswith('Wonambi'), \
+        "the snapshot holds the banner line, not the CSV header"
+    tmp = tempfile.mkdtemp(prefix='tw_dz8b_')
+    try:
+        dataset, annot = _synthetic_recording(
+            tmp, ('NREM2', 'NREM2', 'NREM3', 'NREM3', 'NREM2', 'NREM3'),
+            s_freq=128.0)
+        jdir = os.path.join(tmp, 'json')
+        os.makedirs(jdir)
+        sw = ParalSWA(dataset, annot, log_level=_dz_logging.CRITICAL)
+        sw.detect_slow_waves(method='Staresina2015', chan=['Cz'],
+                             stage=['NREM2', 'NREM3'], json_dir=jdir,
+                             write_db=False, cat=(1, 1, 1, 0))
+        csv = os.path.join(tmp, 'sw.csv')
+        sw.export_slow_wave_parameters_to_csv(jdir, csv)
+        with open(csv, newline='') as f:
+            skip = 1 if f.readline().startswith('Wonambi') else 0
+        cols = list(pd.read_csv(csv, skiprows=skip).columns)
+        assert cols == snap['sw_csv_columns'], \
+            (set(cols) ^ set(snap['sw_csv_columns']))
+
+        db = os.path.join(tmp, 'prechange.db')
+        shutil.copy(os.path.join(fx, 'prechange.db'), db)
+        conn = dbwrite.open_write_connection(db)
+        try:
+            dbwrite.ensure_direct_write_schema(conn)
+            runs = conn.execute(
+                "SELECT run_id, event_type FROM detection_runs "
+                "ORDER BY event_type").fetchall()
+            got = {et: dbwrite.event_population_summary(
+                conn, rid, et).to_dict(orient='list') for rid, et in runs}
+        finally:
+            conn.close()
+        want = snap['event_population_summary']
+        assert set(got) == set(want), (set(got), set(want))
+        for et in want:
+            assert list(got[et]) == list(want[et]), \
+                (et, set(got[et]) ^ set(want[et]))
+            for col, vals in want[et].items():
+                a = np.asarray(got[et][col], dtype=object)
+                b_ = np.asarray(vals, dtype=object)
+                assert len(a) == len(b_), (et, col)
+                for x, y in zip(a, b_):
+                    if isinstance(y, str) or isinstance(x, str):
+                        assert x == y, (et, col, x, y)
+                    else:
+                        assert (np.isnan(x) and np.isnan(y)) or \
+                            abs(float(x) - float(y)) < 1e-9, (et, col, x, y)
+        print(f"[ok] {len(cols)} legacy CSV columns and the population "
+              f"summary of {sorted(want)} equal the snapshot taken at "
+              f"{snap['base_sha'][:7]}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_deltazc_artefact_edge_is_audited_not_removed():
+    """DeltaZC check 6: no guard at rejected time; near_splice audits it."""
+    print("\nDeltaZC check 6: artefact edge (R12, no guard):")
+    fs = 128.0
+    tmp = tempfile.mkdtemp(prefix='tw_dz6_')
+    try:
+        x = _dz_sine(2.0, 20.0, fs, 120.0)
+        i0 = int(60 * fs)
+        x[i0:i0 + int(fs)] += 300.0
+        rej = (59.5, 61.5)
+        dataset, annot = _dz_edf(tmp, {'Cz': x}, fs, ('NREM2',) * 4,
+                                 artefacts=[rej])
+        out = os.path.join(tmp, 'w')
+        _dz_run(dataset, annot, out, method='DeltaZC-F0', stage=['NREM2'])
+        db = os.path.join(out, 'neural_events.db')
+        rows = _dz_rows(db, cols='det_trough_time, near_splice, so_overlap')
+        near = [r for r in rows if (rej[0] - 3.0 <= r[0] < rej[0])
+                or (rej[1] < r[0] <= rej[1] + 3.0)]
+        assert len(near) >= 8, len(near)
+        assert all(r[1] == 1 for r in near), near
+        conn = sqlite3.connect(db)
+        n_view = conn.execute("SELECT SUM(n_events) FROM v_event_density"
+                              ).fetchone()[0]
+        n_counted = conn.execute("SELECT COUNT(*) FROM events WHERE "
+                                 "so_overlap = 0").fetchone()[0]
+        conn.close()
+        assert n_view == n_counted, (n_view, n_counted)
+        print(f"[ok] {len(near)} events within 3 s of rejected time are kept "
+              f"and all carry near_splice = 1; density numerator "
+              f"{n_view} = so_overlap = 0 rows")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _dz_so_and_delta(fs, dur, seed=7):
+    """0.6 Hz, 150 uV SO cycles with 2.5 Hz, 40 uV cycles between them."""
+    rng = np.random.default_rng(seed)
+    out = []
+    while sum(len(p) for p in out) < int(dur * fs):
+        so_t = np.arange(int(fs / 0.6)) / fs
+        so = -75.0 * np.sin(2 * np.pi * 0.6 * so_t)
+        # One 2.5 Hz, 40 uV cycle riding on the SO down-state, so some
+        # delta troughs lie inside a slow oscillation.
+        c = int(fs / 0.6 / 4)
+        w = int(fs / 2.5)
+        so[c - w // 2:c - w // 2 + w] += -20.0 * np.sin(
+            2 * np.pi * 2.5 * np.arange(w) / fs)
+        out.append(so)
+        k = int(rng.integers(3, 6))
+        d_t = np.arange(int(k * fs / 2.5)) / fs
+        out.append(-20.0 * np.sin(2 * np.pi * 2.5 * d_t))
+    x = np.concatenate(out)[:int(dur * fs)]
+    return x + rng.standard_normal(x.size) * 1.0
+
+
+def test_deltazc_flag_and_density():
+    """DeltaZC check 7: so_overlap and every density path."""
+    print("\nDeltaZC check 7: slow-oscillation flag and density:")
+    import logging as _lg
+    from turtlewave_hdEEG import ParalSWA
+    from turtlewave_hdEEG.density import event_density
+
+    fs = 128.0
+    tmp = tempfile.mkdtemp(prefix='tw_dz7_')
+    try:
+        x = _dz_so_and_delta(fs, 180.0)
+        dataset, annot = _dz_edf(tmp, {'Cz': x}, fs, ('NREM2', 'NREM3') * 3)
+        out = os.path.join(tmp, 'w')
+        so = _dz_run(dataset, annot, os.path.join(tmp, 'so'),
+                     method='Staresina2015')
+        _dz_run(dataset, annot, out, method='DeltaZC-F10')
+        db = os.path.join(out, 'neural_events.db')
+        rows = _dz_rows(db, cols='det_trough_time, so_overlap')
+        iv = [(float(e['start']), float(e['end'])) for e in so]
+        inside = lambda t: any(a <= t <= b for a, b in iv)
+        n_in = sum(1 for t, f in rows if inside(t))
+        assert all((f == 1) == inside(t) for t, f in rows), rows[:5]
+        assert 0 < n_in < len(rows), (n_in, len(rows))
+        n0 = sum(1 for _, f in rows if f == 0)
+        conn = sqlite3.connect(db)
+        n_view = conn.execute("SELECT SUM(n_events) FROM v_event_density"
+                              ).fetchone()[0]
+        conn.close()
+        df = event_density(db, event_type='slow_wave', method='DeltaZC-F10',
+                           stage=['NREM2', 'NREM3'])
+        n_py = int(df['n_events'].sum())
+        csv_path = os.path.join(tmp, 'density.csv')
+        df.to_csv(csv_path, index=False)
+        n_csv = int(pd.read_csv(csv_path)['n_events'].sum())
+        assert n_view == n_py == n_csv == n0, (n_view, n_py, n_csv, n0)
+
+        # Legacy JSON path and its density export.
+        jdir = os.path.join(tmp, 'json')
+        _dz_run(dataset, annot, jdir, method='DeltaZC-F10', db=False)
+        from turtlewave_hdEEG import CustomAnnotations
+        sw = ParalSWA(dataset, CustomAnnotations(annot.xml_file),
+                      log_level=_lg.CRITICAL)
+        dcsv = os.path.join(tmp, 'sw_density.csv')
+        sw.export_slow_wave_density_to_csv(
+            jdir, dcsv, stage=['NREM2', 'NREM3'],
+            file_pattern='slowwaves_DeltaZC-F10_1.25-4.5Hz_NREM2NREM3',
+            reject_types=['Arousal', 'Artefact', 'Move'])
+        jfile = os.path.join(
+            jdir, 'slowwaves_DeltaZC-F10_1.25-4.5Hz_NREM2NREM3_Cz.json')
+        jev = json.load(open(jfile))
+        assert all('so_overlap' in e for e in jev)
+        n0_json = sum(1 for e in jev if e['so_overlap'] == 0)
+        with open(dcsv) as fh:
+            txt = fh.read()
+        # The legacy export is a sectioned CSV; the channel row of the
+        # 'Channel,Count,...' table carries the count.
+        cz = [ln.split(',') for ln in txt.splitlines() if ln.startswith('Cz,')]
+        assert cz and int(float(cz[0][1])) == n0_json, (cz, n0_json)
+        assert n0_json < len(jev)
+        print(f"[ok] {n_in} of {len(rows)} delta troughs inside a "
+              f"Staresina2015 SO are flagged, the rest are 0; view, "
+              f"event_density, density CSV and JSON density export all "
+              f"count {n0} unflagged events")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_deltazc_existing_methods_unchanged():
+    """DeltaZC check 8: the four slow-wave methods match the golden lists."""
+    print("\nDeltaZC check 8: existing slow-wave methods are unchanged:")
+    here = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, here)
+    import capture_delta_baseline as cap
+
+    gold = json.load(open(os.path.join(here, 'fixtures', 'delta_baseline',
+                                       'golden_sw_events.json')))
+    tmp = tempfile.mkdtemp(prefix='tw_dz8_')
+    try:
+        import io
+        import contextlib
+        with contextlib.redirect_stdout(io.StringIO()):
+            now = cap.capture_golden(tmp)
+        assert set(now) == set(gold['runs']), (set(now), set(gold['runs']))
+        for key, chans in gold['runs'].items():
+            assert now[key] == chans, f"{key} differs from {gold['base_sha']}"
+        n = sum(len(v['Cz']['start']) for v in gold['runs'].values())
+        print(f"[ok] {len(now)} method x polarity runs ({n} events) are "
+              f"identical to the fixture captured at {gold['base_sha'][:7]}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_deltazc_identity_and_resume():
+    """DeltaZC check 9: two rules give disjoint rows; re-runs are net zero."""
+    print("\nDeltaZC check 9: run identity:")
+    tmp = tempfile.mkdtemp(prefix='tw_dz9_')
+    try:
+        dataset, annot = _synthetic_recording(
+            tmp, ('NREM2', 'NREM2', 'NREM3', 'NREM3'))
+        out = os.path.join(tmp, 'w')
+        _dz_run(dataset, annot, out, method='DeltaZC-P75')
+        db = os.path.join(out, 'neural_events.db')
+        n_p = len(_dz_rows(db, 'DeltaZC-P75'))
+        _dz_run(dataset, annot, out, method='DeltaZC-M3', resume=True)
+        n_m = len(_dz_rows(db, 'DeltaZC-M3'))
+        assert n_p and n_m, (n_p, n_m)
+        conn = sqlite3.connect(db)
+        uu = conn.execute("SELECT method, uuid FROM events").fetchall()
+        conn.close()
+        up = {u for m, u in uu if m == 'DeltaZC-P75'}
+        um = {u for m, u in uu if m == 'DeltaZC-M3'}
+        assert not up & um and len(uu) == n_p + n_m
+        _dz_run(dataset, annot, out, method='DeltaZC-P75')
+        assert len(_dz_rows(db)) == n_p + n_m
+        print(f"[ok] P75 ({n_p}) and M3 ({n_m}) rows are disjoint, M3 was "
+              f"not skipped on resume, and re-running P75 adds nothing")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_deltazc_polarity():
+    """DeltaZC check 10: polar='opposite' negates exactly once."""
+    print("\nDeltaZC check 10: polarity:")
+    from turtlewave_hdEEG.extensions import ImprovedDetectSlowWave
+
+    fs = 256.0
+    t = np.arange(int(60 * fs)) / fs
+    ph = 2 * np.pi * 2.0 * t
+    s = np.sin(ph)
+    x = -np.abs(s) ** 0.5 * (s < 0) * 60.0 + (s > 0) * s ** 2 * 25.0
+    norm = ImprovedDetectSlowWave('DeltaZC-F0')(_make_chantime(x, fs)).events
+    opp = ImprovedDetectSlowWave('DeltaZC-F0', polar='opposite')(
+        _make_chantime(-x, fs)).events
+    wrong = ImprovedDetectSlowWave('DeltaZC-F0')(
+        _make_chantime(-x, fs)).events
+    key = lambda ev: [(round(e['start'], 6), round(e['ptp'], 4)) for e in ev]
+    assert norm and key(norm) == key(opp), (len(norm), len(opp))
+    assert key(norm) != key(wrong)
+    assert all(e['trough_val'] < 0 for e in norm + opp)
+    print(f"[ok] {len(norm)} events: opposite(-x) == normal(x) != normal(-x),"
+          f" trough_val < 0 throughout")
+
+
+def test_deltazc_construction_and_refusals():
+    """DeltaZC check 11: construction, normalisation and refusals."""
+    print("\nDeltaZC check 11: construction and refusals:")
+    from turtlewave_hdEEG.extensions import ImprovedDetectSlowWave
+
+    det = ImprovedDetectSlowWave('DeltaZC-P75')
+    assert det.det_filt == {'order': 3, 'freq': (1.25, 4.5)}, det.det_filt
+    assert det.duration == (0.22, 0.8)
+    assert det.threshold_rule == 'P' and det.threshold_value == 75
+    assert det.mad_scale == 1.4826
+    assert ImprovedDetectSlowWave('DeltaZC').method == 'DeltaZC-P75'
+    ImprovedDetectSlowWave('DeltaZC-M3', frequency=(1.25, 4.5))
+    for kw in ({'frequency': (1.0, 4.5)}, {'duration': (0.2, 1.0)},
+               {'min_dur': 0.3}, {'max_dur': 1.0},
+               {'trough_duration': (0.1, 0.4)}, {'neg_peak_thresh': -40},
+               {'p2p_thresh': 75}):
+        try:
+            ImprovedDetectSlowWave('DeltaZC-P75', **kw)
+        except ValueError:
+            continue
+        raise AssertionError(f"DeltaZC accepted {kw}")
+    tmp = tempfile.mkdtemp(prefix='tw_dz11_')
+    try:
+        dataset, annot = _synthetic_recording(tmp, ('NREM2', 'NREM3'))
+        for kw in ({'peak_thresh_sigma': 1.0}, {'ptp_thresh_sigma': 1.0},
+                   {'min_dur': 0.3}, {'frequency': (1.0, 4.0)}):
+            try:
+                _dz_run(dataset, annot, os.path.join(tmp, 'w'), **kw)
+            except ValueError:
+                continue
+            raise AssertionError(f"ParalSWA DeltaZC accepted {kw}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("[ok] DeltaZC-P75 constructs with its fixed band, gate and rule; "
+          "'DeltaZC' -> P75; every fixed criterion is refused")
+
+
+def test_deltazc_reference_equals_staresina():
+    """DeltaZC check 12: the internal SO reference is plain Staresina2015."""
+    print("\nDeltaZC check 12: slow-oscillation reference equality:")
+    import turtlewave_hdEEG.swprocessor as swp
+
+    seen = []
+    orig = swp.DetectSlowWave
+
+    class _Spy(orig):
+        def __call__(self, data):
+            out = orig.__call__(self, data)
+            if self.method == 'Staresina2015':
+                seen.append((self.lowpass['freq'], self.duration,
+                             [(e['start'], e['end']) for e in out.events]))
+            return out
+
+    tmp = tempfile.mkdtemp(prefix='tw_dz12_')
+    swp.DetectSlowWave = _Spy
+    try:
+        dataset, annot = _synthetic_recording(
+            tmp, ('NREM2', 'NREM2', 'NREM3', 'NREM3'))
+        for detrend in (False, True):
+            del seen[:]
+            _dz_run(dataset, annot, os.path.join(tmp, f'dz{detrend}'),
+                    method='DeltaZC-P75', frequency=(1.25, 4.5),
+                    detrend=detrend)
+            internal = list(seen)
+            del seen[:]
+            so = _dz_run(dataset, annot, os.path.join(tmp, f'so{detrend}'),
+                         method='Staresina2015', detrend=detrend)
+            assert len(internal) == 1 and internal[0][0] == 1.25, internal
+            assert internal[0][1] == (0.8, 2.0)
+            ref = sorted(internal[0][2])
+            alone = sorted((float(e['start']), float(e['end'])) for e in so)
+            assert [tuple(map(float, r)) for r in ref] == alone, \
+                (len(ref), len(alone))
+            print(f"[ok] detrend={detrend}: the internal reference has "
+                  f"low-pass 1.25 Hz and equals the {len(alone)} events of a "
+                  f"standalone Staresina2015 run")
+    finally:
+        swp.DetectSlowWave = orig
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_deltazc_missing_reference():
+    """DeltaZC check 13: no NULL flag; zero SOs; a failing reference."""
+    print("\nDeltaZC check 13: missing slow-oscillation reference:")
+    import turtlewave_hdEEG.swprocessor as swp
+
+    fs = 128.0
+    tmp = tempfile.mkdtemp(prefix='tw_dz13_')
+    try:
+        x = _dz_sine(2.5, 30.0, fs, 120.0) + np.random.default_rng(1) \
+            .standard_normal(int(120 * fs))
+        dataset, annot = _dz_edf(tmp, {'Cz': x}, fs, ('NREM2',) * 4)
+        out = os.path.join(tmp, 'w')
+        _dz_run(dataset, annot, out, method='DeltaZC-P75', stage=['NREM2'])
+        db = os.path.join(out, 'neural_events.db')
+        rows = _dz_rows(db, cols='so_overlap')
+        assert rows and all(r[0] == 0 for r in rows), set(rows)
+        conn = sqlite3.connect(db)
+        so_n = conn.execute("SELECT value FROM detection_thresholds WHERE "
+                            "name = 'so_reference_n'").fetchone()[0]
+        conn.close()
+        assert so_n == 0, so_n
+        print(f"[ok] no SO on the channel: {len(rows)} events, all "
+              f"so_overlap = 0, so_reference_n = 0")
+
+        orig = swp.DetectSlowWave
+
+        class _Broken(orig):
+            def __call__(self, data):
+                if self.method == 'Staresina2015':
+                    raise RuntimeError('injected reference failure')
+                return orig.__call__(self, data)
+
+        out2 = os.path.join(tmp, 'w2')
+        swp.DetectSlowWave = _Broken
+        try:
+            _dz_run(dataset, annot, out2, method='DeltaZC-P75',
+                    stage=['NREM2'])
+        finally:
+            swp.DetectSlowWave = orig
+        db2 = os.path.join(out2, 'neural_events.db')
+        conn = sqlite3.connect(db2)
+        ps = conn.execute("SELECT success, error_message FROM "
+                          "processing_status").fetchall()
+        n_ev = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        conn.close()
+        assert n_ev == 0 and ps and ps[0][0] == 0, (n_ev, ps)
+        assert 'injected' in (ps[0][1] or '')
+        _dz_run(dataset, annot, out2, method='DeltaZC-P75', resume=True,
+                stage=['NREM2'])
+        rows2 = _dz_rows(db2, cols='so_overlap')
+        assert len(rows2) == len(rows)
+        conn = sqlite3.connect(db2)
+        n_null = conn.execute("SELECT COUNT(*) FROM events WHERE method "
+                              "LIKE 'DeltaZC%' AND so_overlap IS NULL"
+                              ).fetchone()[0]
+        conn.close()
+        assert n_null == 0
+        print("[ok] a failing reference fails the channel with no events; "
+              "resume retries it; no DeltaZC row has a NULL so_overlap")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_deltazc_flag_round_trip_and_token_naming():
+    """DeltaZC checks 14-15: so_overlap and the token through every file."""
+    print("\nDeltaZC checks 14-15: flag round-trip and token naming:")
+    import logging as _lg
+    from turtlewave_hdEEG import ParalSWA
+    from turtlewave_hdEEG.utils import deltazc_token, parse_deltazc_token
+
+    for tok in ('P75', 'F24.5', 'F0', 'F0.5', 'M3', 'M2.5'):
+        full = 'DeltaZC-' + tok
+        assert deltazc_token(*parse_deltazc_token(full)) == full, full
+    for bad in ('DeltaZC-F24.50', 'DeltaZC-P075', 'DeltaZC-F024.5',
+                'DeltaZC-M3.0', 'DeltaZC-F1e2', 'DeltaZC-P100',
+                'DeltaZC-F24.567'):
+        try:
+            parse_deltazc_token(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad}")
+    for rule, value in (('F', 24.567), ('F', 0.1 + 0.2), ('P', 75.5),
+                        ('M', 0), ('F', -1)):
+        try:
+            deltazc_token(rule, value)
+        except ValueError:
+            continue
+        raise AssertionError(f"formatted {rule}{value}")
+    assert deltazc_token('P', 75.0) == 'DeltaZC-P75'
+    assert deltazc_token('F', 40.0) == 'DeltaZC-F40'
+    print("[ok] canonical tokens round-trip; every non-canonical spelling "
+          "and three-decimal value is refused")
+
+    fs = 128.0
+    tmp = tempfile.mkdtemp(prefix='tw_dz14_')
+    try:
+        x = _dz_so_and_delta(fs, 120.0)
+        dataset, annot = _dz_edf(tmp, {'Cz': x}, fs, ('NREM2', 'NREM3') * 2)
+        tok = 'DeltaZC-F24.5'
+        jdir = os.path.join(tmp, 'json')
+        _dz_run(dataset, annot, jdir, method=tok, db=False)
+        prefix = f'slowwaves_{tok}_1.25-4.5Hz_NREM2NREM3'
+        jfile = os.path.join(jdir, prefix + '_Cz.json')
+        assert os.path.exists(jfile), os.listdir(jdir)
+        jev = json.load(open(jfile))
+        assert jev and {e['so_overlap'] for e in jev} == {0, 1}, \
+            {e['so_overlap'] for e in jev}
+        sw = ParalSWA(dataset, annot, log_level=_lg.CRITICAL)
+        csv = os.path.join(tmp, f'sw_parameters_{tok}_1.25-4.5Hz_'
+                                f'NREM2NREM3.csv')
+        sw.export_slow_wave_parameters_to_csv(jdir, csv, file_pattern=prefix)
+        df = pd.read_csv(csv, skiprows=1)    # line 1 is 'Wonambi v7.15'
+        assert 'so_overlap' in df.columns
+        db = os.path.join(tmp, 'import.db')
+        ParalSWA(dataset, annot, log_level=_lg.CRITICAL) \
+            .import_parameters_csv_to_database(csv, db)
+        conn = sqlite3.connect(db)
+        got = conn.execute("SELECT method, uuid, so_overlap FROM events"
+                           ).fetchall()
+        conn.close()
+        want = {e['uuid']: e['so_overlap'] for e in jev}
+        assert {m for m, _, _ in got} == {tok}, {m for m, _, _ in got}
+        assert {u: f for _, u, f in got} == want
+        print(f"[ok] {tok}: JSON {os.path.basename(jfile)}, file_pattern, "
+              f"CSV {os.path.basename(csv)} and events.method all carry the "
+              f"token; {len(got)} so_overlap values survive the round trip")
+
+        bad = os.path.join(tmp, f'sw_parameters_{tok}_1.25-4.5Hz_'
+                                f'NREM2NREM3_noflag.csv')
+        df.drop(columns=['so_overlap']).to_csv(bad, index=False)
+        try:
+            ParalSWA(dataset, annot, log_level=_lg.CRITICAL) \
+                .import_parameters_csv_to_database(
+                    bad, os.path.join(tmp, 'refused.db'))
+        except ValueError as exc:
+            assert 'so_overlap' in str(exc)
+        else:
+            raise AssertionError("a DeltaZC CSV without so_overlap imported")
+        conn = sqlite3.connect(os.path.join(tmp, 'refused.db'))
+        try:
+            n = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        except sqlite3.OperationalError:
+            n = 0
+        conn.close()
+        assert n == 0
+        print("[ok] a DeltaZC CSV without so_overlap is refused before any "
+              "insert")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_deltazc_one_method_per_run():
+    """DeltaZC check 16: DeltaZC must be the only method of its run."""
+    print("\nDeltaZC check 16: one method per run:")
+    tmp = tempfile.mkdtemp(prefix='tw_dz16_')
+    try:
+        dataset, annot = _synthetic_recording(tmp, ('NREM2', 'NREM3'))
+        for methods in (['Staresina2015', 'DeltaZC-P75'],
+                        ['DeltaZC-P75', 'DeltaZC-M3']):
+            try:
+                _dz_run(dataset, annot, os.path.join(tmp, 'w'),
+                        method=methods)
+            except ValueError:
+                continue
+            raise AssertionError(f"accepted {methods}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("[ok] mixed and double-DeltaZC method lists raise")
+
+
+def test_deltazc_run_scope_refusals_and_provenance():
+    """DeltaZC: cat and event_type refusals; the F-rule provenance note."""
+    print("\nDeltaZC: run-scope refusals and fixed-rule provenance:")
+    tmp = tempfile.mkdtemp(prefix='tw_dzcat_')
+    try:
+        dataset, annot = _synthetic_recording(
+            tmp, ('NREM2', 'NREM2', 'NREM3', 'NREM3'))
+        for kw in ({'cat': (1, 0, 1, 0)}, {'cat': (0, 0, 0, 0)},
+                   {'cat': (1, 1, 0, 0)}, {'event_type': 'k_complex'},
+                   {'event_type': 'delta_wave'}):
+            out = os.path.join(tmp, 'refused')
+            try:
+                _dz_run(dataset, annot, out, method='DeltaZC-F10', **kw)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"DeltaZC accepted {kw}")
+            db = os.path.join(out, 'neural_events.db')
+            assert not os.path.exists(db), kw
+            assert not os.listdir(out), (kw, os.listdir(out))
+        print("[ok] cat other than (1, 1, 1, 0) and event_type other than "
+              "'slow_wave' raise before anything is written")
+
+        prov = {}
+        for meth, note in (('DeltaZC-F24.5', 'p95 of the 2026 OSA control '
+                            'nights'), ('DeltaZC-F10', None),
+                           ('DeltaZC-P75', None)):
+            out = os.path.join(tmp, meth)
+            _dz_run(dataset, annot, out, method=meth, provenance_note=note)
+            conn = sqlite3.connect(os.path.join(out, 'neural_events.db'))
+            pj = json.loads(conn.execute(
+                "SELECT params_json FROM detection_runs").fetchone()[0])
+            conn.close()
+            prov[meth] = pj['deltazc']['provenance_note']
+        assert prov['DeltaZC-F24.5'] == 'p95 of the 2026 OSA control nights'
+        assert prov['DeltaZC-F10'].startswith('none given')
+        assert prov['DeltaZC-P75'] is None
+        print(f"[ok] params_json records the F-rule provenance note: {prov}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_deltazc_continuous_read_and_denominator():
+    """DeltaZC checks 17-18: the continuous read and analysed_time."""
+    print("\nDeltaZC checks 17-18: continuous read and denominator:")
+    import logging as _lg
+    from wonambi.trans import fetch
+    from turtlewave_hdEEG import ParalSWA
+
+    fs = 128.0
+    tmp = tempfile.mkdtemp(prefix='tw_dz17_')
+    try:
+        rng = np.random.default_rng(17)
+        n = int(120 * fs)
+        sigs = {'Cz': rng.standard_normal(n) * 30,
+                'M1': rng.standard_normal(n) * 10 + 5,
+                'M2': rng.standard_normal(n) * 10 - 5}
+        dataset, annot = _dz_edf(tmp, sigs, fs, ('NREM2', 'Wake', 'NREM3',
+                                                 'NREM2'),
+                                 artefacts=[(70.0, 75.0)])
+        sw = ParalSWA(dataset, annot, log_level=_lg.CRITICAL)
+        ref = ['M1', 'M2']
+        old = ParalSWA.CONTINUOUS_CHUNK_S
+        ParalSWA.CONTINUOUS_CHUNK_S = 17.0     # force several chunks
+        try:
+            x = sw._read_continuous_channel('Cz', ref, 'eeg')
+        finally:
+            ParalSWA.CONTINUOUS_CHUNK_S = old
+        segs = fetch(dataset, annot, cat=(1, 1, 1, 0),
+                     stage=['NREM2', 'NREM3'], reject_epoch=True,
+                     reject_artf=['Arousal', 'Artefact', 'Move'])
+        segs.read_data(['Cz'], ref, grp_name='eeg')
+        worst = 0.0
+        for seg in segs:
+            t = np.hstack(seg['data'].axis['time'])
+            v = np.hstack(seg['data'](chan='Cz (eeg)'))
+            idx = np.rint(t * fs).astype(int)
+            worst = max(worst, float(np.max(np.abs(x[idx] - v))))
+        assert worst <= 1e-3, worst
+        print(f"[ok] chunked continuous read with ref_chan={ref} equals "
+              f"segments.read_data over analysed time (max |diff| "
+              f"{worst:.2e} uV)")
+
+        dbs = {}
+        for meth in ('DeltaZC-P75', 'Staresina2015'):
+            out = os.path.join(tmp, meth)
+            _dz_run(dataset, annot, out, method=meth, ref_chan=ref)
+            conn = sqlite3.connect(os.path.join(out, 'neural_events.db'))
+            dbs[meth] = conn.execute(
+                "SELECT subject, stage, reject_types, analysed_seconds, "
+                "artefact_seconds_excluded FROM analysed_time ORDER BY "
+                "stage").fetchall()
+            conn.close()
+        assert dbs['DeltaZC-P75'] == dbs['Staresina2015'] and \
+            dbs['Staresina2015'], dbs
+        print(f"[ok] analysed_time of a DeltaZC run equals Staresina2015's: "
+              f"{dbs['Staresina2015']}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _dz_span_vs_full(dataset, annot, out, method, **kw):
+    """Run one DeltaZC scope with the span read and with the full read."""
+    from turtlewave_hdEEG import ParalSWA
+
+    res = {}
+    for label, full in (('span', False), ('full', True)):
+        ParalSWA._DELTAZC_FULL_READ = full
+        try:
+            d = os.path.join(out, f'{label}_{method}')
+            _dz_run(dataset, annot, d, method=method, **kw)
+        finally:
+            ParalSWA._DELTAZC_FULL_READ = False
+        db = os.path.join(d, 'neural_events.db')
+        conn = sqlite3.connect(db)
+        rows = conn.execute(
+            "SELECT start_time, end_time, det_trough_time, det_peak_time, "
+            "det_zero_time, so_overlap, det_trough, det_peak, det_ptp "
+            "FROM events ORDER BY start_time").fetchall()
+        thr = dict(conn.execute(
+            "SELECT channel || '|' || name, value FROM detection_thresholds "
+            "WHERE name IN ('threshold_uV', 'n_candidates')").fetchall())
+        pj = json.loads(conn.execute(
+            "SELECT params_json FROM detection_runs").fetchone()[0])
+        conn.close()
+        res[label] = (rows, thr, pj)
+    return res
+
+
+def _dz_assert_span_rule(res, what):
+    """Same candidates, events and times; amplitudes/thresholds <= 1e-9."""
+    (rs, ts, pj), (rf, tf, _) = res['span'], res['full']
+    assert rs and len(rs) == len(rf), (what, len(rs), len(rf))
+    worst = 0.0
+    for a, b in zip(rs, rf):
+        assert a[:6] == b[:6], (what, a[:6], b[:6])
+        worst = max([worst] + [abs(p - q) for p, q in zip(a[6:], b[6:])])
+    assert set(ts) == set(tf), (what, set(ts) ^ set(tf))
+    for k in ts:
+        if k.endswith('n_candidates'):
+            assert ts[k] == tf[k], (what, k, ts[k], tf[k])
+        else:
+            worst = max(worst, abs(ts[k] - tf[k]))
+    assert worst <= 1e-9, (what, worst)
+    assert pj['deltazc']['read_margin_s'] == 10.0
+    return len(rs), worst
+
+
+def test_deltazc_span_read_matches_full_read():
+    """DeltaZC: the span-only read equals the whole-recording read (R2).
+
+    Acceptance rule (decision 2026-11-19): same candidates and events,
+    identical start, end, trough, peak and zero times, amplitudes and
+    thresholds within 1e-9 uV.
+    """
+    print("\nDeltaZC: span-only read against the whole-recording read:")
+    fs = 128.0
+    tmp = tempfile.mkdtemp(prefix='tw_dzspan_')
+    try:
+        # Several analysed runs separated by more than 2 x 10 s (Wake and
+        # artefact gaps), and a reference montage.
+        rng = np.random.default_rng(31)
+        n = int(300 * fs)
+        x = np.concatenate([_dz_so_and_delta(fs, 300.0)])[:n]
+        sigs = {'Cz': x + rng.standard_normal(n) * 3,
+                'M1': rng.standard_normal(n) * 8 + 20,
+                'M2': rng.standard_normal(n) * 8 - 20}
+        rec = os.path.join(tmp, 'edf')
+        os.makedirs(rec)
+        dataset, annot = _dz_edf(
+            rec, sigs, fs, ('NREM2', 'Wake', 'NREM3', 'NREM3', 'Wake',
+                            'Wake', 'NREM2', 'NREM2', 'NREM3', 'NREM2'),
+            artefacts=[(95.0, 97.0), (200.0, 230.0)])
+        for meth in ('DeltaZC-P75', 'DeltaZC-M1.5', 'DeltaZC-F10'):
+            res = _dz_span_vs_full(dataset, annot, tmp, meth,
+                                   ref_chan=['M1', 'M2'])
+            k, worst = _dz_assert_span_rule(res, meth)
+            print(f"[ok] {meth}, ref_chan=['M1', 'M2']: {k} events with "
+                  f"identical times; largest amplitude/threshold difference "
+                  f"{worst:.1e} uV")
+
+        # The EEGLAB boundary fixture of check 5 (1,000 uV splice step).
+        b = int(60 * fs) + 37
+        sig = _dz_sine(2.0, 40.0, fs, 120.0, phase=2 * np.pi * 2.0 * 0.25 / fs)
+        sig = sig + np.random.default_rng(5).standard_normal(sig.size) * 4
+        sig[b:] += 1000.0
+        eeg = os.path.join(tmp, 'eeg')
+        os.makedirs(eeg)
+        dataset, annot = _dz_eeglab(eeg, sig, fs, 4, boundary_sample=b)
+        # Rejected stretches longer than 2 x 10 s, so the span read really
+        # reads less than the recording and one span holds the boundary.
+        for a_, b_ in ((15.0, 40.0), (85.0, 110.0)):
+            annot.add_event('Artefact', (a_, b_))
+        annot.save()
+        res = _dz_span_vs_full(dataset, annot, eeg, 'DeltaZC-P75',
+                               stage=['NREM2'])
+        k, worst = _dz_assert_span_rule(res, 'boundary fixture')
+        print(f"[ok] EEGLAB boundary fixture: {k} events with identical "
+              f"times; largest difference {worst:.1e} uV")
+
+        # Large artefacts in rejected time just outside the 10 s margin: the
+        # difference scales with the artefact, so the bound is relative
+        # (about 1e-12 of the largest signal outside the margin), not a fixed
+        # 1e-9 uV. Events and times must still be identical.
+        from turtlewave_hdEEG.extensions import (
+            detect_deltazc, deltazc_read_spans, deltazc_span_parts,
+            deltazc_part_bounds, deltazc_sos)
+        from scipy.signal import sosfiltfilt
+        fs5 = 500.0
+        n5 = int(600 * fs5)
+        rng5 = np.random.default_rng(0)
+        x5 = (sosfiltfilt(deltazc_sos(fs5), rng5.standard_normal(n5)) * 60
+              + rng5.standard_normal(n5) * 5)
+        burst = 3000.0 * np.sign(np.sin(2 * np.pi * 2 * np.arange(
+            int(2 * fs5)) / fs5))
+        for t_b in (100.5, 139.5, 310.2, 389.8):
+            i_b = int(t_b * fs5)
+            x5[i_b:i_b + burst.size] += burst
+        an5 = np.zeros(n5, bool)
+        for a_, b_ in ((30, 90), (150, 300), (400, 560)):
+            an5[int(a_ * fs5):int(b_ * fs5)] = True
+        spans5 = deltazc_read_spans(an5, fs5)
+        xs5 = np.zeros_like(x5)
+        for a_, b_ in spans5:
+            xs5[a_:b_] = x5[a_:b_]
+        largest = float(np.max(np.abs(x5[~an5])))
+        for rule, value in (('P', 75), ('M', 3), ('F', 20)):
+            ev_f, in_f = detect_deltazc(
+                x5, fs5, analysed=an5, part_bounds=deltazc_part_bounds(n5, fs5),
+                rule=rule, value=value)
+            ev_s, in_s = detect_deltazc(
+                xs5, fs5, analysed=an5,
+                part_bounds=deltazc_span_parts(spans5), rule=rule,
+                value=value)
+            keys = ('start', 'end', 'trough_time', 'peak_time', 'zero_time')
+            assert in_f['n_candidates'] == in_s['n_candidates']
+            assert ev_f and [tuple(e[k] for k in keys) for e in ev_f] == \
+                [tuple(e[k] for k in keys) for e in ev_s], rule
+            diff = max([abs(a['ptp'] - b['ptp']) for a, b in zip(ev_f, ev_s)]
+                       + [abs(in_f['threshold_uV'] - in_s['threshold_uV'])])
+            assert diff <= 1e-11 * largest, (rule, diff, largest)
+            print(f"[ok] {largest:.0f} uV artefacts 10.5 s outside the runs, "
+                  f"{rule}{value}: {len(ev_f)} events with identical times; "
+                  f"largest difference {diff:.1e} uV "
+                  f"({diff / largest:.1e} of the artefact)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_deltazc_coupling_and_warning():
+    """DeltaZC checks 19-20: PAC phase source and the P-rule warning."""
+    print("\nDeltaZC checks 19-20: coupling exclusion and density warning:")
+    from turtlewave_hdEEG.pacprocessor import phase_source_method_clause
+    from turtlewave_hdEEG.density import event_density
+    from turtlewave_hdEEG.utils import DELTAZC_P_RULE_WARNING
+
+    tmp = tempfile.mkdtemp(prefix='tw_dz19_')
+    try:
+        dataset, annot = _synthetic_recording(
+            tmp, ('NREM2', 'NREM2', 'NREM3', 'NREM3'))
+        out = os.path.join(tmp, 'w')
+        for meth in ('Staresina2015', 'DeltaZC-P75', 'DeltaZC-F24.5',
+                     'DeltaZC-M3'):
+            _dz_run(dataset, annot, out, method=meth)
+        db = os.path.join(out, 'neural_events.db')
+        conn = sqlite3.connect(db)
+        base = ("SELECT DISTINCT method FROM events WHERE "
+                "event_type = 'slow_wave' AND channel = ?")
+        sql, params = phase_source_method_clause(None)
+        got = {r[0] for r in conn.execute(base + sql, ['Cz'] + params)}
+        sql, params = phase_source_method_clause('DeltaZC-P75')
+        named = {r[0] for r in conn.execute(base + sql, ['Cz'] + params)}
+        conn.close()
+        assert got == {'Staresina2015'}, got
+        assert named == {'DeltaZC-P75'}, named
+        print("[ok] a PAC phase source with no sw_method selects only "
+              "Staresina2015; a named DeltaZC token is honoured")
+
+        for meth, want in (('DeltaZC-P75', True), ('DeltaZC-F24.5', False),
+                           ('DeltaZC-M3', False)):
+            df = event_density(db, event_type='slow_wave', method=meth,
+                               stage=['NREM2', 'NREM3'])
+            has = ('note' in df.columns
+                   and (df['note'] == DELTAZC_P_RULE_WARNING).all())
+            assert has == want, (meth, list(df.columns))
+            if not want:
+                assert 'note' not in df.columns, meth
+        df_so = event_density(db, event_type='slow_wave',
+                              method='Staresina2015', stage=['NREM2', 'NREM3'])
+        from turtlewave_hdEEG.density import DENSITY_COLUMNS
+        assert list(df_so.columns) == list(DENSITY_COLUMNS)
+        df_all = event_density(db, event_type='slow_wave',
+                               stage=['NREM2', 'NREM3'])
+        assert set(df_all.loc[df_all['note'] != '', 'method']) == \
+            {'DeltaZC-P75'}, df_all[['method', 'note']]
+        print("[ok] event_density carries the P-rule note in a 'note' column "
+              "for DeltaZC-P75 rows only; other scopes keep their columns")
+
+        # The legacy JSON density export writes it into the file.
+        from turtlewave_hdEEG import ParalSWA, CustomAnnotations
+        import logging as _lg
+        for meth, want in (('DeltaZC-P75', True), ('DeltaZC-F24.5', False)):
+            jdir = os.path.join(tmp, 'json_' + meth)
+            _dz_run(dataset, annot, jdir, method=meth, db=False)
+            dcsv = os.path.join(tmp, f'density_{meth}.csv')
+            ParalSWA(dataset, CustomAnnotations(annot.xml_file),
+                     log_level=_lg.CRITICAL).export_slow_wave_density_to_csv(
+                jdir, dcsv, stage=['NREM2', 'NREM3'],
+                file_pattern=f'slowwaves_{meth}_1.25-4.5Hz_NREM2NREM3',
+                reject_types=['Arousal', 'Artefact', 'Move'])
+            with open(dcsv) as fh:
+                rows = [ln.rstrip('\n') for ln in fh]
+            has = any(ln.startswith('Note,') and DELTAZC_P_RULE_WARNING in ln
+                      for ln in rows)
+            assert has == want, (meth, rows[:12])
+        print("[ok] the JSON density export file carries a 'Note' row for "
+              "DeltaZC-P75 and none for DeltaZC-F24.5")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_deltazc_minimum_candidates():
+    """DeltaZC check 21: under P, 19 candidates give none and 20 give some."""
+    print("\nDeltaZC check 21: minimum candidates:")
+    fs = 128.0
+    x = _dz_sine(2.0, 40.0, fs, 120.0)
+    # Down-going crossings of the 2 Hz sine at 0.25 + 0.5 k s; wave k spans
+    # [0.25 + 0.5 k, 0.75 + 0.5 k). Analysed time from mid-wave 9 to
+    # mid-wave 28 (or 29) holds exactly waves 10..28 (or 10..29).
+    for n_waves in (19, 20):
+        tmp = tempfile.mkdtemp(prefix='tw_dz21_')
+        try:
+            t0 = 0.25 + 0.5 * 10 - 0.25
+            t1 = 0.25 + 0.5 * (10 + n_waves) + 0.25
+            dataset, annot = _dz_edf(tmp, {'Cz': x}, fs, ('NREM2',) * 4,
+                                     artefacts=[(0.0, t0), (t1, 120.0)])
+            out = os.path.join(tmp, 'w')
+            from turtlewave_hdEEG import ParalSWA
+            import logging as _lg
+            sw = ParalSWA(dataset, annot, log_level=_lg.WARNING)
+            for h in list(sw.logger.handlers):
+                sw.logger.removeHandler(h)
+            rec = _dz_attach('turtlewave_hdEEG.swprocessor')
+            os.makedirs(out)
+            db = os.path.join(out, 'neural_events.db')
+            try:
+                sw.detect_slow_waves(
+                    method='DeltaZC-P75', chan=['Cz'], stage=['NREM2'],
+                    json_dir=out, db_path=db, subject='sub-D',
+                    cat=(1, 1, 1, 0))
+            finally:
+                sw.logger.removeHandler(rec)
+            conn = sqlite3.connect(db)
+            n_c = conn.execute("SELECT value FROM detection_thresholds WHERE "
+                               "name = 'n_candidates'").fetchone()[0]
+            n_ev = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            ok = conn.execute("SELECT success FROM processing_status"
+                              ).fetchone()[0]
+            conn.close()
+            warned = any(lv == _lg.WARNING and 'fewer than 20' in m
+                         for lv, m in rec.msgs)
+            assert n_c == n_waves, (n_waves, n_c)
+            assert ok == 1
+            if n_waves == 19:
+                assert n_ev == 0 and warned, (n_ev, rec.msgs)
+            else:
+                assert n_ev > 0 and not warned, (n_ev, rec.msgs)
+            print(f"[ok] {n_waves} candidates: {n_ev} events, "
+                  f"warning={warned}, channel processed")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_deltazc_sample_convention():
+    """DeltaZC check 22: start, end, dur and the inclusive gate in samples."""
+    print("\nDeltaZC check 22: sample convention:")
+    from scipy.signal import sosfiltfilt
+    from turtlewave_hdEEG.extensions import detect_deltazc, deltazc_sos
+
+    fs = 100.0
+    for period, kept in ((22, True), (80, True), (81, False), (21, False)):
+        n = period * 80
+        # A quarter sample of phase keeps every zero crossing between samples,
+        # so the crossing sample cannot flip with rounding.
+        x = 50.0 * np.sin(2 * np.pi * (np.arange(n) + 0.25) / period)
+        ev, _ = detect_deltazc(x, fs, rule='F', value=0)
+        inner = [e for e in ev if 5.0 < e['start'] < n / fs - 5.0]
+        assert bool(inner) == kept, (period, len(inner))
+        if not kept:
+            continue
+        y = sosfiltfilt(deltazc_sos(fs), x)
+        ref = _dz_candidates_reference(y, fs, np.ones(n, bool))
+        by_start = {round(c[0] / fs, 9): c for c in ref}
+        for e in inner:
+            s, z, e_i, tr, pk, ptp = by_start[round(e['start'], 9)]
+            assert y[s - 1] >= 0 > y[s]
+            assert abs(e['end'] - (e_i - 1) / fs) < 1e-9
+            assert abs(e['dur'] - (e_i - s) / fs) < 1e-12
+            assert abs(e['zero_time'] - z / fs) < 1e-9
+            assert abs(e['ptp'] - ptp) < 1e-9
+        assert all(abs(e['dur'] - period / fs) < 1e-12 for e in inner)
+    print("[ok] start = first negative sample, end = time[e - 1], "
+          "dur = (e - s)/fs; 0.22 s and 0.80 s kept, 0.81 s and 0.21 s not")
+
+
+def test_deltazc_migration_of_a_prechange_database():
+    """DeltaZC check 23: a pre-change database migrates unchanged."""
+    print("\nDeltaZC check 23: migration of the pre-change database:")
+    from turtlewave_hdEEG import dbwrite
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    fx = os.path.join(here, 'fixtures', 'delta_baseline')
+    snap = json.load(open(os.path.join(fx, 'prechange_snapshot.json')))
+    tmp = tempfile.mkdtemp(prefix='tw_dz23_')
+    try:
+        db = os.path.join(tmp, 'prechange.db')
+        shutil.copy(os.path.join(fx, 'prechange.db'), db)
+        conn = sqlite3.connect(db)
+        before = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
+        conn.close()
+        assert 'so_overlap' not in before
+        conn = dbwrite.open_write_connection(db)
+        try:
+            dbwrite.ensure_direct_write_schema(conn)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
+            views = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'view'")}
+            dens = pd.read_sql_query(
+                "SELECT * FROM v_event_density ORDER BY event_type, method, "
+                "stage, channel, reject_types", conn)
+            conn.execute("SELECT * FROM v_event_density_reviewed").fetchall()
+        finally:
+            conn.close()
+        assert 'so_overlap' in cols
+        assert {'v_event_density', 'v_event_density_reviewed'} <= views
+        assert list(dens.columns) == snap['v_event_density_columns']
+        got = json.loads(json.dumps(dens.to_dict(orient='list'),
+                                    default=str))
+        assert got == json.loads(json.dumps(snap['v_event_density'],
+                                            default=str)), got
+        print(f"[ok] so_overlap added, both views re-created, and "
+              f"v_event_density ({len(dens)} rows) identical to the snapshot "
+              f"taken at {snap['base_sha'][:7]}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_deltazc_review_population_counts_only_counted_waves():
+    """DeltaZC: the review sample draws only waves density counts."""
+    print("\nDeltaZC: review population leaves out waves inside an SO:")
+    from turtlewave_hdEEG import review_sampling
+
+    fs = 128.0
+    tmp = tempfile.mkdtemp(prefix='tw_dzpop_')
+    try:
+        x = _dz_so_and_delta(fs, 180.0)
+        dataset, annot = _dz_edf(tmp, {'Cz': x}, fs, ('NREM2', 'NREM3') * 3)
+        out = os.path.join(tmp, 'w')
+        for meth in ('Staresina2015', 'DeltaZC-F10'):
+            _dz_run(dataset, annot, out, method=meth)
+        db = os.path.join(out, 'neural_events.db')
+        conn = sqlite3.connect(db)
+        flagged = {r[0] for r in conn.execute(
+            "SELECT uuid FROM events WHERE so_overlap = 1")}
+        so_scope = {'event_type': 'slow_wave', 'method': 'Staresina2015',
+                    'freq_lower': 0.5, 'freq_upper': 1.25,
+                    'stage': 'NREM2NREM3'}
+        dz_scope = {'event_type': 'slow_wave', 'method': 'DeltaZC-F10',
+                    'freq_lower': 1.25, 'freq_upper': 4.5,
+                    'stage': 'NREM2NREM3'}
+        so_before = review_sampling._population(conn, so_scope)
+        dz = review_sampling._population(conn, dz_scope)
+        n_dz = conn.execute("SELECT COUNT(*) FROM events WHERE method = "
+                            "'DeltaZC-F10'").fetchone()[0]
+        assert flagged, "fixture has no flagged delta wave"
+        drawn = {e['uuid'] for e in dz['events']}
+        assert not drawn & flagged, len(drawn & flagged)
+        assert dz['out_of_scope'].get('inside_slow_oscillation') == \
+            len(flagged), dz['out_of_scope']
+        assert dz['n_population'] == n_dz
+        assert len(drawn) + sum(dz['out_of_scope'].values()) == n_dz
+        sample = review_sampling.select_sample(
+            [(e['uuid'], e['region'], e['stage'], e['flagged'])
+             for e in dz['events']], seed=1, total=40, n_shared=10,
+            flag_available=dz['flag_available'])
+        picked = {r['uuid'] if isinstance(r, dict) else r[0] for r in sample}
+        assert picked and not picked & flagged
+
+        # Staresina2015 draws exactly as before: identical to a population
+        # read from a copy of the database without the so_overlap column.
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(events)")
+                if r[1] != 'so_overlap']
+        conn.close()
+        legacy = os.path.join(tmp, 'legacy.db')
+        shutil.copy(db, legacy)
+        lc = sqlite3.connect(legacy)
+        for v in [r[0] for r in lc.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'view'")]:
+            lc.execute(f"DROP VIEW {v}")
+        lc.execute(f"CREATE TABLE ev2 AS SELECT {', '.join(cols)} FROM events")
+        lc.execute("DROP TABLE events")
+        lc.execute("ALTER TABLE ev2 RENAME TO events")
+        lc.commit()
+        so_legacy = review_sampling._population(lc, so_scope)
+        dz_legacy = review_sampling._population(lc, dz_scope)
+        lc.close()
+        key = lambda pop: [(e['uuid'], e['flagged'], e['region'], e['stage'])
+                           for e in pop['events']]
+        assert key(so_before) == key(so_legacy)
+        assert so_before['n_population'] == so_legacy['n_population']
+        assert so_before['out_of_scope'] == so_legacy['out_of_scope']
+        assert 'inside_slow_oscillation' not in so_before['out_of_scope']
+        assert len(dz_legacy['events']) == len(drawn) + len(flagged)
+        print(f"[ok] DeltaZC scope: {len(drawn)} drawable waves, "
+              f"{len(flagged)} inside a slow oscillation left out and "
+              f"reported; Staresina2015 population ({len(so_before['events'])}"
+              f" events) unchanged; a database without so_overlap still "
+              f"draws")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_deltazc_review_sampling_flag():
+    """DeltaZC check 24: NULL amp_ratio does not flag a DeltaZC event."""
+    print("\nDeltaZC check 24: review-sampling flag:")
+    from turtlewave_hdEEG import review_sampling
+
+    tmp = tempfile.mkdtemp(prefix='tw_dz24_')
+    try:
+        dataset, annot = _synthetic_recording(
+            tmp, ('NREM2', 'NREM2', 'NREM3', 'NREM3'))
+        out = os.path.join(tmp, 'w')
+        for meth in ('DeltaZC-P75', 'Staresina2015'):
+            _dz_run(dataset, annot, out, method=meth)
+        db = os.path.join(out, 'neural_events.db')
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE events SET amp_ratio = NULL, near_splice = 0, "
+                     "in_band = 1")
+        conn.commit()
+        res = {}
+        for meth, band in (('DeltaZC-P75', (1.25, 4.5)),
+                           ('Staresina2015', (0.5, 1.25))):
+            sc = {'event_type': 'slow_wave', 'method': meth,
+                  'freq_lower': band[0], 'freq_upper': band[1],
+                  'stage': 'NREM2NREM3'}
+            pop = review_sampling._population(conn, sc)
+            res[meth] = [e['flagged'] for e in pop['events']]
+        conn.close()
+        assert res['DeltaZC-P75'] and not any(res['DeltaZC-P75']), res
+        assert res['Staresina2015'] and all(res['Staresina2015'])
+        print(f"[ok] {len(res['DeltaZC-P75'])} DeltaZC events with NULL "
+              f"amp_ratio, near_splice 0, in_band 1 are not flagged; the "
+              f"same values still flag Staresina2015 events")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+
 if __name__ == "__main__":
     print("TESTING TURTLEWAVE-HDEEG PACKAGE UPDATES")
     print("=======================================")
@@ -5836,6 +7260,31 @@ if __name__ == "__main__":
     test_kcomplex_default_criteria_follow_the_method()
     test_detrend_removes_a_linear_ramp()
     test_annotation_hash_flags_a_rescored_xml()
+    # DeltaZC delta-wave detector, Method Spec 3.1 acceptance checks 1-24.
+    test_deltazc_sines_and_percentile_share()
+    test_deltazc_percentile_after_removal()
+    test_deltazc_boundary_step()
+    test_deltazc_cut_position_is_exact()
+    test_deltazc_artefact_edge_is_audited_not_removed()
+    test_deltazc_flag_and_density()
+    test_deltazc_existing_methods_unchanged()
+    test_deltazc_legacy_slow_wave_output_is_unchanged()
+    test_deltazc_identity_and_resume()
+    test_deltazc_polarity()
+    test_deltazc_construction_and_refusals()
+    test_deltazc_reference_equals_staresina()
+    test_deltazc_missing_reference()
+    test_deltazc_flag_round_trip_and_token_naming()
+    test_deltazc_one_method_per_run()
+    test_deltazc_run_scope_refusals_and_provenance()
+    test_deltazc_continuous_read_and_denominator()
+    test_deltazc_span_read_matches_full_read()
+    test_deltazc_coupling_and_warning()
+    test_deltazc_minimum_candidates()
+    test_deltazc_sample_convention()
+    test_deltazc_migration_of_a_prechange_database()
+    test_deltazc_review_sampling_flag()
+    test_deltazc_review_population_counts_only_counted_waves()
 
     print("\nAll tests completed!")
 

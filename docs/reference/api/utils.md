@@ -48,6 +48,20 @@ slow-wave detection band a method uses when you pass none: Ngo2015
 `DEFAULT_MASSIMINI_SW_BAND` (0.1, 4) Hz. `PUBLISHED_BAND_SW_METHODS` lists the
 two methods whose band is a published low-pass. See
 [Choosing the detection band](../../how-to/detect-slow-waves.md#choosing-the-detection-band).
+For these two methods the upper bound of `frequency` replaces the published
+low-pass and the lower bound is not applied; the duration gate stays at the
+published value. A Staresina2015 run given 1 to 4.5 Hz still finds 0.8 to 2 s
+waves, not delta waves, and is not a standard run.
+
+`deltazc_token`, `parse_deltazc_token`, `canonical_deltazc_token`, `is_deltazc`,
+`event_kind`, `fixed_sw_band`, `fixed_sw_duration` and `deltazc_density_note`
+belong to the `DeltaZC` delta-wave method, together with the constants
+`DELTAZC_METHOD`, `DELTAZC_BAND`, `DELTAZC_DURATION`, `DELTAZC_FILTER_ORDER`,
+`DELTAZC_FILTER_DESCRIPTION`, `DELTAZC_MIN_CANDIDATES`, `DELTAZC_DEFAULT_RULE`,
+`DELTAZC_P_RULE_WARNING` and `MAD_SCALE`. `fixed_sw_band` and `fixed_sw_duration`
+are the counterpart of `published_sw_band` and `published_sw_duration` for a
+method that is adapted rather than published. See the
+[DeltaZC reference](deltazc.md).
 
 ::: turtlewave_hdEEG.utils
     options:

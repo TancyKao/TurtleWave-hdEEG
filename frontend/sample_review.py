@@ -64,7 +64,33 @@ CSV_COLUMNS = ('subject', 'event_type', 'method', 'freq_lower', 'freq_upper',
                'pool_estimate', 'poolable', 'turtlewave_version')
 
 EVENT_PLURAL = {'spindle': 'spindles', 'slow_wave': 'slow waves',
-                'k_complex': 'K-complexes'}
+                'delta_wave': 'delta waves', 'k_complex': 'K-complexes'}
+
+#: Draw dialog note of a delta-wave scope: only counted waves are sampled.
+DELTA_DRAW_NOTE = ('Drawn from counted delta waves only; waves inside slow '
+                   'oscillations are not sampled.')
+
+
+def scope_kind(scope):
+    """The kind of a sample scope or design (``delta_wave`` for a DeltaZC
+    method, else its event type), through the library's ``event_kind``."""
+    if not scope:
+        return None
+    et, m = scope.get('event_type'), scope.get('method')
+    try:
+        from turtlewave_hdEEG.utils import event_kind
+    except ImportError:
+        return et
+    return event_kind(et, m)
+
+
+def scope_words(scope):
+    """``delta waves · DeltaZC-P75 1.25–4.5 Hz`` of a sample scope."""
+    k = scope_kind(scope)
+    ev = EVENT_PLURAL.get(k, k)
+    return (f"{ev} · {scope.get('method')} "
+            f"{float(scope.get('freq_lower')):g}–"
+            f"{float(scope.get('freq_upper')):g} Hz")
 
 
 def _rs():
@@ -407,7 +433,8 @@ def precision_tip(name):
 
 def report_title(design, reviewer):
     """``Spindles · Moelle2011 11–16 Hz · reviewer TK``."""
-    ev = EVENT_PLURAL.get(design.get('event_type'), design.get('event_type'))
+    kind = scope_kind(design)
+    ev = EVENT_PLURAL.get(kind, kind)
     ev = str(ev)[:1].upper() + str(ev)[1:]
     return (f"{ev} · {design.get('method')} "
             f"{float(design.get('freq_lower')):g}–"

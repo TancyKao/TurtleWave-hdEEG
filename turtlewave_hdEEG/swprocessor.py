@@ -8,10 +8,22 @@ from wonambi.attr import Annotations
 from turtlewave_hdEEG.extensions import ImprovedDetectSlowWave as DetectSlowWave
 from turtlewave_hdEEG import dbwrite
 from turtlewave_hdEEG import event_metrics
-from turtlewave_hdEEG.extensions import detection_threshold_values
+from turtlewave_hdEEG.extensions import (detection_threshold_values,
+                                         detect_deltazc, so_overlap_flags,
+                                         deltazc_part_bounds,
+                                         deltazc_read_spans,
+                                         deltazc_span_parts,
+                                         DELTAZC_READ_MARGIN_S)
 from turtlewave_hdEEG.utils import (derive_subject, resolve_reject_types,
                                     resolve_cat, resolve_sw_frequency,
-                                    warn_interpolated_channels)
+                                    warn_interpolated_channels, is_deltazc,
+                                    canonical_deltazc_token,
+                                    check_deltazc_arguments,
+                                    parse_deltazc_token, deltazc_density_note,
+                                    event_kind, DELTAZC_BAND,
+                                    DELTAZC_DURATION,
+                                    DELTAZC_FILTER_DESCRIPTION,
+                                    DELTAZC_MIN_CANDIDATES, MAD_SCALE)
 from turtlewave_hdEEG.eventprocessor import (_build_epoch_lookup,
                                              _json_event_stages,
                                              assert_scoring_covers_stages)
@@ -152,6 +164,328 @@ class ParalSWA:
 
 
 
+    # ------------------------------------------------------------------
+    # DeltaZC (docs/explanation/delta-wave-events.md)
+    # ------------------------------------------------------------------
+
+    #: Seconds read per chunk by :meth:`_read_continuous_channel`.
+    CONTINUOUS_CHUNK_S = 60.0
+
+    @staticmethod
+    def _deltazc_params(token, cut_source, provenance_note=None):
+        """The ``params_json['deltazc']`` block of a DeltaZC run.
+
+        Parameters
+        ----------
+        token : str
+            Canonical DeltaZC token.
+        cut_source : str or None
+            Where the EEGLAB ``boundary`` events came from (see
+            :meth:`_deltazc_cut_samples`).
+        provenance_note : str or None, optional
+            For the F rule, where the fixed microvolt value came from.
+
+        Returns
+        -------
+        dict
+            Rule, value, filter call, duration gate, minimum candidates, the
+            SO-reference construction, the boundary source and, for the F
+            rule, ``provenance_note`` (the caller's text, or a statement that
+            none was given).
+        """
+        rule, value = parse_deltazc_token(token)
+        if rule == 'F':
+            note = (str(provenance_note) if provenance_note else
+                    'none given: the fixed value was supplied by the caller '
+                    'with no recorded derivation')
+        else:
+            note = str(provenance_note) if provenance_note else None
+        return {
+            'provenance_note': note,
+            'token': token, 'rule': rule, 'value': float(value),
+            'mad_scale': MAD_SCALE if rule == 'M' else None,
+            'filter': DELTAZC_FILTER_DESCRIPTION,
+            'band_hz': list(DELTAZC_BAND),
+            'duration_gate_s': list(DELTAZC_DURATION),
+            'duration_gate_inclusive': True,
+            'min_candidates_p_m': DELTAZC_MIN_CANDIDATES,
+            'filtering': 'analysed runs read with a margin on each side, '
+                         'merged where they touch, split at boundary events, '
+                         'each part filtered on its own before the analysed '
+                         'pieces are selected',
+            'read_margin_s': DELTAZC_READ_MARGIN_S,
+            'read_property': 'results are a function of the analysed spans; '
+                             'equal to a whole-recording read in candidates, '
+                             'events and sample times; amplitudes and '
+                             'thresholds differ by a relative amount of '
+                             'about 1e-12 of the largest signal just outside '
+                             'the margin (about 1e-9 uV for a 1,000 uV '
+                             'artefact), not a fixed bound, so a scoring '
+                             'change far from an event can move its '
+                             'amplitude by that relative amount',
+            'so_reference': "ImprovedDetectSlowWave('Staresina2015', "
+                            "polar=<run polar>) on the run's fetched "
+                            "segments (detrended when detrend=True)",
+            'so_overlap_rule': 'trough_time within [start, end] of a '
+                               'reference SO on the same channel',
+            'boundaries_source': cut_source,
+            'artefact_guard': 'none: no extra guard around rejected time '
+                              'beyond the scored artefact and arousal '
+                              'rejection; events within 3 s of rejected '
+                              'time are marked near_splice = 1 for audit',
+        }
+
+    def _deltazc_cut_samples(self):
+        """Sample indices where a recording splice starts a new part.
+
+        The EEGLAB event list comes from ``dataset.header['event']`` when
+        present, otherwise from Wonambi's ``read_markers()``. Both are put on
+        one latency convention and converted with
+        :func:`turtlewave_hdEEG.timeline.boundaries_from_events`, so a cut
+        falls on the first sample after the splice, at
+        ``(latency - 0.5) / s_freq``, exactly where the cut time map puts it.
+
+        Returns
+        -------
+        cuts : list of int
+            First sample index of every part after a ``boundary``.
+        source : str
+            ``'header'``, ``'read_markers'``, or ``'none'`` when an EEGLAB
+            recording yields no event list (a warning is logged) and
+            ``'not_eeglab'`` for any other format with no event list.
+        """
+        from .timeline import boundaries_from_events
+
+        header = getattr(self.dataset, 'header', {}) or {}
+        s_freq = float(header['s_freq'])
+        is_eeglab = str(getattr(self.dataset, 'filename', '')).lower() \
+            .endswith('.set')
+        event_info, source = None, None
+        hdr_event = header.get('event') if isinstance(header, dict) else None
+        if isinstance(hdr_event, dict) and len(hdr_event.get('onsets', [])
+                                               or []):
+            event_info, source = hdr_event, 'header'
+        else:
+            try:
+                markers = self.dataset.read_markers() or []
+            except Exception as exc:
+                self.logger.debug(f"read_markers failed ({exc}); no "
+                                  f"boundary events read")
+                markers = []
+            if markers:
+                # Markers are at (latency - 1) / s_freq; back to latency.
+                event_info = {
+                    'onsets': [float(m['start']) * s_freq + 1.0
+                               for m in markers],
+                    'types': [m.get('name', '') for m in markers],
+                    'durations': [0.0] * len(markers)}
+                source = 'read_markers'
+        if event_info is None:
+            if is_eeglab:
+                self.logger.warning(
+                    "DeltaZC: this EEGLAB recording yields no event list, so "
+                    "no boundary (splice) events could be read; the channel "
+                    "is filtered as one continuous part. Recorded as "
+                    "boundaries_source='none'.")
+                return [], 'none'
+            return [], 'not_eeglab'
+        onsets, _ = boundaries_from_events(event_info, s_freq)
+        cuts = sorted({int(np.ceil(t * s_freq - 1e-6)) for t in onsets})
+        self.logger.info(f"DeltaZC: {len(cuts)} boundary splice(s) from "
+                         f"{source}; each part is filtered on its own")
+        return cuts, source
+
+    #: Private switch for the tests: read the whole recording instead of the
+    #: analysed spans. Not a public option.
+    _DELTAZC_FULL_READ = False
+
+    def _read_continuous_channel(self, ch, ref_chan, grp_name, spans=None):
+        """Read one channel, re-referenced, whole or over spans.
+
+        Reads in chunks of :attr:`CONTINUOUS_CHUNK_S` seconds and applies the
+        reference with the same Wonambi call ``Segments.read_data`` uses
+        (``wonambi.trans.select._create_data``: ``montage(ref_chan=...)``
+        then ``nan_to_num``), which is pointwise, so the chunked result
+        equals one whole read sample for sample.
+
+        Parameters
+        ----------
+        ch : str
+            Channel label.
+        ref_chan : list of str
+            Reference channel(s), as for the run.
+        grp_name : str or None
+            Channel group name.
+        spans : list of tuple of int or None, optional
+            Half-open sample ranges to read (:func:`deltazc_read_spans`).
+            ``None`` reads the whole recording.
+
+        Returns
+        -------
+        ndarray of float32
+            ``(n_samples,)``, sample ``i`` at ``i / s_freq`` seconds; zero
+            outside ``spans`` (those samples are never filtered or used).
+        """
+        from wonambi.trans.select import _create_data
+
+        ref = list(ref_chan or [])
+        n = int(self.dataset.header['n_samples'])
+        s_freq = float(self.dataset.header['s_freq'])
+        step = max(1, int(self.CONTINUOUS_CHUNK_S * s_freq))
+        out = np.zeros(n, dtype=np.float32)
+        for i0, i1 in ([(0, n)] if spans is None else spans):
+            for b in range(int(i0), int(i1), step):
+                e = min(int(i1), b + step)
+                data = self.dataset.read_data(chan=[ch] + ref, begsam=b,
+                                              endsam=e)
+                one = _create_data(data, [ch], ref_chan=ref,
+                                   grp_name=grp_name)
+                out[b:e] = np.asarray(one.data[0][0], dtype=np.float32)
+        return out
+
+    def _deltazc_channel(self, ch, ref_chan, grp_name, segments, token,
+                         polar, detrend, cuts):
+        """Detect DeltaZC on one channel and flag slow-oscillation overlap.
+
+        Analysed time is the union of the samples ``fetch`` returned
+        (``segments``). The channel is read over the analysed runs
+        plus a 10 s margin on each side (:func:`deltazc_read_spans`), split
+        at ``cuts`` and filtered part by part before that mask is applied.
+        Results are therefore a function of the analysed spans: they equal a
+        whole-recording read in candidates, events and sample times, while
+        amplitudes and thresholds differ by a relative amount of about 1e-12
+        of the largest signal just outside the margin (about 1e-9 uV for a
+        1,000 uV artefact), not by a fixed amount; a scoring change far from
+        an event can move its amplitude by the same relative amount.
+        Candidates and the per-channel threshold follow
+        :func:`~turtlewave_hdEEG.extensions.detect_deltazc`. The
+        slow-oscillation reference is the library's Staresina2015, built
+        here on the same segments; an exception in it propagates, so the
+        caller records the channel as failed and writes no events.
+
+        Parameters
+        ----------
+        ch : str
+            Channel label.
+        ref_chan : list of str
+            The run's reference.
+        grp_name : str or None
+            Channel group name.
+        segments : wonambi.trans.select.Segments
+            The run's fetched and read segments for this channel.
+        token : str
+            Canonical DeltaZC token.
+        polar : {'normal', 'opposite'}
+            The run's polarity.
+        detrend : bool
+            The run's detrend flag (applied to the reference's segments only;
+            the band-pass removes any trend from the DeltaZC signal).
+        cuts : list of int
+            Splice cut samples from :meth:`_deltazc_cut_samples`.
+
+        Returns
+        -------
+        dict
+            ``events`` (all events, each with ``so_overlap``), ``info``
+            (``n_candidates``, ``threshold_uV``, ``so_reference_n``) and
+            ``for_segment``, a callable giving the ``SlowWaves`` of the
+            events whose samples were fetched in segment ``i``;
+            ``segment_data``, the segments' data as the run uses it
+            (detrended when ``detrend``); ``detector``, the configured
+            DeltaZC detector.
+        """
+        import time as _time
+        from wonambi.graphoelement import SlowWaves
+
+        t0 = _time.perf_counter()
+        rule, value = parse_deltazc_token(token)
+        n = int(self.dataset.header['n_samples'])
+        s_freq = float(self.dataset.header['s_freq'])
+
+        # Analysed time (R4) and, per sample, the segment it was fetched in,
+        # so each event is handed to the segment that actually holds its
+        # samples (not to the first segment whose time range covers it).
+        analysed = np.zeros(n, dtype=bool)
+        seg_of = np.full(n, -1, dtype=np.int32)
+        for i, seg in enumerate(segments):
+            t = np.hstack(seg['data'].axis['time'])
+            idx = np.rint(t * s_freq).astype(np.int64)
+            idx = idx[(idx >= 0) & (idx < n)]
+            analysed[idx] = True
+            seg_of[idx] = i
+
+        # R2: read and filter only the analysed runs plus a 10 s margin on
+        # each side, merged and cut at splices (see deltazc_read_spans for
+        # what this means for reproducibility).
+        if self._DELTAZC_FULL_READ:
+            x = self._read_continuous_channel(ch, ref_chan, grp_name)
+            parts = deltazc_part_bounds(n, s_freq, None, cuts)
+        else:
+            spans = deltazc_read_spans(analysed, s_freq,
+                                       DELTAZC_READ_MARGIN_S)
+            x = self._read_continuous_channel(ch, ref_chan, grp_name, spans)
+            parts = deltazc_span_parts(spans, cuts)
+        events, info = detect_deltazc(
+            x, s_freq, analysed=analysed, part_bounds=parts, rule=rule,
+            value=value, invert=(polar == 'opposite'))
+        del x
+
+        # R9: the slow-oscillation reference, exactly as a standalone
+        # Staresina2015 run of the same scope would detect it.
+        # The detrended segments are kept: the processor's per-segment loop
+        # re-measures DeltaZC events on them instead of detrending again.
+        so_events = []
+        seg_data = []
+        for i, seg in enumerate(segments):
+            data = seg['data']
+            if detrend:
+                try:
+                    data = detrend_segment(data)
+                except Exception as e:
+                    self.logger.error(f"Error detrending data: {e}")
+            seg_data.append(data)
+            ref_det = DetectSlowWave('Staresina2015', polar=polar)
+            so_events.extend(ref_det(data).events)
+        flags = so_overlap_flags([ev['trough_time'] for ev in events],
+                                 so_events)
+        for ev, flag in zip(events, flags):
+            ev['so_overlap'] = int(flag)
+        info['so_reference_n'] = len(so_events)
+
+        n_cand = info['n_candidates']
+        if rule in ('P', 'M') and n_cand < DELTAZC_MIN_CANDIDATES:
+            self.logger.warning(
+                f"DeltaZC {token}: channel {ch} has {n_cand} candidate "
+                f"wave(s), fewer than {DELTAZC_MIN_CANDIDATES}; no "
+                f"threshold and no events (the channel counts as processed)")
+        n_flag = int(flags.sum()) if len(flags) else 0
+        self.logger.info(
+            f"DeltaZC {token} on {ch}: {len(events)} of {n_cand} candidate "
+            f"waves kept (threshold {info['threshold_uV']:.2f} uV), "
+            f"{n_flag} inside one of {len(so_events)} slow oscillations "
+            f"(so_overlap=1), {len(parts)} part(s), "
+            f"{_time.perf_counter() - t0:.1f} s")
+
+        by_seg = [[] for _ in segments]
+        for ev in events:
+            # Every sample of an event is analysed time (R5), so its start
+            # sample has a segment.
+            by_seg[int(seg_of[int(round(ev['start'] * s_freq))])].append(ev)
+        det_values = {'threshold_uV': info['threshold_uV'],
+                      'n_candidates': info['n_candidates'],
+                      'so_reference_n': info['so_reference_n']}
+
+        def for_segment(i):
+            out = SlowWaves()
+            out.chan_name = [ch]
+            out.events = [dict(ev, chan=ch) for ev in by_seg[i]]
+            out.det_values = [dict(det_values)]
+            return out
+
+        return {'events': events, 'info': info, 'for_segment': for_segment,
+                'segment_data': seg_data,
+                'detector': DetectSlowWave(token, polar=polar)}
+
     def detect_slow_waves(self, method='Massimini2004', chan=None, ref_chan=[], grp_name='eeg',
                      frequency=None, trough_duration=None,
                      neg_peak_thresh=None,
@@ -170,14 +504,31 @@ class ParalSWA:
                      resume=False,
                      run_params=None, replace_channels=None,
                      event_type='slow_wave', citation=None, n_fft_sec=4,
-                     compute_figures=True):
+                     compute_figures=True, provenance_note=None):
         """
         Detect slow waves in the dataset while considering artifacts and arousals.
         
         Parameters
         ----------
         method : str or list
-            Detection method(s) to use ('Massimini2004', 'AASM/Massimini2004', 'Ngo2015', 'Staresina2015')
+            Detection method(s) to use ('Massimini2004', 'AASM/Massimini2004',
+            'Ngo2015', 'Staresina2015'), or one DeltaZC delta-wave token
+            (``'DeltaZC-P75'``, ``'DeltaZC-F24.5'``, ``'DeltaZC-M3'``; the
+            bare ``'DeltaZC'`` means ``'DeltaZC-P75'``; build tokens with
+            :func:`turtlewave_hdEEG.utils.deltazc_token`). The token carries
+            the amplitude rule and is stored as ``events.method``. A DeltaZC
+            run takes exactly one method, its band is fixed at 1.25-4.5 Hz,
+            and ``trough_duration``, ``neg_peak_thresh``, ``p2p_thresh``,
+            ``min_dur``, ``max_dur``, ``peak_thresh_sigma`` and
+            ``ptp_thresh_sigma`` must be None, ``cat`` must be
+            ``(1, 1, 1, 0)`` (one fetched segment per channel) and
+            ``event_type`` must be ``'slow_wave'``; anything else raises
+            ``ValueError`` before anything is written. DeltaZC filters each
+            channel's signal before the analysed pieces are selected, and
+            flags every event whose trough lies inside a Staresina2015 slow
+            oscillation found on the same fetched data (``so_overlap = 1``;
+            left out of density). See the documentation page "Delta wave events" (``docs/explanation/delta-wave-events.md``) and the reference page
+            ``docs/reference/api/deltazc.md``.
         chan : list or str
             Channels to analyze
         ref_chan : list or str
@@ -320,6 +671,11 @@ class ParalSWA:
             method when None.
         n_fft_sec : int, keyword-only, default 4
             FFT window (seconds) for the batched spectral re-measurement.
+        provenance_note : str or None, keyword-only, default None
+            DeltaZC only: where a fixed-rule (``DeltaZC-F<uV>``) value came
+            from, e.g. the cohort and night list it was derived on. Stored as
+            ``params_json['deltazc']['provenance_note']``; an F run
+            without one records that none was given.
         compute_figures : bool, keyword-only, default True
             Compute the per-event review figures
             (:mod:`turtlewave_hdEEG.event_metrics`: background amplitude
@@ -381,7 +737,39 @@ class ParalSWA:
         # Make sure method is a list
         if isinstance(method, str):
             method = [method]
-        
+
+        # DeltaZC (Method Spec 3.1, R13-R14): one canonical token per run and
+        # no criterion other than the amplitude rule the token carries.
+        dz_token = None
+        if any(is_deltazc(m) for m in method):
+            if len(method) != 1:
+                raise ValueError(
+                    f"A DeltaZC token must be the only method of its run; "
+                    f"got {list(method)}. Run DeltaZC and other slow-wave "
+                    f"methods separately.")
+            dz_token = canonical_deltazc_token(method[0])
+            method = [dz_token]
+            check_deltazc_arguments(
+                frequency, trough_duration=trough_duration,
+                neg_peak_thresh=neg_peak_thresh, p2p_thresh=p2p_thresh,
+                min_dur=min_dur, max_dur=max_dur,
+                peak_thresh_sigma=peak_thresh_sigma,
+                ptp_thresh_sigma=ptp_thresh_sigma)
+            # One fetched segment per channel, so every event has exactly one
+            # segment for its re-measurement window and its figures track.
+            # Other cat values split stages/cycles into segments whose time
+            # spans overlap, which is not supported for DeltaZC.
+            if tuple(cat) != (1, 1, 1, 0):
+                raise ValueError(
+                    f"DeltaZC runs only with cat=(1, 1, 1, 0); got cat="
+                    f"{tuple(cat)}. The stage split is kept per event in "
+                    f"events.epoch_stage.")
+            if event_type != 'slow_wave':
+                raise ValueError(
+                    f"DeltaZC events are stored with event_type "
+                    f"'slow_wave'; got event_type={event_type!r}.")
+            frequency = DELTAZC_BAND
+
         # Make sure chan is a list
         if isinstance(chan, str):
             chan = [chan]
@@ -506,6 +894,11 @@ class ParalSWA:
         self.last_review_carryover = {'carried': 0, 'unmatched': 0,
                                       'near_miss': 0,
                                       'failed_channels': []}
+        # DeltaZC splice points (R2): read once per run, used on every
+        # channel. The source is recorded in params_json.
+        dz_cuts, dz_cut_source = [], None
+        if dz_token:
+            dz_cuts, dz_cut_source = self._deltazc_cut_samples()
         if write_db:
             # Resolve first: an unresolvable target raises here, BEFORE the
             # connection is opened and before any channel is detected, instead
@@ -553,9 +946,13 @@ class ParalSWA:
                     'n_fft_sec': n_fft_sec,
                     'interpolated_channels': list(interp_selected),
                     'event_figures': (event_metrics.figure_config(
+                        'delta_wave' if dz_token else
                         event_metrics.figure_family(event_type))
                         if compute_figures else None),
                 }
+                if dz_token:
+                    params_dict['deltazc'] = self._deltazc_params(
+                        dz_token, dz_cut_source, provenance_note)
                 if run_params:
                     params_dict.update(run_params)
                 run_citation = citation or dbwrite.method_citation(method_db)
@@ -737,7 +1134,18 @@ class ParalSWA:
                     ## Loop through methods
                     for m, meth in enumerate(method):
                         self.logger.info(f"Applying method: {meth}")
-                            
+
+                        # DeltaZC detects once per channel on the continuous
+                        # signal (R1-R6) and builds its slow-oscillation
+                        # reference on these same segments (R9); its events
+                        # are then handed out segment by segment below, so
+                        # everything after detection is the shared path.
+                        dz_run = None
+                        if is_deltazc(meth):
+                            dz_run = self._deltazc_channel(
+                                ch, ref_chan, grp_name, segments, meth, polar,
+                                detrend, dz_cuts)
+
                         for i, seg in enumerate(segments):
                             self.logger.info(f'Detecting events, segment {i + 1} of {len(segments)}')
                             # Create a copy of the segment for processing
@@ -758,7 +1166,12 @@ class ParalSWA:
                             # Locked down by test_slow_wave_polarity in
                             # tests/test_turtlewave.py.
 
-                            if detrend:
+                            if dz_run is not None:
+                                # Already detrended (when asked) for the SO
+                                # reference; reuse it, do not detrend twice.
+                                processed_seg['data'] = \
+                                    dz_run['segment_data'][i]
+                            elif detrend:
                                 self.logger.debug(f'Applying detrend to segment {i + 1}')
                                 try:
                                     processed_seg['data'] = detrend_segment(processed_seg['data'])
@@ -777,61 +1190,68 @@ class ParalSWA:
                             # method returned zero events. See
                             # ImprovedDetectSlowWave for the two arguments'
                             # separate meanings.
-                            is_massimini = meth in ['Massimini2004',
-                                                    'AASM/Massimini2004']
-                            # None means "the method's published criteria" for
-                            # all four methods, so the caller never has to
-                            # know which threshold belongs to which method:
-                            # AASM/Massimini2004 gets -40/75, Massimini2004
-                            # gets -80/140, and Ngo2015/Staresina2015 get no
-                            # absolute amplitude floor at all, which is what
-                            # their papers specify (Ngo thresholds at 1.25x
-                            # the mean, Staresina at the 75th percentile).
-                            #
-                            # This processor used to substitute -80.0/140.0
-                            # for the two zero-crossing methods. Those reached
-                            # a post-hoc filter that compared them against
-                            # Wonambi's `ptp`, a SAMPLE-INDEX distance, so the
-                            # 140 acted as a sampling-rate-dependent floor: at
-                            # 500 Hz it rejected almost nothing, at 128 Hz it
-                            # rejected every event. Nothing is substituted now.
-                            detection = DetectSlowWave(
-                                meth,
-                                frequency=frequency,
-                                trough_duration=(trough_duration
-                                                 if is_massimini else None),
-                                neg_peak_thresh=neg_peak_thresh,
-                                p2p_thresh=p2p_thresh,
-                                # min_dur/max_dur bound the WHOLE wave for
-                                # every method, including the Massimini
-                                # family, where they used to be dropped --
-                                # leaving `duration` as the only way to
-                                # bound it and inviting the trough window to
-                                # be passed there.
-                                min_dur=min_dur,
-                                max_dur=max_dur,
-                                polar=polar,
-                            )
+                            if dz_run is not None:
+                                # Detection already ran on the continuous
+                                # signal; the detector is kept for its
+                                # attributes and threshold bookkeeping.
+                                detection = dz_run['detector']
+                                slow_waves = dz_run['for_segment'](i)
+                            else:
+                                is_massimini = meth in ['Massimini2004',
+                                                        'AASM/Massimini2004']
+                                # None means "the method's published criteria" for
+                                # all four methods, so the caller never has to
+                                # know which threshold belongs to which method:
+                                # AASM/Massimini2004 gets -40/75, Massimini2004
+                                # gets -80/140, and Ngo2015/Staresina2015 get no
+                                # absolute amplitude floor at all, which is what
+                                # their papers specify (Ngo thresholds at 1.25x
+                                # the mean, Staresina at the 75th percentile).
+                                #
+                                # This processor used to substitute -80.0/140.0
+                                # for the two zero-crossing methods. Those reached
+                                # a post-hoc filter that compared them against
+                                # Wonambi's `ptp`, a SAMPLE-INDEX distance, so the
+                                # 140 acted as a sampling-rate-dependent floor: at
+                                # 500 Hz it rejected almost nothing, at 128 Hz it
+                                # rejected every event. Nothing is substituted now.
+                                detection = DetectSlowWave(
+                                    meth,
+                                    frequency=frequency,
+                                    trough_duration=(trough_duration
+                                                     if is_massimini else None),
+                                    neg_peak_thresh=neg_peak_thresh,
+                                    p2p_thresh=p2p_thresh,
+                                    # min_dur/max_dur bound the WHOLE wave for
+                                    # every method, including the Massimini
+                                    # family, where they used to be dropped --
+                                    # leaving `duration` as the only way to
+                                    # bound it and inviting the trough window to
+                                    # be passed there.
+                                    min_dur=min_dur,
+                                    max_dur=max_dur,
+                                    polar=polar,
+                                )
 
-                            # Ngo2015's adaptive thresholds are ATTRIBUTES, not
-                            # constructor arguments: ImprovedDetectSlowWave sets
-                            # self.peak_thresh / self.ptp_thresh to 1.25 for this
-                            # method, and Wonambi's detect_Ngo2015 reads them off
-                            # the instance as opts.peak_thresh / opts.ptp_thresh.
-                            # Passing them to __init__ raised TypeError and lost
-                            # the whole channel, so an adaptive Ngo2015 run has
-                            # never worked. Override after construction instead.
-                            if (meth == 'Ngo2015' and peak_thresh_sigma is not None
-                                    and ptp_thresh_sigma is not None):
-                                detection.peak_thresh = peak_thresh_sigma
-                                detection.ptp_thresh = ptp_thresh_sigma
-                                self.logger.debug(
-                                    f"Ngo2015 adaptive thresholds: "
-                                    f"peak_thresh={peak_thresh_sigma}, "
-                                    f"ptp_thresh={ptp_thresh_sigma}")
+                                # Ngo2015's adaptive thresholds are ATTRIBUTES, not
+                                # constructor arguments: ImprovedDetectSlowWave sets
+                                # self.peak_thresh / self.ptp_thresh to 1.25 for this
+                                # method, and Wonambi's detect_Ngo2015 reads them off
+                                # the instance as opts.peak_thresh / opts.ptp_thresh.
+                                # Passing them to __init__ raised TypeError and lost
+                                # the whole channel, so an adaptive Ngo2015 run has
+                                # never worked. Override after construction instead.
+                                if (meth == 'Ngo2015' and peak_thresh_sigma is not None
+                                        and ptp_thresh_sigma is not None):
+                                    detection.peak_thresh = peak_thresh_sigma
+                                    detection.ptp_thresh = ptp_thresh_sigma
+                                    self.logger.debug(
+                                        f"Ngo2015 adaptive thresholds: "
+                                        f"peak_thresh={peak_thresh_sigma}, "
+                                        f"ptp_thresh={ptp_thresh_sigma}")
 
-                            # Run detection
-                            slow_waves = detection(processed_seg['data'])
+                                # Run detection
+                                slow_waves = detection(processed_seg['data'])
 
                             # This segment's criteria and the whole-wave bound
                             # as applied, carried on each event for the
@@ -899,6 +1319,10 @@ class ParalSWA:
                                         '_seg_idx': i,
                                         '_thresholds': seg_thresholds,
                                         '_duration_bounds': seg_bounds,
+                                        # DeltaZC only (R10: never NULL for
+                                        # DeltaZC); None for every other
+                                        # method.
+                                        'so_overlap': sw.get('so_overlap'),
                                     }
                                     ev.update(morph)
                                     channel_db_events.append(ev)
@@ -933,7 +1357,12 @@ class ParalSWA:
                                     sw_data['epoch_stage'] = _stage_at(
                                         sw_data['start_time'])
                                     sw_data['freq_range'] = frequency
-                                    
+                                    if sw.get('so_overlap') is not None:
+                                        sw_data['so_overlap'] = int(
+                                            sw['so_overlap'])
+                                        sw_data['zero_time'] = float(
+                                            sw.get('zero_time', 0))
+
                                     channel_json_slow_waves.append(sw_data)
                                     
                     all_slow_waves.extend(channel_slow_waves)
@@ -1105,6 +1534,11 @@ class ParalSWA:
 
         Notes
         -----
+        DeltaZC events carry their slow-oscillation flag as a last
+        ``so_overlap`` column (0/1). The column is written only when some
+        exported event has the flag, so every other method's CSV keeps its
+        historical columns.
+
         Three outcomes look similar but mean different things and are kept
         distinct on purpose.
 
@@ -1349,7 +1783,9 @@ class ParalSWA:
                             'stage': waves[i].get('stage'),
                             'cycle': None,
                             'chan': chan,
-                            'uuid': waves[i].get('uuid', str(i))
+                            'uuid': waves[i].get('uuid', str(i)),
+                            # DeltaZC flag (R11); None for other methods.
+                            'so_overlap': waves[i].get('so_overlap'),
                         }
                         all_segments.append(seg)
 
@@ -1391,6 +1827,12 @@ class ParalSWA:
             for i, segment in enumerate(all_segments):
                 if 'uuid' in segment:
                     uuid_dict[i] = segment['uuid']
+            # DeltaZC's so_overlap flag travels as a column (R11). Added only
+            # when some exported event carries it, so the CSV of every other
+            # method keeps exactly its historical columns.
+            so_dict = {i: seg.get('so_overlap')
+                       for i, seg in enumerate(all_segments)}
+            has_so = any(v is not None for v in so_dict.values())
 
             # Process CSV
             self.logger.debug("Processing CSV to remove summary rows and add HH:MM:SS format")
@@ -1428,6 +1870,8 @@ class ParalSWA:
                 header_row.insert(start_time_index + 1, 'Start time (HH:MM:SS)')
                 if 'UUID' not in header_row:
                     header_row.append('UUID')
+                if has_so:
+                    header_row.append('so_overlap')
                 filtered_rows.append(header_row)
 
                 # Add data rows
@@ -1472,6 +1916,9 @@ class ParalSWA:
                         new_row.append(uuid_dict[segment_index])
                     else:
                         new_row.append('')
+                    if has_so:
+                        flag = so_dict.get(segment_index)
+                        new_row.append('' if flag is None else int(flag))
                     
                     filtered_rows.append(new_row)
                 
@@ -1496,6 +1943,12 @@ class ParalSWA:
                                         reject_types=None):
         """
         Export slow wave statistics to CSV with both whole night and stage-specific densities.
+
+        DeltaZC waves flagged inside a slow oscillation (``so_overlap = 1``)
+        are not counted. When a P-rule DeltaZC token is exported, the
+        whole-night summary block gains a ``Note`` row stating that its counts
+        are a fixed share of candidate waves and not comparable between
+        subjects or groups.
 
         .. deprecated:: 4.2.0
             Use :func:`turtlewave_hdEEG.density.event_density` instead, which
@@ -1588,7 +2041,25 @@ class ParalSWA:
                     all_slow_waves.extend(waves if isinstance(waves, list) else [])
             except Exception as e:
                 self.logger.error(f"Error loading {file}: {e}")
-        
+
+        # DeltaZC (R11): waves flagged inside a slow oscillation stay in the
+        # JSON for audit but are not counted. Only DeltaZC events carry the
+        # key, so every other method's density is unchanged.
+        n_flagged = sum(1 for sw in all_slow_waves if isinstance(sw, dict)
+                        and int(sw.get('so_overlap') or 0) == 1)
+        if n_flagged:
+            all_slow_waves = [sw for sw in all_slow_waves
+                              if not (isinstance(sw, dict)
+                                      and int(sw.get('so_overlap') or 0) == 1)]
+            self.logger.info(
+                f"Density leaves out {n_flagged} DeltaZC wave(s) whose trough "
+                f"lies inside a slow oscillation (so_overlap = 1).")
+        notes = sorted({deltazc_density_note(sw.get('method'))
+                        for sw in all_slow_waves if isinstance(sw, dict)}
+                       - {None})
+        for note in notes:
+            self.logger.warning(note)
+
         # Get stage durations
         epoch_duration_sec = 30
         stage_counts = defaultdict(int)
@@ -1788,6 +2259,11 @@ class ParalSWA:
                              'artefact-free minutes summed over detected stages (Wake excluded unless detected)'])
             writer.writerow(['Reject types subtracted',
                              ', '.join(reject_types) if reject_types else 'none'])
+            # DeltaZC P-rule caveat (Method Spec 3.1, section 2), as one more
+            # key/value row of this summary block. Written only when such a
+            # method is in the export, so every other file is unchanged.
+            for note in notes:
+                writer.writerow(['Note', note])
             writer.writerow([])
 
             writer.writerow(['Stage Duration Summary'])
@@ -2086,6 +2562,37 @@ class ParalSWA:
 
 
 
+    def _ensure_so_overlap_column(self, conn):
+        """Add ``events.so_overlap`` for a CSV import that carries it.
+
+        The density views are re-created afterwards, so they filter flagged
+        DeltaZC waves from then on (flagged waves are not counted).
+
+        Parameters
+        ----------
+        conn : sqlite3.Connection
+            Open write connection.
+
+        Returns
+        -------
+        bool
+            True when the column was added.
+        """
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
+        if not cols or 'so_overlap' in cols:
+            return False
+        conn.execute("ALTER TABLE events ADD COLUMN so_overlap INTEGER")
+        conn.commit()
+        views = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'view'")}
+        if 'v_event_density' in views:
+            dbwrite.ensure_density_view(conn, logger=self.logger)
+        if 'v_event_density_reviewed' in views:
+            dbwrite.ensure_density_view(conn, logger=self.logger,
+                                        source='events_reviewed')
+        self.logger.info("Migrated events table: added so_overlap")
+        return True
+
     def _safe_database_operation(self, db_path, operation_func):
         """Run a database operation on a properly configured write connection.
 
@@ -2169,6 +2676,12 @@ class ParalSWA:
 
         Raises
         ------
+        ValueError
+            If the CSV holds DeltaZC events (judged on ``method`` when given,
+            else the CSV's ``Method`` column, else the filename) but has no
+            ``so_overlap`` column. Raised before anything is written: those
+            flags would otherwise be stored as NULL and the flagged waves
+            counted in density.
         RuntimeError
             If the target scope already contains direct-written rows and
             ``force`` is False.
@@ -2286,7 +2799,28 @@ class ParalSWA:
                         "added": 0, "updated": 0, "skipped": 0}
                 
             self.logger.info(f"Read {len(df)} parameter rows from CSV")
-            
+
+            # R11: a DeltaZC CSV must carry so_overlap, or its flagged waves
+            # would be written as NULL and counted. Judged on the effective
+            # method (the caller's override first, then the CSV's Method
+            # column, then the filename), before anything is written.
+            eff_methods = []
+            if method is not None:
+                eff_methods = [str(method)]
+            elif 'Method' in df.columns:
+                eff_methods = [str(m) for m in df['Method'].dropna().unique()]
+            else:
+                parts = os.path.basename(csv_file).split('_')
+                if len(parts) > 2:
+                    eff_methods = [parts[2]]
+            if (any(is_deltazc(m) for m in eff_methods)
+                    and 'so_overlap' not in df.columns):
+                raise ValueError(
+                    f"{os.path.basename(csv_file)} holds DeltaZC events but "
+                    f"no so_overlap column; importing it would store their "
+                    f"slow-oscillation flags as NULL and count flagged waves "
+                    f"in density. Re-export it with this release.")
+
 
             # Capture caller overrides (rebound inside process_csv_data).
             event_type_override = event_type
@@ -2298,6 +2832,8 @@ class ParalSWA:
                 # Auto-upgrade an existing DB (initialize_sqlite_database is only
                 # called when the file is absent, so migrate here for old DBs).
                 self._ensure_event_param_columns(conn)
+                if 'so_overlap' in df.columns:
+                    self._ensure_so_overlap_column(conn)
 
                 # Determine event type. Caller override wins.
                 if event_type_override is not None:
@@ -2343,7 +2879,8 @@ class ParalSWA:
                     'Peak power frequency (Hz)': 'peak_power_freq',
                     'Energy (uV^2s)': 'energy',
                     'Peak energy frequency (Hz)': 'peak_energy_freq',
-                    'UUID': 'uuid'
+                    'UUID': 'uuid',
+                    'so_overlap': 'so_overlap',
                 }
                 
                 # Create a list of columns that exist in the dataframe

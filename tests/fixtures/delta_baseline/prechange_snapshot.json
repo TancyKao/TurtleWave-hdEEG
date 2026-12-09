@@ -290,7 +290,25 @@
   }
  },
  "sw_csv_columns": [
-  "Wonambi v7.15"
+  "Segment index",
+  "Start time",
+  "Start time (HH:MM:SS)",
+  "End time",
+  "Stitches",
+  "Stage",
+  "Cycle",
+  "Event type",
+  "Channel",
+  "Duration (s)",
+  "Min. amplitude (uV)",
+  "Max. amplitude (uV)",
+  "Peak-to-peak amplitude (uV)",
+  "RMS (uV)",
+  "Power (uV^2)",
+  "Peak power frequency (Hz)",
+  "Energy (uV^2s)",
+  "Peak energy frequency (Hz)",
+  "UUID"
  ],
  "base_sha": "81de637fd3713917e513367e2a11c788fbe12464"
 }

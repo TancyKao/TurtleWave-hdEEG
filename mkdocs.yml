@@ -97,6 +97,7 @@ nav:
     - Installation: how-to/installation.md
     - Detect Spindles: how-to/detect-spindles.md
     - Detect Slow Waves: how-to/detect-slow-waves.md
+    - Detect and Review Delta Waves: how-to/detect-delta-waves.md
     - Detect K-Complexes: how-to/detect-kcomplexes.md
     - Run PAC Analysis: how-to/run-pac-analysis.md
     - Write Detection Results Directly to the Database: how-to/direct-to-database-detection.md
@@ -117,6 +118,7 @@ nav:
       - Upgrade to 4.6: how-to/upgrade-to-4.6.md
       - Upgrade to 4.6.3: how-to/upgrade-to-4.6.3.md
       - Upgrade to 4.7: how-to/upgrade-to-4.7.md
+      - Upgrade Before Writing DeltaZC Rows: how-to/upgrade-before-delta-waves.md
 
   - Reference:
     - API Reference: reference/api/index.md
@@ -127,6 +129,7 @@ nav:
     - Spindle Processor: reference/api/eventprocessor.md
     - Detector Extensions: reference/api/extensions.md
     - Slow Wave Processor: reference/api/swprocessor.md
+    - DeltaZC (Delta-Wave Events): reference/api/deltazc.md
     - K-Complex Processor: reference/api/kcomplexprocessor.md
     - Sleep Cycle Processor: reference/api/cycleprocessor.md
     - Sleep Cycle Plotting: reference/api/cycleplot.md
@@ -148,6 +151,7 @@ nav:
     - EEG Review GUI Architecture: explanation/eeg-review-gui-architecture.md
     - Cut Recordings and Time Bases: explanation/cut-recordings-and-time-bases.md
     - Event Figures and Review Sampling: explanation/event-figures-and-review-sampling.md
+    - Delta Wave Events: explanation/delta-wave-events.md
 
 extra:
   social:

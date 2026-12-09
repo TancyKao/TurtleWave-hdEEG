@@ -60,6 +60,30 @@ PAC_COLUMN_ALIASES = {
 }
 
 
+def phase_source_method_clause(sw_method=None):
+    """SQL method filter for the slow-wave phase source of a PAC run.
+
+    DeltaZC delta waves are stored with event type ``'slow_wave'`` but are
+    not slow oscillations, so a phase-source query that names no method
+    leaves every ``DeltaZC-*`` method out. A DeltaZC
+    token named explicitly is honoured.
+
+    Parameters
+    ----------
+    sw_method : str or None, optional
+        The slow-wave method the caller asked for.
+
+    Returns
+    -------
+    tuple
+        ``(sql, params)``: a ``" AND ..."`` fragment for a ``WHERE`` clause
+        on ``events`` and its parameter list.
+    """
+    if sw_method:
+        return " AND method = ?", [str(sw_method)]
+    return " AND method NOT LIKE 'DeltaZC%'", []
+
+
 class ParalPAC:
     """
     A class for parallel detection and analysis of phase-amplitude coupling (PAC)
@@ -649,10 +673,12 @@ class ParalPAC:
                             # Initialize params list
                             params = [ch]  # HERE IS MODIFY: Initialize params list with channel
 
-                            # Add method filter if specified
-                            if 'sw_method' in event_opts and event_opts['sw_method']:
-                                query += " AND method = ?"
-                                params.append(event_opts['sw_method'])
+                            # Method filter; with none, DeltaZC delta waves
+                            # are left out (phase_source_method_clause).
+                            m_sql, m_params = phase_source_method_clause(
+                                event_opts.get('sw_method'))
+                            query += m_sql
+                            params.extend(m_params)
                             # Add frequency range filter if specified
                             sw_band = self._requested_band(
                                 event_opts.get('sw_freq_range'))

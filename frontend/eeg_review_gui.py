@@ -115,6 +115,13 @@ try:
 except ImportError:  # library absent or older than the EGI 256 table
     detect_montage = region_map = None
 
+# The DeltaZC display band, read from the library (never typed here); an
+# older library has no delta waves, so the fallback is never used to draw.
+try:
+    from turtlewave_hdEEG.utils import DELTAZC_BAND
+except ImportError:
+    DELTAZC_BAND = (1.25, 4.5)
+
 logger = logging.getLogger('frontend.eeg_review_gui')
 
 
@@ -424,6 +431,63 @@ class EventDatabase:
         return _sqlite_columns(self.conn, table)
 
     # ------------------------------------------------------------------
+    # Event kinds (DeltaZC): delta waves are stored as 'slow_wave' and told
+    # apart by method through the library's event_kind. One GROUP BY per
+    # database change (PRAGMA data_version), never a per-row loop.
+    # ------------------------------------------------------------------
+    def pair_counts(self):
+        """``{(event_type, method): n}`` of ``events``, cached until another
+        connection commits."""
+        try:
+            stamp = self.conn.execute("PRAGMA data_version").fetchone()[0]
+        except sqlite3.Error:
+            stamp = None
+        cache = getattr(self, '_pair_cache', None)
+        if cache is not None and cache[0] == stamp:
+            return cache[1]
+        try:
+            rows = self.conn.execute(
+                "SELECT event_type, method, COUNT(*) FROM events "
+                "GROUP BY event_type, method").fetchall()
+        except sqlite3.Error:
+            rows = []
+        out = {(et, m): int(n) for et, m, n in rows}
+        self._pair_cache = (stamp, out)
+        return out
+
+    def kind_counts(self):
+        """``{kind: n}`` over every row (``delta_wave`` split out)."""
+        return _er.kind_counts(self.pair_counts())
+
+    def kind_methods(self, kind):
+        """Stored methods whose rows are ``kind``."""
+        return [m for m in _er.kind_methods(self.pair_counts(), kind)
+                if m is not None]
+
+    def first_kind(self, default='slow_wave'):
+        """The first kind of ``event_review.KIND_ORDER`` with rows."""
+        return _er.first_kind_with_rows(self.pair_counts(), default)
+
+    def has_kind(self, kind):
+        return bool(self.kind_counts().get(kind))
+
+    def _type_clause(self, event_type, col=''):
+        """SQL selecting one kind or a list of kinds."""
+        kinds = event_type if isinstance(event_type, (list, tuple)) \
+            else [event_type]
+        pairs = list(self.pair_counts())
+        parts, params = [], []
+        for k in kinds:
+            sql, p = _er.kind_where(pairs, k, col=col)
+            parts.append(f"({sql})")
+            params += p
+        return ' OR '.join(parts) if parts else '0', params
+
+    def so_counted_clause(self, col=''):
+        """``COALESCE(so_overlap, 0) = 0`` when the column exists."""
+        return _er.so_counted_sql(self._table_columns('events'), col=col)
+
+    # ------------------------------------------------------------------
     # QC-by-outlier-triage state (GUI-side only; the detection-output
     # `events` schema is never modified — same posture as review columns).
     # ------------------------------------------------------------------
@@ -694,8 +758,15 @@ class EventDatabase:
             where.append("reject_arousals IS NOT NULL")
         params = []
         if event_type is not None:
+            stored = _er.stored_event_type(event_type)
             where.append("event_type = ?")
-            params.append(str(event_type))
+            params.append(str(stored))
+            shared = [k for k in _er.kinds_sharing_verdicts(event_type)
+                      if k != event_type and self.has_kind(k)]
+            if not methods and (stored != event_type or shared):
+                # a kind sharing its stored type (delta waves and slow
+                # oscillations): the runs of its own methods only
+                methods = self.kind_methods(event_type) or ['']
         if methods:
             where.append("method IN (%s)" % ",".join("?" * len(methods)))
             params += [str(m) for m in methods]
@@ -763,7 +834,8 @@ class EventDatabase:
 
     def get_events(self, event_type=None, channels=None, stages=None,
                    reviewed_only=False, unreviewed_only=False, confidence_threshold=0.0,
-                   methods=None, freq_band=None, columns=None):
+                   methods=None, freq_band=None, columns=None,
+                   counted_only=False):
         """Get events with comprehensive filtering including method and freq_band.
 
         ``columns`` (list of column names) emits a lean ``SELECT col, ...``
@@ -777,6 +849,12 @@ class EventDatabase:
         ``reviewed_only`` / ``unreviewed_only`` test for any row in
         ``event_reviews`` (any reviewer). Without that table nothing is
         reviewed.
+
+        ``event_type`` is a kind: ``'delta_wave'`` selects the DeltaZC rows
+        stored as ``'slow_wave'``, and ``'slow_wave'`` then leaves them out
+        (``event_review.kind_where``). ``counted_only`` drops delta waves
+        flagged inside a slow oscillation (``so_overlap = 1``), as every
+        count and density does.
         """
         if columns:
             have = set(self._table_columns('events'))
@@ -785,15 +863,15 @@ class EventDatabase:
         query = f"SELECT {sel} FROM events WHERE 1=1"
         params = []
         
-        # Filter by event type
+        # Filter by event type (a kind: delta waves split out by method)
         if event_type:
-            if isinstance(event_type, list):
-                placeholders = ','.join(['?' for _ in event_type])
-                query += f" AND event_type IN ({placeholders})"
-                params.extend(event_type)
-            else:
-                query += " AND event_type = ?"
-                params.append(event_type)
+            sql_t, p_t = self._type_clause(event_type)
+            query += f" AND ({sql_t})"
+            params.extend(p_t)
+        if counted_only:
+            counted = self.so_counted_clause()
+            if counted:
+                query += f" AND {counted}"
         
         # Filter by channels
         if channels:
@@ -1053,12 +1131,12 @@ class EventDatabase:
         ``channels`` overlapping ``[t0, t1]``."""
         if not channels:
             return pd.DataFrame(columns=['channel', 'start_time', 'end_time'])
+        sql_t, p_t = self._type_clause(str(event_type))
         q = (f"SELECT channel, start_time, end_time FROM events "
-             f"WHERE event_type = ? AND channel IN "
+             f"WHERE ({sql_t}) AND channel IN "
              f"({','.join('?' * len(channels))}) "
              f"AND start_time < ? AND end_time > ?")
-        p = [str(event_type)] + [str(c) for c in channels] + [float(t1),
-                                                             float(t0)]
+        p = list(p_t) + [str(c) for c in channels] + [float(t1), float(t0)]
         if methods:
             q += f" AND method IN ({','.join('?' * len(methods))})"
             p += list(methods)
@@ -1102,31 +1180,30 @@ class EventDatabase:
         return stats
     
     def get_unique_methods(self, event_type=None):
-        """Get unique detection methods from database"""
-        cursor = self.conn.cursor()
+        """Get unique detection methods from database. ``event_type`` is a
+        kind or a list of kinds (``delta_wave`` lists DeltaZC methods only,
+        ``slow_wave`` leaves them out)."""
         if event_type:
-            if isinstance(event_type, list):
-                placeholders = ','.join(['?' for _ in event_type])
-                query = f"SELECT DISTINCT method FROM events WHERE event_type IN ({placeholders}) AND method IS NOT NULL ORDER BY method"
-                cursor.execute(query, event_type)
-            else:
-                cursor.execute("SELECT DISTINCT method FROM events WHERE event_type = ? AND method IS NOT NULL ORDER BY method", (event_type,))
-        else:
-            cursor.execute("SELECT DISTINCT method FROM events WHERE method IS NOT NULL ORDER BY method")
+            kinds = event_type if isinstance(event_type, (list, tuple)) \
+                else [event_type]
+            return sorted({m for k in kinds for m in self.kind_methods(k)})
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT DISTINCT method FROM events WHERE method IS "
+                       "NOT NULL ORDER BY method")
         return [row[0] for row in cursor.fetchall()]
-    
+
     def get_unique_freq_bands(self, event_type=None):
-        """Get unique frequency bands from database as (lower, upper) tuples"""
-        cursor = self.conn.cursor()
+        """Get unique frequency bands from database as (lower, upper) tuples;
+        ``event_type`` is a kind or a list of kinds."""
+        where, params = "", []
         if event_type:
-            if isinstance(event_type, list):
-                placeholders = ','.join(['?' for _ in event_type])
-                query = f"SELECT DISTINCT freq_lower, freq_upper FROM events WHERE event_type IN ({placeholders}) AND freq_lower IS NOT NULL AND freq_upper IS NOT NULL ORDER BY freq_lower, freq_upper"
-                cursor.execute(query, event_type)
-            else:
-                cursor.execute("SELECT DISTINCT freq_lower, freq_upper FROM events WHERE event_type = ? AND freq_lower IS NOT NULL AND freq_upper IS NOT NULL ORDER BY freq_lower, freq_upper", (event_type,))
-        else:
-            cursor.execute("SELECT DISTINCT freq_lower, freq_upper FROM events WHERE freq_lower IS NOT NULL AND freq_upper IS NOT NULL ORDER BY freq_lower, freq_upper")
+            sql_t, params = self._type_clause(event_type)
+            where = f"({sql_t}) AND "
+        cursor = self.conn.cursor()
+        cursor.execute(
+            f"SELECT DISTINCT freq_lower, freq_upper FROM events WHERE "
+            f"{where}freq_lower IS NOT NULL AND freq_upper IS NOT NULL "
+            f"ORDER BY freq_lower, freq_upper", params)
         return [(row[0], row[1]) for row in cursor.fetchall()]
     
     def export_reviewed_events(self, output_path):
@@ -2148,20 +2225,25 @@ def fit_checked_width(button, texts=None):
     button.setMinimumWidth(chrome + widest + 4)
 
 
-def exclude_tip(event_type=None):
+def exclude_tip(event_type=None, shared=False):
     """The Exclude channel tooltip; with an event type it ends ``Applies to
-    spindles only.`` (the exclusion is stored per event type)."""
+    spindles only.`` (the exclusion is stored per event type). For delta
+    waves, and for slow waves when ``shared`` (the database holds delta
+    waves), it says the exclusion covers both kinds."""
     if not event_type:
         return EXCLUDE_TIP
+    if str(event_type) == 'delta_wave' or (
+            shared and len(_er.kinds_sharing_verdicts(event_type)) > 1):
+        return f"{EXCLUDE_TIP} {_er.SHARED_VERDICT_NOTE}"
     events = _er.EVENT_PLURAL.get(str(event_type), str(event_type))
     return f"{EXCLUDE_TIP} Applies to {events} only."
 
 
-def set_exclude_button(button, excluded, event_type=None):
+def set_exclude_button(button, excluded, event_type=None, shared=False):
     """One Exclude channel toggle (R4.0): ``Exclude channel`` in the danger
     style for an included channel, ``Include channel`` shown checked for an
     excluded one; the tooltip names the event type it applies to."""
-    button.setToolTip(exclude_tip(event_type))
+    button.setToolTip(exclude_tip(event_type, shared))
     button.setText('Include channel' if excluded else 'Exclude channel')
     button.setChecked(bool(excluded))
     name = '' if excluded else 'danger'
@@ -2470,6 +2552,8 @@ class ChannelQCModel(QAbstractTableModel):
             key = _QC_COLS[section][0]
             tip = {'amp_z': AMP_Z_HEADER_TIP,
                    'mean_amp': MEAN_AMP_HEADER_TIP,
+                   # percentile-rule delta scope: density not comparable
+                   'density': getattr(self, 'density_tip', None) or None,
                    'flag': getattr(self, 'amp_flag_tip', None)
                    or _er.amp_flag_tooltip(3.5, 2.0)}.get(key)
             if tip:
@@ -3146,6 +3230,13 @@ class ChannelDetailDock(QWidget):
             "not counted in the denominator. Read from the detection run that "
             "produced the events in view.")
         lay.addWidget(self.mask_caption)
+        # percentile-rule delta scope: density is a fixed share (one line
+        # under the density figure; hidden otherwise)
+        self.density_note = QLabel("")
+        self.density_note.setWordWrap(True)
+        self.density_note.setStyleSheet("color:#d29922;font-size:11px;")
+        self.density_note.setVisible(False)
+        lay.addWidget(self.density_note)
 
         self.topo = pg.PlotWidget(title="Topography")
         _theme_plot(self.topo)
@@ -3356,6 +3447,11 @@ class ChannelDetailDock(QWidget):
             "color:#d29922;font-size:11px;" if assumed
             else "color:#6b7585;font-size:11px;")
 
+    def set_density_note(self, text=''):
+        """The line under the density caption (``''`` hides it)."""
+        self.density_note.setText(text or '')
+        self.density_note.setVisible(bool(text))
+
     def set_coords(self, coords):
         self._coords = coords or None
         self.update_topo(self._qc_df)
@@ -3375,17 +3471,26 @@ class ChannelDetailDock(QWidget):
         while self.topo_combo.count() > 3:
             self.topo_combo.removeItem(3)
         model = self.topo_combo.model()
+        # delta waves: no background figure by design; the item stays, disabled
+        self._na_cols = set() if _er.background_applicable(event_type) \
+            else {'med_amp_ratio'}
         for col, (_hdr, label) in CHECK_COLUMNS.items():
             if col == 'pct_low_prom' and event_type != 'spindle':
                 continue
             if col == 'med_thresh_ratio' and recorded and not ratio:
                 continue
-            text = label + ('' if recorded
-                            else ' — not recorded for this run')
+            if col in self._na_cols:
+                text = f"{label} — {_er.BG_NA_CELL}"
+            else:
+                text = label + ('' if recorded
+                                else ' — not recorded for this run')
             self.topo_combo.addItem(text, col)
             item = model.item(self.topo_combo.count() - 1)
             if item is not None:
-                item.setEnabled(bool(recorded))
+                item.setEnabled(bool(recorded) and col not in self._na_cols)
+            if col in self._na_cols:
+                self.topo_combo.setItemData(self.topo_combo.count() - 1,
+                                            _er.BG_NA_TIP, Qt.ToolTipRole)
         idx = self.topo_combo.findData(keep)
         if idx < 0 or not (model.item(idx) and model.item(idx).isEnabled()):
             idx = 0
@@ -3440,10 +3545,13 @@ class ChannelDetailDock(QWidget):
         """Disable (with tooltip) or restore the Topo combo's check items."""
         on = getattr(self, '_sample_mode', False)
         model = self.topo_combo.model()
+        na = getattr(self, '_na_cols', set())
         for i in range(3, self.topo_combo.count()):
             item = model.item(i)
             if item is None:
                 continue
+            if self.topo_combo.itemData(i) in na:
+                continue            # not applicable: stays off, keeps its tip
             item.setEnabled(bool(self._checks_recorded) and not on)
             self.topo_combo.setItemData(
                 i, SAMPLE_HIDDEN_TIP if on else None, Qt.ToolTipRole)
@@ -4055,7 +4163,8 @@ class ChannelQCWidget(QWidget):
         self.control_row = QWidget()
         bar = WrapRowLayout(self.control_row)
         self.evt_combo = QComboBox()
-        self.evt_combo.addItems(['slow_wave', 'spindle', 'k_complex', 'pac'])
+        # kinds, not stored types: delta_wave is DeltaZC's slow_wave rows
+        self.evt_combo.addItems(list(_er.KIND_ORDER))
         bar.addWidget(_row_group(QLabel("Event type"), self.evt_combo))
         self.stage_box = QWidget()
         self.stage_lay = QHBoxLayout(self.stage_box)
@@ -4087,6 +4196,17 @@ class ChannelQCWidget(QWidget):
             "font-family:'IBM Plex Mono',monospace;font-size:12px;"
             f"color:{THEME['text_2']};")
         ll.addWidget(self.counts_lbl)
+        # "Pooled over 2 delta rules (...)": All Methods over several DeltaZC
+        # rules, in the warning colour; hidden otherwise
+        self.rules_warn_lbl = QLabel("")
+        self.rules_warn_lbl.setWordWrap(True)
+        self.rules_warn_lbl.setStyleSheet(
+            f"color:{THEME['warn']};font-size:12px;")
+        self.rules_warn_lbl.setVisible(False)
+        ll.addWidget(self.rules_warn_lbl)
+        #: True while the database holds delta waves: a slow-wave exclusion
+        #: then also covers them, and the tooltip says so
+        self.shared_verdicts = False
 
         self.model = ChannelQCModel()
         self.proxy = _QCSortProxy()
@@ -4179,7 +4299,17 @@ class ChannelQCWidget(QWidget):
         self._on_sort_combo()
 
     def current_event_type(self):
+        """The kind in view (``delta_wave`` for DeltaZC rows)."""
         return self.evt_combo.currentText()
+
+    def set_scope_notes(self, rules_warning='', density_tip=''):
+        """The pooled-rules warning line and the Density header tooltip."""
+        self.rules_warn_lbl.setText(rules_warning or '')
+        self.rules_warn_lbl.setVisible(bool(rules_warning))
+        if (density_tip or None) != getattr(self.model, 'density_tip', None):
+            self.model.density_tip = density_tip or None
+            self.model.headerDataChanged.emit(Qt.Horizontal, 0,
+                                              len(_QC_COLS) - 1)
 
     # ---- stage toggle ------------------------------------------------
     def set_stages(self, stages, current=None):
@@ -4322,7 +4452,8 @@ class ChannelQCWidget(QWidget):
         for b in (self.btn_open, self.btn_exclude, self.btn_redetect):
             b.setEnabled(en)
         set_exclude_button(self.btn_exclude, en and self._verdicts.get(
-            ch, '') in EXCLUDED_VERDICTS, self.current_event_type())
+            ch, '') in EXCLUDED_VERDICTS, self.current_event_type(),
+            self.shared_verdicts)
         queued = en and ch in self._redetect_ref
         self.btn_redetect.setChecked(bool(queued))
         self.btn_redetect.setText("Remove from re-detect queue" if queued
@@ -4461,11 +4592,15 @@ class ChannelQCWidget(QWidget):
 
 
 DEFAULT_BAND = {'slow_wave': (0.5, 2.0), 'k_complex': (0.5, 1.5),
-                'spindle': (11.0, 16.0), 'pac': (0.5, 2.0)}
+                'spindle': (11.0, 16.0), 'pac': (0.5, 2.0),
+                # DeltaZC's fixed band, from the library: a delta drill is
+                # never drawn through the slow-oscillation fallback
+                'delta_wave': tuple(float(x) for x in DELTAZC_BAND)}
 
 # Fixed filtered-trace ±y-range (µV) per event_type, so the reviewer's eye
 # doesn't recalibrate on every epoch click. raw_plot stays autoscaled.
-FILT_YRANGE = {'spindle': 20, 'slow_wave': 80, 'k_complex': 100, 'pac': 80}
+FILT_YRANGE = {'spindle': 20, 'slow_wave': 80, 'k_complex': 100, 'pac': 80,
+               'delta_wave': 80}
 
 # Mode-1 (Compare methods) ribbon colour palette — cycles if >4 methods.
 METHOD_COLORS = ['#5a8fce', '#e0a334', '#69b35d', '#a371f7']
@@ -4556,7 +4691,9 @@ QC_DRILL_COLS = QC_EVENT_COLS + ['uuid', 'duration', 'run_id', 'method',
                                  'epoch_stage',
                                  # 4.6 figures behind the Epochs check filter
                                  'in_band', 'low_prominence', 'near_bound',
-                                 'amp_ratio', 'thresh_ratio']
+                                 'amp_ratio', 'thresh_ratio',
+                                 # DeltaZC: 1 = inside a slow oscillation
+                                 'so_overlap']
 
 
 def _band_for(df_slice, event_type):
@@ -4603,6 +4740,7 @@ def _bandpass(data, sfreq, lo, hi):
 # ---------------------------------------------------------------------------
 AMP_COL = {
     'slow_wave': 'peak2peak_amp',
+    'delta_wave': 'peak2peak_amp',
     'k_complex': 'peak2peak_amp',
     'spindle':   'max_amp',
     'pac':       'max_amp',
@@ -4686,6 +4824,16 @@ DECISION_COLOR = {'accept': '#69b35d', 'reject': '#c45bb0',
                   'unsure': '#e0a334'}
 
 
+def _counted_rows(df_slice):
+    """Rows that count (``so_overlap`` not 1); unchanged without the
+    column (only DeltaZC rows carry the flag)."""
+    if df_slice is None or not len(df_slice) \
+            or 'so_overlap' not in df_slice.columns:
+        return df_slice
+    so = pd.to_numeric(df_slice['so_overlap'], errors='coerce') == 1
+    return df_slice[~so.to_numpy()] if so.any() else df_slice
+
+
 def _event_frame(df_slice, amp_thr, amp_col):
     """Per-drill event frame for bands, picking and unreviewed paging.
 
@@ -4695,7 +4843,7 @@ def _event_frame(df_slice, amp_thr, amp_col):
     once per drill; ``_end`` falls back to start + duration, then start +
     0.5 s.
     """
-    cols = ['_start', '_end', '_is_out', 'uuid']
+    cols = ['_start', '_end', '_is_out', 'uuid', '_so']
     if df_slice is None or len(df_slice) == 0 \
             or 'start_time' not in df_slice.columns:
         return pd.DataFrame(columns=cols)
@@ -4714,9 +4862,13 @@ def _event_frame(df_slice, amp_thr, amp_col):
                                else str(u))
           if 'uuid' in df_slice.columns
           else pd.Series(None, index=df_slice.index, dtype=object))
+    # DeltaZC: inside a slow oscillation (so_overlap = 1); NULL = counted
+    so = (pd.to_numeric(df_slice['so_overlap'], errors='coerce') == 1
+          if 'so_overlap' in df_slice.columns
+          else pd.Series(False, index=df_slice.index))
     out = pd.DataFrame({'_start': st, '_end': en,
                         '_is_out': (amp > amp_thr).fillna(False),
-                        'uuid': uu.astype(object)})
+                        'uuid': uu.astype(object), '_so': so.astype(bool)})
     out = out.dropna(subset=['_start'])
     return out.sort_values('_start', kind='mergesort').reset_index(drop=True)
 
@@ -5206,6 +5358,9 @@ class EpochsPanel(QWidget):
         self._channel = None
         self._all_events = None
         self._df = None
+        self._df_all = None           # the drill's rows, before the hide box
+        self._drill_args = None       # set_channel arguments, for a re-view
+        self.shared_verdicts = False  # slow-wave exclusions cover delta too
         self._event_type = 'slow_wave'
         self._trec = 1.0
         self._hypno = None
@@ -5406,6 +5561,16 @@ class EpochsPanel(QWidget):
         sc_l.addWidget(self.shown_chip_x)
         self.shown_chip.setVisible(False)
         srow.addWidget(self.shown_chip)
+        # delta drills only: hide waves inside slow oscillations (off by
+        # default, kept for the session, not saved)
+        self.so_hide_chk = QCheckBox(_er.SO_HIDE_LABEL)
+        self.so_hide_chk.setFocusPolicy(Qt.NoFocus)
+        self.so_hide_chk.setToolTip(
+            "Waves whose trough lies inside a slow oscillation are shown "
+            "dashed and are not counted in density. Tick to hide them.")
+        self.so_hide_chk.setVisible(False)
+        self.so_hide_chk.toggled.connect(self._on_so_hide)
+        srow.addWidget(self.so_hide_chk)
         srow.addStretch()
         self.prev_shown_btn = QPushButton("◀ previous shown")
         self.prev_shown_btn.setToolTip(
@@ -5722,9 +5887,13 @@ class EpochsPanel(QWidget):
         self.clear_check_filter(emit=False)
         self._channel = channel
         self._all_events = all_events
-        self._df = df_slice
         if event_type:
             self._event_type = event_type
+        self._drill_args = dict(hypno=hypno, epochs=epochs)
+        self._df_all = df_slice
+        self.so_hide_chk.setVisible(self._event_type == 'delta_wave')
+        df_slice = self._view_slice(df_slice)
+        self._df = df_slice
         if trec:
             self._trec = float(trec)
         self._epochs = _as_epoch_table(epochs, hypno, self._trec)
@@ -5735,14 +5904,18 @@ class EpochsPanel(QWidget):
         if self._amp_col not in (df_slice.columns
                                   if df_slice is not None else []):
             self._amp_col = 'max_amp'
+        # The strip (events per epoch) and the outlier rule's n count only
+        # counted waves, as the title and the QC table do; a delta wave
+        # inside a slow oscillation is still drawn and marked against it.
+        counted = _counted_rows(df_slice)
         self._agg = _compute_epoch_outliers(
-            df_slice, epochs=self._epochs, amp_col=self._amp_col)
+            counted, epochs=self._epochs, amp_col=self._amp_col)
         self._n_max = int(self._agg['n_events'].max()) \
             if len(self._agg) else 1
         # cache the robust outlier threshold once per drill (median + MAD;
         # used by the trace overlay + ticker for the active epoch)
-        amp = (df_slice[self._amp_col]
-               if df_slice is not None and self._amp_col in df_slice.columns
+        amp = (counted[self._amp_col]
+               if counted is not None and self._amp_col in counted.columns
                else pd.Series(dtype=float))
         self._amp_thr, self._amp_n = _mad_threshold(amp)
         self._ev = _event_frame(df_slice, self._amp_thr, self._amp_col)
@@ -5794,16 +5967,56 @@ class EpochsPanel(QWidget):
                 pass
         self._goto_epoch(start_ep)
 
+    def _view_slice(self, df_slice):
+        """The drill's rows less waves inside a slow oscillation while
+        ``Hide waves inside slow oscillations`` is ticked (delta drills)."""
+        if df_slice is None or not len(df_slice) \
+                or not self.so_hide_chk.isChecked() \
+                or self._event_type != 'delta_wave' \
+                or 'so_overlap' not in df_slice.columns:
+            return df_slice
+        so = pd.to_numeric(df_slice['so_overlap'], errors='coerce') == 1
+        return df_slice[~so.to_numpy()]
+
+    def overlap_counts(self):
+        """``(counted, inside slow oscillations)`` of the drilled channel,
+        over all its rows whatever the hide box says."""
+        df = self._df_all
+        if df is None or not len(df):
+            return 0, 0
+        if 'so_overlap' not in df.columns:
+            return len(df), 0
+        so = int((pd.to_numeric(df['so_overlap'], errors='coerce')
+                  == 1).sum())
+        return len(df) - so, so
+
+    def _on_so_hide(self, _on=False):
+        """Hide box toggled: re-view the drill in place (same channel,
+        epoch, reviews and exclusions)."""
+        if self._channel is None or self._df_all is None:
+            return
+        t_now = self.span(self._epoch)[0]
+        args = dict(self._drill_args or {})
+        self.set_channel(self._channel, self._df_all, self._all_events,
+                         event_type=self._event_type, trec=self._trec,
+                         marked=self._marked, reviews=self._reviews, **args)
+        self._goto_epoch(self.index_at(t_now))
+
     def _set_title(self, trec):
-        """``<b>Cz</b> · spindle · n=9 · density 0.42 ev/min`` (no density
-        without a recording length)."""
-        df_slice = self._df
-        n = 0 if df_slice is None else len(df_slice)
-        dens = ''
-        if n and trec:
-            dens = f" · density {n / (trec / 60.0):.2f} ev/min"
-        self.title.setText(f"<b>{self._channel}</b> · {self._event_type} · "
-                           f"n={n}{dens}")
+        """``<b>Cz</b> · delta waves · DeltaZC-P75 · 1.25–4.5 Hz · n=412
+        counted (+37 inside slow oscillations) · density 1.23 ev/min``: the
+        kind's words, its method and band when one, counted events only (no
+        density without a recording length)."""
+        n, n_so = self.overlap_counts()
+        df = self._df_all
+        method = None
+        if df is not None and len(df) and 'method' in df.columns:
+            ms = df['method'].dropna().astype(str).unique()
+            method = ms[0] if len(ms) == 1 else None
+        band = self._band if self._band_label == 'from events' else None
+        dens = n / (trec / 60.0) if n and trec else None
+        self.title.setText(_er.drill_title(self._channel, self._event_type,
+                                           method, band, n, n_so, dens))
 
     def set_epoch_table(self, epochs, trec=None):
         """Replace the epoch table of the open drill without re-drilling: an
@@ -5827,7 +6040,8 @@ class EpochsPanel(QWidget):
         self._epochs = _as_epoch_table(epochs, None, self._trec)
         self._hypno = list(self._epochs.stages) if epochs else None
         self._agg = _compute_epoch_outliers(
-            self._df, epochs=self._epochs, amp_col=self._amp_col)
+            _counted_rows(self._df), epochs=self._epochs,
+            amp_col=self._amp_col)
         self._n_max = int(self._agg['n_events'].max()) \
             if len(self._agg) else 1
         self._set_title(self._trec if trec else None)
@@ -6143,7 +6357,7 @@ class EpochsPanel(QWidget):
         dec = self._reviews.get(uuid) if uuid is not None else None
         return dec[0] if dec else None
 
-    def _band_style(self, uuid, is_out, filtered_out=False):
+    def _band_style(self, uuid, is_out, filtered_out=False, so=False):
         """``(fill rgba, edge pen, z, glyph, glyph colour)`` of one band
         (UX spec section 3). A decision replaces the outlier style; the
         selected event's edge is replaced by a 2 px accent line on top."""
@@ -6172,6 +6386,12 @@ class EpochsPanel(QWidget):
         else:
             fill, a = rgb(c3), 30
             pen, z = pg.mkPen(None), 3
+        if so:
+            # inside a slow oscillation, not counted: dashed outline and a
+            # lighter fill (a decision's own edge is kept)
+            a = max(8, a // 2)
+            if dec is None:
+                pen = pg.mkPen(THEME['text_2'], width=1, style=Qt.DashLine)
         if filtered_out:
             a = a // 2
         if uuid is not None and uuid == self._selected_uuid:
@@ -6275,15 +6495,17 @@ class EpochsPanel(QWidget):
         if sub is None or sub.empty:
             return
         ytop = self._raw_ytop
-        for s, e, out, u in zip(sub['_start'].to_numpy(dtype=float),
-                                sub['_end'].to_numpy(dtype=float),
-                                sub['_is_out'].to_numpy(dtype=bool),
-                                sub['uuid'].tolist()):
+        so_col = (sub['_so'].to_numpy(dtype=bool) if '_so' in sub.columns
+                  else np.zeros(len(sub), dtype=bool))
+        for s, e, out, u, so in zip(sub['_start'].to_numpy(dtype=float),
+                                    sub['_end'].to_numpy(dtype=float),
+                                    sub['_is_out'].to_numpy(dtype=bool),
+                                    sub['uuid'].tolist(), so_col):
             # live sample review: an undecided sample event is a regular
             # band, with no outlier tint or label
             out = bool(out) and not self._outlier_hidden(u)
             fill, pen, z, glyph, gcol = self._band_style(
-                u, out, not self._passes_filter(u))
+                u, out, not self._passes_filter(u), so=bool(so))
             e = min(e, t1)
             for p in (self.raw_plot, self.filt_plot):
                 it = pg.LinearRegionItem(values=[s, e], brush=fill, pen=pen,
@@ -6950,7 +7172,7 @@ class EpochsPanel(QWidget):
         """Show the drilled channel as excluded (``Include channel``,
         checked) or included (``Exclude channel``)."""
         set_exclude_button(self.exclude_btn, bool(excluded),
-                           self._event_type)
+                           self._event_type, self.shared_verdicts)
 
     def _inspect_global(self):
         if self._channel is None:
@@ -6983,6 +7205,12 @@ class EpochsPanel(QWidget):
 EVT_COLOR = {
     'slow_wave': '#5fd3a4', 'spindle': '#f0b056',
     'k_complex': '#d680e0', 'pac': '#a78bfa',
+    # delta waves (DeltaZC): checked with the dataviz palette validator
+    # against the swatches above and STAGE_COLOR. Against #5fd3a4, the
+    # closest colour, it scores normal-vision deltaE 12.5 and protan/deutan
+    # 9.2; no candidate clears the 15 floor in a palette this crowded, so the
+    # row always carries its text label.
+    'delta_wave': '#9ad0ec',
 }
 STAGE_COLOR = {
     'Wake': '#5d6776', 'W': '#5d6776',
@@ -7291,7 +7519,10 @@ class FilterDock(QDockWidget):
         lay.addWidget(_h("EVENT TYPE"))
         self.evt_checks = {}
         self._count_labels = {}
-        for key, label in (('slow_wave', 'Slow wave'), ('spindle', 'Spindle'),
+        # kinds: "Delta wave" counts DeltaZC's slow_wave rows, "Slow wave"
+        # the rest (event_review.kind_counts, via the library's event_kind)
+        for key, label in (('slow_wave', 'Slow wave'),
+                           ('delta_wave', 'Delta wave'), ('spindle', 'Spindle'),
                            ('k_complex', 'K-complex'), ('pac', 'PAC')):
             row = QHBoxLayout()
             cb = QCheckBox(label)
@@ -7307,6 +7538,7 @@ class FilterDock(QDockWidget):
         # back-compat aliases used by existing apply_filters/populate code
         self.spindle_check = self.evt_checks['spindle']
         self.slowwave_check = self.evt_checks['slow_wave']
+        self.deltawave_check = self.evt_checks['delta_wave']
         self.kcomplex_check = self.evt_checks['k_complex']
         self.pac_check = self.evt_checks['pac']
 
@@ -7753,7 +7985,8 @@ class EventReviewGUI(QMainWindow):
         # has not changed the selection: their own choice is never replaced.
         self.selected_channels = []
         self._channels_user_set = False
-        self.selected_event_types = ['spindle', 'slow_wave', 'k_complex']
+        self.selected_event_types = ['spindle', 'slow_wave', 'delta_wave',
+                                     'k_complex']
         
         # Debounce timer for channel selection
         self.channel_filter_timer = QtCore.QTimer()
@@ -8004,12 +8237,14 @@ class EventReviewGUI(QMainWindow):
         # alias child widgets so existing filter/apply methods work verbatim
         self.spindle_check = fd.spindle_check
         self.slowwave_check = fd.slowwave_check
+        self.deltawave_check = fd.deltawave_check
         self.kcomplex_check = fd.kcomplex_check
         self.pac_check = fd.pac_check
         self.method_combo = fd.method_combo
         self.freq_band_combo = fd.freq_band_combo
         self.channel_list = fd.channel_list
-        for cb in (fd.spindle_check, fd.slowwave_check, fd.kcomplex_check):
+        for cb in (fd.spindle_check, fd.slowwave_check, fd.deltawave_check,
+                   fd.kcomplex_check):
             cb.stateChanged.connect(self.update_event_type_filter)
         fd.pac_check.stateChanged.connect(
             lambda *_: self.refresh_qc_dashboard())
@@ -8072,7 +8307,7 @@ class EventReviewGUI(QMainWindow):
         self.qc_widget.requestQueueAllHard.connect(self.on_qc_queue_all_hard)
         self.qc_widget.loadMontageRequested.connect(self.on_load_montage)
         self.qc_widget.evt_combo.currentTextChanged.connect(
-            lambda *_: self._refresh_all())
+            lambda *_: self._on_kind_changed())
         self.epochs_panel.excludeChannelRequested.connect(
             self._set_channel_excluded)
         self.epochs_panel.globalArtefactConfirmed.connect(self._add_global_artefact)
@@ -8548,13 +8783,16 @@ class EventReviewGUI(QMainWindow):
         evt = self.qc_widget.current_event_type()
         methods, freq_band = self._current_method_freq()
         try:
+            # counted rows only: a delta wave inside a slow oscillation is in
+            # no n, density, map or worst list (so_overlap = 1)
             df = self.db.get_events(event_type=evt, methods=methods,
-                                    freq_band=freq_band, columns=QC_EVENT_COLS)
+                                    freq_band=freq_band, columns=QC_EVENT_COLS,
+                                    counted_only=True)
         except Exception as e:
             self.status_bar.showMessage(f"QC load failed: {e}")
             return
         all_verdicts = self.db.get_channel_verdicts()   # queried once per refresh
-        verdicts = {ch: v for (ch, et), v in all_verdicts.items() if et == evt}
+        verdicts = self._verdicts_for(evt, all_verdicts)
         excluded = {str(c) for c, v in verdicts.items()
                     if v in EXCLUDED_VERDICTS}
         self._load_redetect_queue()
@@ -8582,10 +8820,14 @@ class EventReviewGUI(QMainWindow):
         qc = self._apply_population(qc, evt, methods, freq_band)
         self._qc_events_df = df
         self._qc_df = qc
+        shared = self._shared_verdicts(evt)
+        self.qc_widget.shared_verdicts = shared
+        self.epochs_panel.shared_verdicts = shared
         self.qc_widget.set_data(qc, df, verdicts, self._redetect_queue)
         self.epochs_panel.set_channel_excluded(
             str(self.epochs_panel._channel) in excluded)
         self.detail_dock_w.set_event_type(evt)
+        self._refresh_scope_notes(evt, methods)
         # Name the denominator next to the number it defines. _qc_density_minutes
         # has just resolved the set (and whether it was read or assumed), so
         # this reports what was actually used, not a second lookup that could
@@ -8612,18 +8854,75 @@ class EventReviewGUI(QMainWindow):
             f"{len(qc)} channels · {n_hard} hard · {n_soft} soft · "
             f"{len(excluded)} excluded · {evt}")
 
+    def _select_first_kind(self):
+        """Open on the first kind of ``KIND_ORDER`` with rows: the QC
+        combo, the Epochs panel and the detail dock take the same kind."""
+        if self.db is None:
+            return
+        kind = self.db.first_kind(self.qc_widget.current_event_type())
+        combo = self.qc_widget.evt_combo
+        blocked = combo.blockSignals(True)
+        try:
+            combo.setCurrentText(kind)
+        finally:
+            combo.blockSignals(blocked)
+        self.epochs_panel._event_type = kind
+        self.detail_dock_w.set_event_type(kind)
+
+    def _on_kind_changed(self):
+        """QC event combo changed: METHOD / band list the new kind's
+        methods, then every surface refreshes."""
+        self.populate_filter_options()
+        self._refresh_all()
+
+    def _scope_methods(self, evt, methods=None):
+        """Methods of kind ``evt`` in view (the Method filter, else every
+        stored method of the kind)."""
+        if self.db is None:
+            return []
+        if methods:
+            return [m for m in methods if m in set(self.db.kind_methods(evt))]
+        return self.db.kind_methods(evt)
+
+    def _refresh_scope_notes(self, evt, methods):
+        """Pooled-rules warning (QC header) and the percentile density
+        warning (Density header tooltip, line in the right dock)."""
+        in_view = self._scope_methods(evt, methods)
+        warn = _er.pooled_rules_warning(in_view, evt)
+        pct = bool(in_view) and all(_er.percentile_rule(m) for m in in_view)
+        note = _er.PERCENTILE_DENSITY_NOTE if pct else ''
+        self.qc_widget.set_scope_notes(warn, note)
+        self.detail_dock_w.set_density_note(note)
+
+    def _shared_verdicts(self, evt=None):
+        """True when an exclusion under ``evt`` also covers another kind
+        in this database (slow waves and delta waves)."""
+        if self.db is None:
+            return False
+        evt = evt or self.qc_widget.current_event_type()
+        return any(self.db.has_kind(k) for k in
+                   _er.kinds_sharing_verdicts(evt) if k != evt)
+
+    def _verdicts_for(self, evt, all_verdicts=None):
+        """``{channel: verdict}`` of kind ``evt``: keyed by its STORED event
+        type, so slow waves and delta waves share one row per channel."""
+        if all_verdicts is None:
+            all_verdicts = self.db.get_channel_verdicts() if self.db else {}
+        stored = _er.stored_event_type(evt)
+        return {ch: v for (ch, et), v in all_verdicts.items() if et == stored}
+
     def _refresh_event_counts(self):
         """Per-event-type counts for the filter-dock swatches (one GROUP BY
         round-trip instead of four COUNT queries)."""
         if self.db is None:
             return
-        counts = {et: 0 for et in ('slow_wave', 'spindle', 'k_complex', 'pac')}
+        counts = {k: 0 for k in _er.KIND_ORDER}
         try:
-            cur = self.db.conn.cursor()
-            for et, c in cur.execute(
-                    "SELECT event_type, COUNT(*) FROM events GROUP BY event_type"):
-                if et in counts:
-                    counts[et] = c
+            # one GROUP BY (event_type, method), cached per database change;
+            # the kind split is over distinct pairs, never over rows
+            for k, c in self.db.kind_counts().items():
+                if k in counts:
+                    counts[k] = c
         except Exception:
             pass
         self.filter_dock.set_event_counts(counts)
@@ -9103,7 +9402,10 @@ class EventReviewGUI(QMainWindow):
         typing = isinstance(fw, (QLineEdit, QtWidgets.QTextEdit,
                                  QtWidgets.QPlainTextEdit,
                                  QtWidgets.QAbstractSpinBox))
-        on = self.tabs.currentIndex() == 1 and not typing
+        try:
+            on = self.tabs.currentIndex() == 1 and not typing
+        except RuntimeError:
+            return      # window already destroyed (app-wide focus signal)
         for sc in getattr(self, '_review_shortcuts', []):
             sc.setEnabled(on)
         sc = getattr(self, '_help_shortcut', None)
@@ -9682,8 +9984,9 @@ class EventReviewGUI(QMainWindow):
             run_id = self._pop_view[1]['res'].get('run_id')
         if run_id is None:
             methods, band = self._current_method_freq()
-            q = "SELECT run_id FROM events WHERE event_type = ? AND run_id IS NOT NULL"
-            p = [evt]
+            sql_t, p_t = self.db._type_clause(evt)
+            q = f"SELECT run_id FROM events WHERE ({sql_t}) AND run_id IS NOT NULL"
+            p = list(p_t)
             if methods:
                 q += f" AND method IN ({','.join('?' * len(methods))})"
                 p += list(methods)
@@ -9696,13 +9999,17 @@ class EventReviewGUI(QMainWindow):
                 hit = None
             run_id = hit[0] if hit else None
         try:
-            return _sr.scope_for_run(self.db.conn, run_id, evt)
+            return _sr.scope_for_run(self.db.conn, run_id,
+                                     _er.stored_event_type(evt))
         except Exception:
             return None
 
     def _sample_scope_tag(self, scope):
         """`` · Moelle2011 9–12 Hz`` when two runs share the dashboard view."""
         view = self._pop_view[1] if self._pop_view else None
+        if scope and _sr.scope_kind(scope) != scope.get('event_type'):
+            # a kind stored under another type (delta waves): its own words
+            return f" · {_sr.scope_words(scope)}"
         if view and len(view['res'].get('runs_in_view') or []) > 1 and scope:
             return (f" · {scope['method']} {float(scope['freq_lower']):g}–"
                     f"{float(scope['freq_upper']):g} Hz")
@@ -10073,12 +10380,11 @@ class EventReviewGUI(QMainWindow):
             note = _sr.existing_sample_note(d0, counts)
         run = self._run_info(self._pop_view[1]['res'].get('run_id')) \
             if self._pop_view and self._pop_view[1] else {}
-        ev = _sr.EVENT_PLURAL.get(scope['event_type'], scope['event_type'])
-        line = (f"{ev} · {scope['method']} {float(scope['freq_lower']):g}–"
-                f"{float(scope['freq_upper']):g} Hz · "
+        line = (f"{_sr.scope_words(scope)} · "
                 f"{_er.run_label(run, run.get('run_id'))}")
         dlg = DrawSampleDialog(subject, line, None if err else preview_fn,
-                               existing_note=note, parent=self, error=err)
+                               existing_note=note, parent=self, error=err,
+                               scope_note=self._draw_scope_note(scope, prepared))
         self._draw_dialog = dlg
         if self._exec_dialog(dlg) != QtWidgets.QDialog.Accepted or err:
             return
@@ -10103,6 +10409,53 @@ class EventReviewGUI(QMainWindow):
             f"(seed {seed})." if sid not in before else
             f"This size and seed give the sample drawn on "
             f"{str(design['drawn_at'])[:10]}; reopened it.")
+
+    def _draw_scope_note(self, scope, prepared=None):
+        """The delta-wave draw note, said only when it is true: the scope's
+        events inside a slow oscillation are left out of the population the
+        library draws from. If any would be drawn, nothing is claimed and a
+        warning is logged instead."""
+        if _sr.scope_kind(scope) != 'delta_wave' or self.db is None:
+            return None
+        counted = self.db.so_counted_clause()
+        if counted is None:
+            return _sr.DELTA_DRAW_NOTE
+        try:
+            n_flag = self.db.conn.execute(
+                f"SELECT COUNT(*) FROM events WHERE event_type = ? AND "
+                f"method = ? AND freq_lower IS ? AND freq_upper IS ? AND "
+                f"stage IS ? AND NOT ({counted})",
+                (scope['event_type'], scope['method'], scope['freq_lower'],
+                 scope['freq_upper'], scope['stage'])).fetchone()[0]
+        except sqlite3.Error:
+            return None
+        if not n_flag:
+            return _sr.DELTA_DRAW_NOTE
+        if self._sampler_skips_overlap(scope, prepared):
+            return _sr.DELTA_DRAW_NOTE
+        logger.warning(
+            f"This TurtleWave library draws review samples from every delta "
+            f"wave of the scope, including the {n_flag} inside slow "
+            f"oscillations; they are not counted in density.")
+        return None
+
+    def _sampler_skips_overlap(self, scope, prepared=None):
+        """True when the library's sample population leaves out waves inside
+        slow oscillations (checked on the population it would draw from)."""
+        try:
+            prepared = prepared or _sr.prepare(self.db.conn, scope)
+        except Exception:
+            return False
+        if not prepared or not prepared.get('events'):
+            return False
+        ids = [str(e[0]) for e in prepared['events']]
+        hit = 0
+        for k in range(0, len(ids), 900):
+            chunk = ids[k:k + 900]
+            hit += self.db.conn.execute(
+                f"SELECT COUNT(*) FROM events WHERE so_overlap = 1 AND uuid "
+                f"IN ({','.join('?' * len(chunk))})", chunk).fetchone()[0]
+        return hit == 0
 
     def _open_report(self):
         if self.db is None:
@@ -10313,8 +10666,7 @@ class EventReviewGUI(QMainWindow):
             return
         recorded = bool(view['res'].get('recorded'))
         try:
-            verdicts = {c: v for (c, et), v in
-                        self.db.get_channel_verdicts().items() if et == evt}
+            verdicts = self._verdicts_for(evt)
         except Exception:
             verdicts = dict(self.qc_widget._verdicts)
         dropped = {c for c, v in verdicts.items()
@@ -10454,6 +10806,14 @@ class EventReviewGUI(QMainWindow):
                 'Check filter not applied while you review the sample.')
             return
         ep = self.epochs_panel
+        if col == 'med_amp_ratio' and \
+                not _er.background_applicable(ep._event_type):
+            # not computed for delta waves by design: no filter, say why
+            ep.clear_check_filter(emit=False)
+            self.status_bar.showMessage(
+                f"Amplitude vs background: {_er.BG_NA_TEXT}. "
+                f"{_er.BG_NA_TIP}")
+            return
         df = ep._df
         if df is None or not len(df) or 'uuid' not in df.columns:
             return
@@ -10811,8 +11171,8 @@ class EventReviewGUI(QMainWindow):
         if self.db is None:
             return set()
         evt = evt or self.qc_widget.current_event_type()
-        return {str(c) for (c, et), v in self.db.get_channel_verdicts().items()
-                if et == evt and v in EXCLUDED_VERDICTS}
+        return {str(c) for c, v in self._verdicts_for(evt).items()
+                if v in EXCLUDED_VERDICTS}
 
     def _set_channel_excluded(self, ch, on):
         """The one Exclude channel action (Channels bottom bar, flagged
@@ -10822,14 +11182,18 @@ class EventReviewGUI(QMainWindow):
         if self.db is None or not ch:
             return
         evt = self.qc_widget.current_event_type()
-        self.db.set_channel_verdict(str(ch), evt, 'drop' if on else '',
-                                    self.reviewer_name)
+        # keyed by the STORED event type: one row per channel for slow waves
+        # and delta waves (shared exclusions, Tancy 2026-11-19)
+        self.db.set_channel_verdict(str(ch), _er.stored_event_type(evt),
+                                    'drop' if on else '', self.reviewer_name)
         ev = _er.EVENT_PLURAL.get(evt, evt)
+        shared = self._shared_verdicts(evt) or evt == 'delta_wave'
         self.refresh_qc_dashboard()
+        tail = f" {_er.SHARED_VERDICT_NOTE}" if shared else ''
         self.status_bar.showMessage(
-            f"Excluded {ch} from {ev}: left out of review samples, the "
-            f"re-run export, the flag statistics and the topography." if on
-            else f"Included {ch} again.")
+            (f"Excluded {ch} from {ev}: left out of review samples, the "
+             f"re-run export, the flag statistics and the topography."
+             if on else f"Included {ch} again.") + tail)
 
     def _load_redetect_queue(self):
         """The re-detect queue as stored in ``channel_qc`` (kept across
@@ -11106,9 +11470,8 @@ class EventReviewGUI(QMainWindow):
                     h = int((qc['checks_flag'] == 'hard').sum())
                     s_ = int((qc['checks_flag'] == 'soft').sum())
                 try:
-                    d = sum(1 for (c, et), v in
-                            self.db.get_channel_verdicts().items()
-                            if et == evt and v in EXCLUDED_VERDICTS)
+                    d = sum(1 for v in self._verdicts_for(evt).values()
+                            if v in EXCLUDED_VERDICTS)
                 except Exception:
                     d = 0
             ev = _er.EVENT_PLURAL.get(evt, evt)
@@ -11165,6 +11528,10 @@ class EventReviewGUI(QMainWindow):
                 db_size_mb = os.path.getsize(file_path) / (1024 * 1024)
                 self.db_size_label.setText(f"DB: {db_size_mb:.1f} MB")
 
+                # the first kind that has rows, for the dashboard, the
+                # Epochs panel and the detail dock alike (not always
+                # slow_wave)
+                self._select_first_kind()
                 # Populate filter options + global channel list. With no EEG
                 # file loaded, the database's channels decide the defaults.
                 self.populate_filter_options()
@@ -11697,6 +12064,8 @@ class EventReviewGUI(QMainWindow):
             self.selected_event_types.append('spindle')
         if self.slowwave_check.isChecked():
             self.selected_event_types.append('slow_wave')
+        if self.deltawave_check.isChecked():
+            self.selected_event_types.append('delta_wave')
         if self.kcomplex_check.isChecked():
             self.selected_event_types.append('k_complex')
         
@@ -11726,11 +12095,17 @@ class EventReviewGUI(QMainWindow):
                 event_types.append('spindle')
             if self.slowwave_check.isChecked():
                 event_types.append('slow_wave')
+            if self.deltawave_check.isChecked():
+                event_types.append('delta_wave')
             if self.kcomplex_check.isChecked():
                 event_types.append('k_complex')
 
             if not event_types:
                 return
+            # METHOD and band list only the kind the dashboard shows, so a
+            # DeltaZC rule is never offered under slow waves or the reverse
+            kind = self.qc_widget.current_event_type()
+            event_types = [kind]
 
             # Block combo signals during repopulation — clear()/addItem()/
             # setCurrentIndex() each emit currentIndexChanged, which would
