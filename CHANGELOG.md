@@ -7,26 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Delta-wave detector (planned for 4.8.0)
+The default reject set is now `Artefact` only, so default results are not comparable with 4.4–4.7 runs: pass the old set to keep a cohort comparable, regenerate scoring XMLs and detections made from older-format `.set` files that hold a single event, and upgrade every environment that reads a database before writing to it with this release. See [Upgrade to 4.8.0](docs/how-to/upgrade-to-4.8.0.md) and [Upgrade Before Writing DeltaZC Rows](docs/how-to/upgrade-before-delta-waves.md).
 
-Upgrade every environment that reads a database before writing `DeltaZC` rows into it; older releases count flagged delta waves in density and can use delta waves as the PAC phase source. See `docs/how-to/upgrade-before-delta-waves.md`.
+### Added
 
-#### Added
-
-- `DeltaZC` delta-wave detector: 1.25–4.5 Hz band-pass, negative-going zero-crossing waves of 0.22–0.8 s, with an amplitude per wave; an adapted method, not a published one.
-- The amplitude rule is a setting stored in the method name: top 25% per channel (`DeltaZC-P75`, default), fixed microvolts (`DeltaZC-F<µV>`), or median plus k times MAD (`DeltaZC-M<k>`).
-- Delta waves are stored as event type `slow_wave` under their `DeltaZC` method name.
-- New `so_overlap` column flags delta waves that lie inside a slow oscillation; flagged waves are left out of density and of review samples.
-- Density output for a percentile rule carries a note that its counts are a fixed share of candidate waves and cannot be compared between people or groups.
+- `DeltaZC` delta-wave detector: zero-crossing waves of 0.22–0.8 s in a 1.25–4.5 Hz band; an adapted method, not a published one.
+- `DeltaZC` amplitude rule is set in the method name: top 25% per channel (`DeltaZC-P75`, default), fixed microvolts (`DeltaZC-F<µV>`) or median plus k times MAD (`DeltaZC-M<k>`).
+- Delta waves are stored as event type `slow_wave`; a new `so_overlap` column flags waves inside a slow oscillation, and flagged waves are left out of density and review samples.
+- Density for a `DeltaZC` percentile rule carries a note that its counts cannot be compared between people or groups.
 - Detection GUI offers `DeltaZC` in the slow-wave method list.
-- Review GUI shows delta waves as their own "Delta wave" kind in the filter dock, the QC dashboard and the Epochs panel, which can hide waves inside slow oscillations.
+- Review GUI shows delta waves as their own "Delta wave" kind in the filter dock, QC dashboard and Epochs panel, which can hide waves inside slow oscillations.
+- `PRE_4_8_DEFAULT_REJECT_TYPES` holds the 4.4–4.7 default set.
+- `RejectSetChangedError`, a `ValueError`, when a run would write a scope's channels under another reject set without replacing them.
+- Warning when a method that sets its threshold from the whole analysed signal runs with scored arousals left in; `WHOLE_SIGNAL_THRESHOLD_METHODS` lists those methods.
+- `event_density` warns when events in scope were detected under another reject set; the numbers are not corrected, and channels with no events cannot be checked.
+- Detection GUI shows a notice about the new default and, before each run, offers the exclusion set already stored for that method and band.
+- Review GUI shows its version in the status bar and in Help ▸ About.
+- Review GUI can sample part of a 256-channel EGI net.
 
-#### Changed
+### Changed
 
-- Review GUI dashboard method and band lists show only the methods of the event kind being viewed.
+- Default reject set is `Artefact` only (was `Artefact`, `Arousal`, `Move`); results under the two defaults cover different sleep and must not be pooled.
+- Reads without `reject_types` use the single set stored in the database and raise when it stores more than one.
+- `pac_coupling` records the reject set; existing rows are labelled `<not recorded>` when 4.8.0 first opens the database for writing.
+- Deprecated CSV density exporters assume `Artefact` only when no reject set is given.
+- Detection GUI ticks only Artefact by default.
+- Detection GUI stops a run with a message when another program is using the database.
 - PAC leaves `DeltaZC` events out as a phase source unless the method is named; the detection GUI lists them only with "Show delta-wave methods" ticked.
 - `DeltaZC` must be the only method in its run; run NREM2 and NREM3 together, as separate runs give different per-stage densities.
+- Review GUI shows one tooltip for a channel's interpolated, excluded and re-detect marks.
+- Review GUI dashboard method and band lists show only the methods of the event kind being viewed.
+- Review sampling explains in words why a scope has no events to sample.
+- The scoring-changed warning lists at most 12 channels.
+- Docs: new [Upgrade to 4.8.0](docs/how-to/upgrade-to-4.8.0.md) page.
 - Docs: `Staresina2015` and `Ngo2015` with a 1–4.5 Hz band do not detect delta waves; the upper bound replaces the published low-pass but the duration gate stays published.
+
+### Fixed
+
+- `LargeDataset` dropped the only event of an older-format `.set`, so a lone boundary was not masked and the start date and `etc.stages` scoring could be lost; regenerate scoring XMLs and detections from such files.
+- A scope can be re-detected after a replace that switched its reject set.
+- Review GUI's Draw sample dialog no longer writes to the database on Cancel.
 
 ## [4.7.0] — 2026-12-09
 
