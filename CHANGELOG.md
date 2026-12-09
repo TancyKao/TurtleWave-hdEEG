@@ -7,34 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Re-run any analysis that used `detrend=True`, and any detection GUI session in which the scoring XML or the recording changed after the first Run.
-
-### Added
-
-- Databases store the recording's identity; detection refuses a recording that does not match, and both GUIs warn or unload on a mismatch.
-- `turtlewave_rename_db` console script renames an existing `neural_events.db` after its recording.
-- Detection refuses to add events when the sleep scoring changed since the existing events were detected; re-detect those channels with `replace_channels` or the GUI's "Replace and re-run".
-- Density output gains a per-channel `scoring_changed` column.
-- `event_reviews` gains `sample_id` and `blind` columns, and `review_precision` gains `n_nonblind`.
-- Detection GUI shows its version.
-- Review sample and precision report support EGI HydroCel GSN 256 recordings (built-in region table); `region_map` and `detect_montage` are new utilities.
-- Review GUI warns when a review-qc or re-run sidecar file is opened as the annotation file.
-- Review GUI shows a dialog when a decision fails to save.
-
-### Changed
-
-- New databases are named `<recording>_neural_events.db`, so several recordings' databases can share a folder; an existing `neural_events.db` is still used.
-- Only decisions made on the review sample count toward review precision.
-- Detection GUI refuses a `qc_backup` output folder.
-- Detection GUI refuses to run on a file that was browsed but not loaded.
-- Review GUI File menu reordered.
-
-### Fixed
-
-- `detrend=True` never ran; results change where it was used.
-- Detection GUI cached the scoring at the first Run and ignored later changes (another recording, Generate Annotations, a re-score, another annotation file); re-run such sessions.
-- Review GUI's subject check also compared the folders between a file and its `sub-` folder, so a file could match the wrong subject.
-
 ### Delta-wave detector (planned for 4.8.0)
 
 Upgrade every environment that reads a database before writing `DeltaZC` rows into it; older releases count flagged delta waves in density and can use delta waves as the PAC phase source. See `docs/how-to/upgrade-before-delta-waves.md`.
@@ -55,6 +27,37 @@ Upgrade every environment that reads a database before writing `DeltaZC` rows in
 - PAC leaves `DeltaZC` events out as a phase source unless the method is named; the detection GUI lists them only with "Show delta-wave methods" ticked.
 - `DeltaZC` must be the only method in its run; run NREM2 and NREM3 together, as separate runs give different per-stage densities.
 - Docs: `Staresina2015` and `Ngo2015` with a 1–4.5 Hz band do not detect delta waves; the upper bound replaces the published low-pass but the duration gate stays published.
+
+## [4.7.0] — 2026-12-09
+
+Re-run any analysis that used `detrend=True`, and any detection GUI session in which the scoring XML or the recording changed after the first Run.
+
+### Added
+
+- Databases store the recording's identity; detection refuses a recording that does not match, and both GUIs warn or unload on a mismatch.
+- `turtlewave_rename_db` console script renames an existing `neural_events.db` after its recording.
+- Detection refuses to add events when the sleep scoring changed since the existing events were detected; re-detect those channels with `replace_channels` or the GUI's "Replace and re-run".
+- Density output gains a per-channel `scoring_changed` column.
+- `event_reviews` gains `sample_id` and `blind` columns, and `review_precision` gains `n_nonblind`.
+- Detection GUI shows its version.
+- Review sample and precision report support EGI HydroCel GSN 256 recordings; `region_map` and `detect_montage` are new utilities.
+- Review GUI warns when a review-qc or re-run sidecar file is opened as the annotation file.
+- Review GUI shows a dialog when a decision fails to save.
+
+### Changed
+
+- New databases are named `<recording>_neural_events.db`, so several recordings' databases can share a folder; an existing `neural_events.db` is still used.
+- Only decisions made on the review sample count toward review precision.
+- Detection GUI refuses a `qc_backup` output folder.
+- Detection GUI refuses to run on a file that was browsed but not loaded.
+- Review GUI File menu reordered.
+
+### Fixed
+
+- `detrend=True` never ran; results change where it was used.
+- Detection GUI cached the scoring at the first Run and ignored later changes (another recording, Generate Annotations, a re-score, another annotation file); re-run such sessions.
+- Review GUI's subject check also compared the folders between a file and its `sub-` folder, so a file could match the wrong subject.
+- Detection GUI: without the library installed, choosing a published slow-wave band shows a clear error instead of crashing.
 
 ## [4.6.3] — 2026-10-18
 
@@ -79,7 +82,6 @@ Re-run PAC (library or GUI) if your database holds more than one band of a metho
 - Detection GUI PAC runs select events from the chosen detection band only; before, they pooled every stored band of the method.
 - `ParalSWA.detect_slow_waves` without `frequency=` uses the published band for Ngo2015 (0.5–3.5 Hz) and Staresina2015 (0.5–1.25 Hz) instead of a 4 Hz low-pass; new rows carry the new band token, so they do not share a scope with old default runs. Massimini defaults are unchanged.
 - `ParalKC` with `method='Massimini2004'` and no explicit criteria uses Massimini's criteria (−80 µV, 140 µV, 0.3–1.0 s) instead of AASM's, and records the applied criteria in the run parameters. The default method is unchanged.
-- Detection GUI: without the library installed, choosing a published slow-wave band shows a clear error instead of crashing.
 
 ## [4.6.2] — 2026-10-07
 
