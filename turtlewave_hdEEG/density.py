@@ -486,6 +486,27 @@ def _identity_scope_tokens(observed, run_components, has_other_tokens,
     return list(dict.fromkeys(str(s) for s in run_components))
 
 
+def _capped_names(names, cap=12):
+    """Sorted names joined by commas, the 13th onward folded into a count.
+
+    Parameters
+    ----------
+    names : iterable of str
+        Channel names.
+    cap : int, optional
+        How many to show. Default 12.
+
+    Returns
+    -------
+    str
+        ``'C1, C2, ..., C12 and 244 more'`` (no suffix at or under ``cap``).
+    """
+    names = sorted(str(n) for n in names)
+    shown = ", ".join(names[:cap])
+    return shown + (f" and {len(names) - cap} more" if len(names) > cap
+                    else "")
+
+
 def _scoring_changed_identities(conn, subject, reject_key_used, base_where,
                                 base_params, scope_by_identity, log):
     """Density rows that mix two scorings, resolved per channel.
@@ -576,7 +597,7 @@ def _scoring_changed_identities(conn, subject, reject_key_used, base_where,
             by_ident.setdefault((et, m), []).append(ch)
         parts = [f"{et}/{m} (all channels: the denominator mixes two "
                  f"scorings across its stages)" for et, m in sorted(whole)]
-        parts += [f"{et}/{m} (channels {', '.join(sorted(chs))})"
+        parts += [f"{et}/{m} (channels {_capped_names(chs)})"
                   for (et, m), chs in sorted(by_ident.items())]
         log.warning(
             "The scoring changed between detection runs for subject %s: for "
@@ -668,10 +689,11 @@ def event_density(db_path, event_type=None, method=None, stage=None,
 
         ``None`` (the default), with both booleans also ``None``, means "not
         specified": when the database holds denominators for exactly ONE reject
-        set that set is used (logged), and when it holds several the library
-        default is used and every set found is named in a warning. A database
-        written before 4.4 therefore still reads correctly with no argument,
-        while a database holding two runs' sets never pools them silently.
+        set (for the subject) that set is used (logged), and when it holds
+        several a ``ValueError`` names every set and the ``reject_types=`` to
+        pass. A database written before 4.4, or under the 4.4 to 4.7 default,
+        therefore still reads its own denominator with no argument, while a
+        database holding two runs' sets is never read under a guessed one.
         Default ``None``.
     exclude_rejected : bool, optional
         Leave every event a reviewer rejected (``event_reviews.decision =
@@ -728,7 +750,9 @@ def event_density(db_path, event_type=None, method=None, stage=None,
     ValueError
         If ``missing='raise'`` and a stage in scope has no stored denominator,
         or if the subject cannot be resolved unambiguously, or if ``reviewer``
-        is given without ``exclude_rejected``.
+        is given without ``exclude_rejected``, or if ``reject_types`` is not
+        given and the database holds denominators for more than one reject set
+        (``missing='nan'`` does not soften this).
 
     Examples
     --------

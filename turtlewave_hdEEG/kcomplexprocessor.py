@@ -166,7 +166,9 @@ class ParalKC:
             Annotation event types whose time is excluded from detection AND
             from the density denominator. ``None`` (default) uses
             :data:`turtlewave_hdEEG.utils.DEFAULT_REJECT_TYPES` --
-            ``('Artefact', 'Arousal', 'Move')`` from 4.4.
+            ``('Artefact',)`` from 4.8 (4.4 to 4.7:
+            ``('Artefact', 'Arousal', 'Move')``). ``'Arousal'`` and ``'Move'``
+            are opt-in.
 
             ``'Resp'`` is a legitimate opt-in here and nowhere else by default:
             respiratory events evoke K-complexes at termination, so a study of
@@ -310,6 +312,11 @@ class ParalKC:
         # fetch(), recorded in detection_runs and used to key the analysed_time
         # denominator, so numerator and denominator cannot describe different
         # time.
+        # Whether the caller named no set at all, so the guard can say the
+        # 4.8 default change is why a re-run now differs from a 4.4-4.7 run.
+        reject_types_defaulted = (reject_types is None
+                                  and reject_artifacts is None
+                                  and reject_arousals is None)
         reject_types = list(resolve_reject_types(
             reject_types, reject_artifacts, reject_arousals,
             logger_=self.logger))
@@ -514,7 +521,8 @@ class ParalKC:
                     db_conn, self.EVENT_TYPE, methods, frequency[0],
                     frequency[1], stage_token=stages_str, channels=chan,
                     replace_channels=replace_channels, db_path=db_path,
-                    logger=self.logger, reject_types=list(reject_types))
+                    logger=self.logger, reject_types=list(reject_types),
+                    reject_types_defaulted=reject_types_defaulted)
 
                 # Refuse channels whose events of this scope were detected
                 # under another scoring (staging or rejection events changed):

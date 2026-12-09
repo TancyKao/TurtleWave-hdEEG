@@ -179,6 +179,46 @@ def test_egi256_region_map():
           "region_from_label")
 
 
+def test_recording_channels():
+    """The recording's full channel list decides the net (4.8.0 spec 4e)."""
+    print("\n5. Montage from the recording's channel list:")
+    part = ['E85', 'E110', 'E111']
+    # Without the list: unchanged (a few low numbers do not tell the net)
+    assert detect_montage(part) == 'egi_unknown'
+    assert detect_montage(part, recording_channels=None) == 'egi_unknown'
+    assert set(region_map(part).values()) == {'other'}
+    print("   [ok] E85/E110/E111 alone: egi_unknown, all 'other' (unchanged)")
+    # Spec criterion 4e.1: the 256 list decides; only the scope is mapped
+    assert detect_montage(part, recording_channels=EGI256) == 'egi256'
+    reg = region_map(part, recording_channels=EGI256)
+    assert reg == {'E85': 'central', 'E110': 'parietal', 'E111': 'other'}, reg
+    assert reg == {c: region_map(EGI256)[c] for c in part}
+    print(f"   [ok] with the 256-channel recording list: {reg}")
+    # 129-channel recording: still unknown, falls back to the scope
+    egi129 = [f'E{n}' for n in range(1, 130)]
+    assert detect_montage(part, recording_channels=egi129) == 'egi_unknown'
+    assert set(region_map(part, recording_channels=egi129).values()) == {
+        'other'}
+    # a scope that tells the net on its own keeps doing so when the list
+    # does not (fallback to the scope's channels)
+    assert detect_montage(['E21', 'E200'], recording_channels=egi129) \
+        == 'egi256'
+    assert detect_montage(['E21', 'E200'], recording_channels=['Cz', 'Fz']) \
+        == 'egi256'
+    print("   [ok] 129-channel recording list: egi_unknown; scope fallback "
+          "when the list cannot tell")
+    # 10-20 names: list or no list, region_from_label throughout
+    named = ['Fz', 'Cz', 'Pz', 'O1', 'T7', 'M1']
+    full = named + ['F3', 'F4', 'C3', 'C4', 'P3', 'P4', 'O2', 'T8', 'M2']
+    assert detect_montage(named, recording_channels=full) is None
+    assert region_map(named, recording_channels=full) == region_map(named) \
+        == {lab: region_from_label(lab) for lab in named}
+    # an explicit montage still wins over the list
+    assert region_map(part, montage='10-20', recording_channels=EGI256) == {
+        c: 'other' for c in part}
+    print("   [ok] 10-20 names unchanged with a list; explicit montage wins")
+
+
 if __name__ == "__main__":
     print("TESTING region_from_label")
     print("=========================")
@@ -186,4 +226,5 @@ if __name__ == "__main__":
     test_parsing_rules()
     test_reference_file_counts()
     test_egi256_region_map()
+    test_recording_channels()
     print("\nAll region_from_label tests passed.")

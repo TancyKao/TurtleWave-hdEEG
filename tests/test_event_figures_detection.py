@@ -71,9 +71,14 @@ def _rows(db, sql, params=()):
 
 
 def _moelle(dataset, annot, db, tmp, **kw):
+    # REJECT passed explicitly: the checks below re-fetch with it, so it must
+    # be the run's set whatever the library default is. (Under the 4.8
+    # default, Artefact only, the fixture's five arousals stay in the signal,
+    # raise the Moelle RMS threshold, and no spindle is detected.)
     return ParalEvents(dataset, annot, log_level=logging.CRITICAL).detect_spindles(
         method='Moelle2011', chan=CHANS, frequency=BAND, stage=STAGES,
-        json_dir=tmp, db_path=db, subject='sub-T', **kw)
+        json_dir=tmp, db_path=db, subject='sub-T',
+        reject_types=list(REJECT), **kw)
 
 
 def _close(a, b, rtol=1e-9):

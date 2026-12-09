@@ -14,21 +14,29 @@ SUBJECT_RE = re.compile(r"sub-[A-Za-z0-9]+")
 
 #: Event types every detector excludes unless told otherwise.
 #:
-#: ``Move`` joined ``Artefact`` and ``Arousal`` in 4.4: a movement annotation
-#: marks mechanical, non-neural signal (electrode/cable movement produces large
-#: low-frequency deflections), which is exactly the failure mode of the
-#: amplitude-threshold slow-wave and K-complex detectors, and it is what the
-#: largest published spindle study excludes by name (Purcell et al. 2017,
-#: *Nat Commun* 8:15930 -- "any epoch with an overlapping arousal, movement or
-#: signal artefact annotation was removed").
+#: From 4.8 the default is ``Artefact`` only. ``Arousal``, ``Move`` (which
+#: includes leg movements), ``Resp`` and ``Snore`` are excluded only when the
+#: caller names them in ``reject_types``. EEGLAB boundary joins stay excluded
+#: by default because they are written as ``Artefact``.
 #:
-#: ``Resp`` and ``Snore`` are deliberately NOT here, and are opt-in instead.
-#: Their cortical consequence (the terminating arousal) is already excluded,
-#: and their mask size is proportional to disease severity, so masking them by
-#: default would make the surviving "clean sleep" a severity-dependent
-#: subsample -- a selection filter, not an artefact filter (Mohammadi et al.
-#: 2021, *Front Neurol* 12:598632, state the same reasoning explicitly).
-DEFAULT_REJECT_TYPES = ('Artefact', 'Arousal', 'Move')
+#: A caller adding ``Move`` has precedent: the largest published spindle
+#: study excludes it by name (Purcell et al. 2017, *Nat Commun* 8:15930), and
+#: a movement deflection is what amplitude-threshold slow-wave and K-complex
+#: detectors cannot tell from a slow wave. ``Resp`` and ``Snore`` masks scale
+#: with disease severity, so masking them makes the surviving sleep a
+#: severity-dependent subsample (Mohammadi et al. 2021, *Front Neurol*
+#: 12:598632).
+#:
+#: 4.4 to 4.7 used :data:`PRE_4_8_DEFAULT_REJECT_TYPES`; 4.3 and earlier used
+#: ``Artefact`` and ``Arousal``. Rows those runs stored keep their own reject
+#: key (``'Arousal,Artefact,Move'``, ``'Arousal,Artefact'``), and readers
+#: resolve it from what the database holds rather than from this constant
+#: (:func:`turtlewave_hdEEG.dbwrite.resolve_stored_reject_key`).
+DEFAULT_REJECT_TYPES = ('Artefact',)
+
+#: The default reject set of releases 4.4 to 4.7, kept for code and messages
+#: that must keep meaning that set after the 4.8 default changed.
+PRE_4_8_DEFAULT_REJECT_TYPES = ('Artefact', 'Arousal', 'Move')
 
 #: Every event type :meth:`XLAnnotations.add_artefacts_from_events` can write,
 #: i.e. the names that are meaningful to pass in ``reject_types``. Other names
@@ -84,17 +92,17 @@ def resolve_reject_types(reject_types=None, reject_artifacts=None,
     -----
     The booleans are applied *after* ``reject_types``, so
     ``resolve_reject_types(reject_artifacts=True, reject_arousals=True)``
-    returns the full default set (including ``'Move'``) rather than just the
-    two named types. That is intentional: the booleans say "also/never exclude
-    this one type", they have never been able to express the whole set, and a
-    caller that wants exactly two types says so with ``reject_types``.
+    returns the default set plus ``'Arousal'``. That is intentional: the
+    booleans say "also/never exclude this one type", they have never been able
+    to express the whole set, and a caller that wants an exact set says so with
+    ``reject_types``.
 
     Examples
     --------
     >>> resolve_reject_types()
-    ('Artefact', 'Arousal', 'Move')
-    >>> resolve_reject_types(reject_arousals=False)
-    ('Artefact', 'Move')
+    ('Artefact',)
+    >>> resolve_reject_types(reject_arousals=True)
+    ('Artefact', 'Arousal')
     >>> resolve_reject_types(['Artefact', 'Resp'])
     ('Artefact', 'Resp')
     >>> resolve_reject_types('Artefact')
@@ -1209,7 +1217,7 @@ def _egi_number(label):
     return int(match.group(1)) if match else None
 
 
-def detect_montage(channels):
+def detect_montage(channels, recording_channels=None):
     """Name the electrode net a channel set comes from, as far as regions go.
 
     Parameters
@@ -1217,6 +1225,12 @@ def detect_montage(channels):
     channels : iterable of str
         Every channel label of the recording (or of the detection scope).
         Pass the whole set: one EGI label alone does not tell the net.
+    recording_channels : iterable of str or None, optional
+        Every channel label of the whole recording, when ``channels`` is
+        only part of it (a run on E85, E110 and E111 of a 256 net does not
+        tell the net by itself). When given and it names the HydroCel GSN
+        256 net, that decides; otherwise (``None``, 10-20 names, or another
+        EGI net) the result is that of ``channels`` alone, as before.
 
     Returns
     -------
@@ -1227,6 +1241,9 @@ def detect_montage(channels):
         (64/128 nets number E1..E65 / E1..E129, which the 256 table does not
         fit); ``None`` when there are no ``E<n>`` labels (10-20 / 10-5 names).
     """
+    if recording_channels is not None and detect_montage(
+            list(recording_channels)) == 'egi256':
+        return 'egi256'
     numbers = [n for n in (_egi_number(c) for c in channels) if n is not None]
     if not numbers:
         return None
@@ -1236,7 +1253,7 @@ def detect_montage(channels):
     return 'egi_unknown'
 
 
-def region_map(channels, montage='auto'):
+def region_map(channels, montage='auto', recording_channels=None):
     """Scalp region of every channel of a recording.
 
     Parameters
@@ -1248,6 +1265,12 @@ def region_map(channels, montage='auto'):
         ``'auto'`` (default) uses :func:`detect_montage`; ``'egi256'`` forces
         the HydroCel GSN 256 table; ``'10-20'`` uses
         :func:`region_from_label` for every label.
+    recording_channels : iterable of str or None, optional
+        Every channel label of the whole recording, passed to
+        :func:`detect_montage` under ``montage='auto'`` so that part of a
+        HydroCel GSN 256 net maps with the 256 table. Only ``channels`` are
+        mapped. Ignored when ``montage`` is given explicitly. Default
+        ``None`` decides from ``channels`` alone.
 
     Returns
     -------
@@ -1274,7 +1297,8 @@ def region_map(channels, montage='auto'):
     """
     channels = list(dict.fromkeys(channels))
     if montage == 'auto':
-        montage = detect_montage(channels)
+        montage = detect_montage(channels,
+                                 recording_channels=recording_channels)
     elif montage not in REGION_MONTAGES:
         raise ValueError(f"montage must be 'auto' or one of {REGION_MONTAGES}, "
                          f"got {montage!r}")
@@ -1543,7 +1567,7 @@ def compute_analysed_seconds(annotations, stage, chan=None,
        ``'Good'`` (i.e. ``'Poor'`` / staged ``'Artefact'``). This uses
        :func:`wonambi.trans.select.get_times` with ``exclude=True``.
     2. Subtract, at sample resolution, the seconds overlapped by any event whose
-       type is in ``reject_types`` (default ``Artefact``/``Arousal``), using
+       type is in ``reject_types`` (default :data:`DEFAULT_REJECT_TYPES`), using
        :func:`wonambi.trans.reject.remove_artf_evts`. A 2 s artefact inside a
        30 s epoch removes 2 s, not the whole epoch.
 
@@ -1570,7 +1594,8 @@ def compute_analysed_seconds(annotations, stage, chan=None,
     reject_types : sequence of str or None, optional
         Event types to subtract. Must match what the detection run excluded
         (resolve both through :func:`resolve_reject_types`). Default
-        :data:`DEFAULT_REJECT_TYPES`. If ``None`` or empty, no artefact seconds
+        :data:`DEFAULT_REJECT_TYPES` (``Artefact`` only from 4.8). If
+        ``None`` or empty, no artefact seconds
         are subtracted (only epoch-quality exclusion is applied).
     s_freq : float or None, optional
         Sampling frequency, used only to set the two-sample minimum-segment
@@ -1986,7 +2011,9 @@ def build_density_denominators(annotations, dataset, reject_artifacts=None,
                 "set is assumed (%s) and that time is subtracted from the "
                 "recording time each density is divided by. If your detection "
                 "run used a different set, pass reject_types= to match it, "
-                "otherwise the densities will be biased.", subtracted)
+                "otherwise the densities will be biased. The default changed "
+                "in 4.8: runs made with 4.4 to 4.7 defaults excluded %s.",
+                subtracted, ", ".join(PRE_4_8_DEFAULT_REJECT_TYPES))
         else:
             logger.info(
                 "Density denominator: subtracting %s time from the recording "

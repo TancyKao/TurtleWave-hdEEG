@@ -494,21 +494,27 @@ def test_reject_set_change_cannot_silently_union_a_scope():
             reject_types=['Arousal', 'Artefact']) == 0
         print("   [ok] the SAME reject set (in any order) is allowed")
 
-        # The 4.4 default adds Move: refused.
-        raised = None
-        try:
-            dbwrite.assert_stage_format_compatible(
-                conn, 'spindle', ['Moelle2011'], 11.0, 16.0,
-                stage_token='NREM2', channels=['Cz'], db_path=db,
-                reject_types=turtlewave_hdEEG.DEFAULT_REJECT_TYPES)
-        except ValueError as e:
-            raised = str(e)
-        assert raised is not None, (
-            "the guard allowed a re-detection under a different reject set, "
-            "which leaves the scope as the union of two searches")
-        assert 'Arousal,Artefact' in raised and 'Move' in raised, raised
-        assert 'replace_channels' in raised, raised
-        print(f"   [ok] guard REFUSES: {raised.split('. ')[0][:96]}...")
+        # The 4.4-4.7 default adds Move, the 4.8 default drops Arousal: both
+        # are refused, and the message names the stored set to pass instead.
+        for other in (['Artefact', 'Arousal', 'Move'],
+                      turtlewave_hdEEG.DEFAULT_REJECT_TYPES):
+            raised = None
+            try:
+                dbwrite.assert_stage_format_compatible(
+                    conn, 'spindle', ['Moelle2011'], 11.0, 16.0,
+                    stage_token='NREM2', channels=['Cz'], db_path=db,
+                    reject_types=other)
+            except ValueError as e:
+                raised = str(e)
+            assert raised is not None, (
+                "the guard allowed a re-detection under a different reject "
+                "set, which leaves the scope as the union of two searches")
+            key = ','.join(sorted(other))
+            assert f"this run rejects '{key}'" in raised, raised
+            assert "reject_types=['Arousal', 'Artefact']" in raised, raised
+            assert 'replace_channels' in raised, raised
+            print(f"   [ok] guard REFUSES {key!r}: "
+                  f"{raised.split('. ')[0][:96]}...")
 
         # replace_channels is the advertised remedy: those rows are deleted in
         # the same transaction, so they cannot survive as a union.
@@ -531,6 +537,52 @@ def test_reject_set_change_cannot_silently_union_a_scope():
             conn, 'spindle', ['Moelle2011'], 11.0, 16.0, stage_token='NREM2',
             channels=['Cz'], db_path=db) == 0
         print("   [ok] reject_types=None keeps checks 1-3 and skips check 4")
+
+        # Check 4 looks only at the channels about to be written: a channel
+        # with no rows yet may take another set (documented limit).
+        assert dbwrite.assert_stage_format_compatible(
+            conn, 'spindle', ['Moelle2011'], 11.0, 16.0, stage_token='NREM2',
+            channels=['C2'], db_path=db,
+            reject_types=turtlewave_hdEEG.DEFAULT_REJECT_TYPES) == 0
+        print("   [ok] (documented limit) a channel with no rows is not "
+              "checked against the scope's other channels")
+
+        # Events with no run link (CSV import): the recorded runs still count.
+        conn.execute("UPDATE events SET run_id = NULL")
+        try:
+            dbwrite.assert_stage_format_compatible(
+                conn, 'spindle', ['Moelle2011'], 11.0, 16.0,
+                stage_token='NREM2', channels=['Cz'], db_path=db,
+                reject_types=turtlewave_hdEEG.DEFAULT_REJECT_TYPES)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                "unlinked events: the recorded run's set was ignored")
+        conn.execute("UPDATE events SET run_id = 'run-4.3'")
+
+        # After a replace that switched the set, the replaced run's row stays
+        # in detection_runs but owns no event: only the live run counts.
+        conn.execute("UPDATE events SET run_id = 'run-4.8'")
+        dbwrite.record_run(
+            conn, 'run-4.8', 'spindle', 'Moelle2011', 'Moelle et al. 2011',
+            json.dumps({'frequency': [11.0, 16.0]}), '[]', 'normal',
+            "['NREM2']", reject_types=['Artefact'], subject='sub-G')
+        assert dbwrite.assert_stage_format_compatible(
+            conn, 'spindle', ['Moelle2011'], 11.0, 16.0, stage_token='NREM2',
+            channels=['Cz'], db_path=db, reject_types=['Artefact']) == 0
+        try:
+            dbwrite.assert_stage_format_compatible(
+                conn, 'spindle', ['Moelle2011'], 11.0, 16.0,
+                stage_token='NREM2', channels=['Cz'], db_path=db,
+                reject_types=['Artefact', 'Arousal'])
+        except ValueError as e:
+            assert "reject_types=['Artefact']" in str(e), str(e)
+        else:
+            raise AssertionError("a run under the replaced set was allowed "
+                                 "over the live run's rows")
+        print("   [ok] after a replace, only runs that still own events "
+              "count; unlinked events fall back to every recorded run")
         conn.close()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

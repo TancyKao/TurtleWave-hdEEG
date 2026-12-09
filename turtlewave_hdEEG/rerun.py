@@ -6,8 +6,8 @@ channels and replaces their rows in ``neural_events.db`` (see
 :func:`turtlewave_hdEEG.dbwrite.write_channel_events` with ``replace=True``).
 
 Artefact-epoch rejection itself needs no new code: detection calls
-``fetch(..., reject_epoch=True, reject_artf=reject_types)`` (from 4.4 the
-default reject set is ``('Artefact', 'Arousal', 'Move')``) and
+``fetch(..., reject_epoch=True, reject_artf=reject_types)`` (a re-run uses
+the reject set the original run recorded, never today's library default) and
 Wonambi excises the marked spans from the signal BEFORE the detector's threshold
 pooling, so exclusion is correct at ESTIMATION time (re-fetch, not
 detect-then-delete). What this module adds are the guards that make a re-run
@@ -76,8 +76,9 @@ def verify_rater_match(annotations, reject_types, logger=None):
         rater is the one the detector will read.
     reject_types : sequence of str
         Event types the run will reject, as resolved by
-        :func:`turtlewave_hdEEG.utils.resolve_reject_types` (the 4.4 default is
-        :data:`turtlewave_hdEEG.utils.DEFAULT_REJECT_TYPES`).
+        :func:`turtlewave_hdEEG.utils.resolve_reject_types`; for a re-run,
+        the set the original run recorded
+        (:func:`turtlewave_hdEEG.dbwrite.recover_run_scope`).
         Empty/``None`` means the run rejects nothing, so only the staging
         presence is checked.
     logger : logging.Logger or None, optional
@@ -208,8 +209,10 @@ def channel_clean_gate(annotations, stages, s_freq=None, n_min_sec=300.0,
         artefact. Above this the channel is dropped even if ``n_min_sec`` is
         met. Default ``0.5``.
     reject_types : sequence of str, optional
-        Artefact event types subtracted (must match the run). Default
-        :data:`turtlewave_hdEEG.utils.DEFAULT_REJECT_TYPES`.
+        Artefact event types subtracted. Must match the run: a re-run passes
+        the original run's recorded set. Default
+        :data:`turtlewave_hdEEG.utils.DEFAULT_REJECT_TYPES` (``Artefact`` only
+        from 4.8), which differs from a 4.4 to 4.7 run's set.
     extra_artefact_intervals : iterable of (float, float) or None, optional
         Extra artefact spans (seconds) to subtract on top of the annotation's
         reject events, forwarded to :func:`compute_analysed_seconds`. Reserved

@@ -111,8 +111,9 @@ def run_spindle_detection_test(data_file, annot_file=None, output_dir=None):
         frequency=(11, 16),       # Standard spindle frequency range
         duration=(0.5, 3),        # Standard spindle duration range (0.5-3 seconds)
         # Excluded from detection AND from the density denominator; recorded in
-        # detection_runs.reject_types. 'Resp'/'Snore' are opt-in.
-        reject_types=['Artefact', 'Arousal', 'Move'],
+        # detection_runs.reject_types. 'Arousal', 'Move', 'Resp' and 'Snore'
+        # are opt-in from 4.8.
+        reject_types=['Artefact'],
         n_workers=1,#min(4, os.cpu_count() - 1),  # Use at most 4 workers
         chunk_size=1)              # Process 3 channels per worker)
         

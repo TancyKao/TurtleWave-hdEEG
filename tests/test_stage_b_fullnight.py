@@ -195,7 +195,10 @@ def test_fullnight_cycles_on_cut_file():
             out = finalize_cycles_and_durations(
                 ca, db, subject='sub-x', timeline='auto', write_xml=True,
                 plot=True, plot_path=os.path.join(tmp, 'c.png'),
-                stages=['NREM2', 'NREM3', 'REM'], log_level=logging.INFO)
+                stages=['NREM2', 'NREM3', 'REM'], log_level=logging.INFO,
+                # Explicit: the N2 check below needs the arousal masked, and
+                # from 4.8 the default (Artefact only) leaves it in.
+                reject_types=['Artefact', 'Arousal'])
         notices = [m for m in log.messages(logging.INFO) if 'full-night hypnogram in the' in m]
         assert len(notices) == 1, notices
         print("   [ok] timeline notice logged once for two methods")

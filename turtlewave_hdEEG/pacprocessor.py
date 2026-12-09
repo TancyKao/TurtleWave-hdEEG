@@ -229,7 +229,8 @@ class ParalPAC:
         reject_types : str or iterable of str or None, optional
             Annotation event types whose time is excluded from the segments PAC
             is computed over. ``None`` (default) uses
-            :data:`turtlewave_hdEEG.utils.DEFAULT_REJECT_TYPES`.
+            :data:`turtlewave_hdEEG.utils.DEFAULT_REJECT_TYPES` (``Artefact``
+            only from 4.8; 4.4 to 4.7 also excluded ``Arousal`` and ``Move``).
 
             Before 4.4 this argument existed but was never used: the continuous
             fetch passed no rejection at all, so every PAC result computed on
@@ -241,6 +242,10 @@ class ParalPAC:
             neighbourhood of the join -- rather than a boundary the analysis
             respects. More masked windows means more splices, which is a second
             reason ``Resp``/``Snore`` are not in the default set.
+
+            From 4.8 the resolved set is stored in ``pac_coupling.reject_types``
+            and is part of the row's key: a run under another set adds rows
+            beside the stored ones rather than replacing them.
         reject_artf : list or None, optional
             Deprecated alias for ``reject_types``; mapped onto it when given.
         cycle_idx : list or None
@@ -1284,7 +1289,8 @@ class ParalPAC:
                     event_type=resolved_event_type, method=resolved_method,
                     stage=stage_str, phase_freq=phase_freq, amp_freq=amp_freq,
                     idpac=idpac, ref_chan=ref_chan, invert=invert,
-                    results=tracking['event_pac'])
+                    results=tracking['event_pac'],
+                    reject_types=reject_types)
             except Exception:
                 rescued = self._rescue_pac_csvs(tracking['event_pac'])
                 if rescued:
@@ -1361,7 +1367,7 @@ class ParalPAC:
         """Resolve the ``(event_type, method)`` a PAC row will be stored under.
 
         ``pac_coupling`` keys on ``(subject, channel, event_type, method,
-        stage, phase/amp bounds)``, so these two strings are what make a
+        stage, phase/amp bounds, reject_types)``, so these two strings are what make a
         stored result identifiable. Deriving them only works on the
         event-locked path, where ``event_opts`` carries the detector methods.
         On the continuous path (``use_detected_events=False``, e.g.
@@ -1593,7 +1599,8 @@ class ParalPAC:
         reject_types : str or iterable of str or None, optional
             Annotation event types whose time is excluded from the segments the
             comodulogram is computed over. ``None`` (default) uses
-            :data:`turtlewave_hdEEG.utils.DEFAULT_REJECT_TYPES`.
+            :data:`turtlewave_hdEEG.utils.DEFAULT_REJECT_TYPES` (``Artefact``
+            only from 4.8).
         reject_artf : list or None, optional
             Deprecated alias for ``reject_types``.
             
@@ -2325,7 +2332,7 @@ class ParalPAC:
     # Natural-key primary key (subject included to future-proof a merged DB).
     _PAC_PK_COLS = ['subject', 'channel', 'event_type', 'method', 'stage',
                     'phase_freq_lower', 'phase_freq_upper',
-                    'amp_freq_lower', 'amp_freq_upper']
+                    'amp_freq_lower', 'amp_freq_upper', 'reject_types']
     _PAC_METRIC_COLS = ['mi_raw', 'mi_norm', 'median_mi_pval',
                         'preferred_phase_rad', 'preferred_phase_deg',
                         'mean_vector_length', 'rho', 'rayleigh_z', 'rayleigh_p']
@@ -2355,7 +2362,7 @@ class ParalPAC:
         None
         """
         from turtlewave_hdEEG import dbwrite
-        dbwrite.ensure_pac_schema(conn)
+        dbwrite.ensure_pac_schema(conn, logger=self.logger)
 
     def _pac_version(self):
         """
@@ -2541,9 +2548,75 @@ class ParalPAC:
             vals)
         return 'updated' if exists else 'added'
 
+    def _pac_reject_key(self, reject_types, caller):
+        """``pac_coupling.reject_types`` value for a write.
+
+        Parameters
+        ----------
+        reject_types : str or iterable of str or None
+            The set the results were computed under, or ``None`` if unknown.
+        caller : str
+            Name used in the warning.
+
+        Returns
+        -------
+        str
+            :func:`turtlewave_hdEEG.utils.reject_key` of the set, or
+            :data:`turtlewave_hdEEG.dbwrite.PAC_REJECT_NOT_RECORDED`.
+        """
+        from .utils import reject_key
+        if reject_types is None:
+            warned = self.__dict__.setdefault('_pac_reject_warned', set())
+            if caller in warned:
+                return dbwrite.PAC_REJECT_NOT_RECORDED
+            warned.add(caller)
+            self.logger.warning(
+                "%s: no reject_types given, so the rows are stored with "
+                "reject_types=%r. Pass the set the PAC was computed under so "
+                "they can be told apart from rows of another set.",
+                caller, dbwrite.PAC_REJECT_NOT_RECORDED)
+            return dbwrite.PAC_REJECT_NOT_RECORDED
+        return reject_key(resolve_reject_types(reject_types))
+
+    def _warn_other_reject_sets(self, conn, subject, event_type, method,
+                                stage, phase_freq, amp_freq, rkey):
+        """Warn when this scope also holds rows of another reject set.
+
+        Parameters
+        ----------
+        conn : sqlite3.Connection
+            Open connection.
+        subject, event_type, method, stage : str
+            Scope of the write.
+        phase_freq, amp_freq : tuple of float
+            Bands of the write.
+        rkey : str
+            Reject key just written.
+
+        Returns
+        -------
+        None
+        """
+        others = conn.execute(
+            "SELECT reject_types, COUNT(*) FROM pac_coupling WHERE subject = ? "
+            "AND event_type = ? AND method = ? AND stage = ? "
+            "AND phase_freq_lower = ? AND phase_freq_upper = ? "
+            "AND amp_freq_lower = ? AND amp_freq_upper = ? "
+            "AND reject_types != ? GROUP BY reject_types",
+            (str(subject), str(event_type), str(method), str(stage),
+             float(phase_freq[0]), float(phase_freq[1]),
+             float(amp_freq[0]), float(amp_freq[1]), rkey)).fetchall()
+        if others:
+            self.logger.warning(
+                "pac_coupling also holds this scope under other reject set(s) "
+                "(%s); they are kept beside the %r rows just written, not "
+                "replaced. Filter on reject_types when reading.",
+                "; ".join(f"{k or '<nothing rejected>'!r}: {n} row(s)"
+                          for k, n in others), rkey or '<nothing rejected>')
+
     def store_pac_to_database(self, db_path, subject, event_type, method, stage,
                               phase_freq, amp_freq, idpac, ref_chan=None,
-                              invert=False, results=None):
+                              invert=False, results=None, reject_types=None):
         """
         Write in-memory per-channel PAC results directly to ``pac_coupling``.
 
@@ -2579,6 +2652,13 @@ class ParalPAC:
         results : dict or None, optional
             Nested ``{channel: {freq_key: metrics}}`` mapping. Defaults to
             ``self.tracking['event_pac']``.
+        reject_types : str or iterable of str or None, optional
+            The reject set the results were computed under (the resolved set
+            :meth:`analyze_pac` used, which it passes). Part of the key, so
+            rows of another set are kept beside these, not replaced. ``None``
+            (default) stores
+            :data:`turtlewave_hdEEG.dbwrite.PAC_REJECT_NOT_RECORDED`, with a
+            warning, because this method cannot know the set.
 
         Returns
         -------
@@ -2587,6 +2667,7 @@ class ParalPAC:
         """
         import sqlite3
         logger = self.logger
+        rkey = self._pac_reject_key(reject_types, 'store_pac_to_database')
 
         # One canonical spelling of the subject, so pac_coupling joins to
         # analysed_time / sleep_cycles / stage_durations instead of sitting
@@ -2651,6 +2732,7 @@ class ParalPAC:
                     'phase_freq_upper': float(phase_freq[1]),
                     'amp_freq_lower': float(amp_freq[0]),
                     'amp_freq_upper': float(amp_freq[1]),
+                    'reject_types': rkey,
                     'mi_raw': entry.get('mi_raw'),
                     'mi_norm': entry.get('mi_norm'),
                     'median_mi_pval': entry.get('pval'),
@@ -2678,6 +2760,9 @@ class ParalPAC:
                 stats[outcome] += 1
 
             conn.commit()
+            self._warn_other_reject_sets(
+                conn, subject, event_type, method, stage, phase_freq,
+                amp_freq, rkey)
             logger.info(
                 f"store_pac_to_database: {stats['added']} added, "
                 f"{stats['updated']} updated, {stats['skipped']} skipped")
@@ -2749,7 +2834,8 @@ class ParalPAC:
     def import_pac_csv_to_database(self, csv_path, db_path, subject,
                                    event_type=None, method=None, stage=None,
                                    phase_freq=None, amp_freq=None, idpac=None,
-                                   ref_chan=None, invert=None, channel=None):
+                                   ref_chan=None, invert=None, channel=None,
+                                   reject_types=None):
         """
         Back-fill one existing PAC CSV into ``pac_coupling``.
 
@@ -2788,6 +2874,11 @@ class ParalPAC:
             filename-inferred value (ignored for ``pac_summary`` CSVs, which
             carry a per-row Channel column). Provide this when the channel
             cannot be unambiguously parsed from the filename.
+        reject_types : str or iterable of str or None, optional
+            The reject set the CSV's PAC was computed under. The CSV does not
+            record it, so ``None`` (default) stores
+            :data:`turtlewave_hdEEG.dbwrite.PAC_REJECT_NOT_RECORDED` (warned
+            once per processor).
 
         Returns
         -------
@@ -2800,6 +2891,8 @@ class ParalPAC:
         import sqlite3
         from .utils import warn_csv_import_deprecated
         logger = self.logger
+        rkey = self._pac_reject_key(reject_types,
+                                    'import_pac_csv_to_database')
 
         # Once per processor instance, not once per file: backfill_pac_directory
         # walks a whole results tree through here, and a per-file repeat would
@@ -2937,6 +3030,7 @@ class ParalPAC:
                     'phase_freq_upper': float(phase_freq[1]),
                     'amp_freq_lower': float(amp_freq[0]),
                     'amp_freq_upper': float(amp_freq[1]),
+                    'reject_types': rkey,
                     'mi_raw': metrics.get('mi_raw'),
                     'mi_norm': metrics.get('mi_norm'),
                     'median_mi_pval': metrics.get('median_mi_pval'),
@@ -2976,7 +3070,8 @@ class ParalPAC:
         stats['ok'] = True
         return stats
 
-    def backfill_pac_directory(self, root_dir, db_path, subject_from='folder'):
+    def backfill_pac_directory(self, root_dir, db_path, subject_from='folder',
+                               reject_types=None):
         """
         Walk a PAC results directory and back-fill every per-channel CSV.
 
@@ -2996,6 +3091,10 @@ class ParalPAC:
         subject_from : str, optional
             ``'folder'`` (default) to use the ``root_dir`` basename as subject,
             or any other string to use it literally as the subject id.
+        reject_types : str or iterable of str or None, optional
+            The reject set the tree's PAC was computed under, passed to
+            :meth:`import_pac_csv_to_database`. ``None`` (default) stores
+            :data:`turtlewave_hdEEG.dbwrite.PAC_REJECT_NOT_RECORDED`.
 
         Returns
         -------
@@ -3047,7 +3146,8 @@ class ParalPAC:
                 # instead of a silently short run.
                 try:
                     r = self.import_pac_csv_to_database(
-                        csv_path, db_path, subject, channel=ctx['channel'])
+                        csv_path, db_path, subject, channel=ctx['channel'],
+                        reject_types=reject_types)
                 except Exception as e:
                     totals['failed'] += 1
                     logger.error(f"Back-fill failed for {csv_path}: {e}")

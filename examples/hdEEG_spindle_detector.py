@@ -155,7 +155,11 @@ test_frequency = (11, 13)  # Frequency range for spindles
 # below uses. 'Resp' and 'Snore' are opt-in: add them only for a deliberate
 # sensitivity analysis, and note that in a sleep-disordered-breathing cohort
 # their masked time scales with severity.
-reject_types = ['Artefact', 'Arousal', 'Move']
+# 4.8 default: Artefact only. Add 'Arousal' and/or 'Move' to exclude them
+# too (4.4-4.7 excluded both by default). To add rows to a database made
+# by 4.4-4.7 for the same scope, use that run's set: ['Artefact',
+# 'Arousal', 'Move'].
+reject_types = ['Artefact']
 
 # 5. Test detect_spindles with minimal parameters
 print("Running detect_spindles...")

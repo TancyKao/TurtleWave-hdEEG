@@ -4969,8 +4969,8 @@ def test_reject_types_is_first_class():
     one that did not and silently replaced its denominator. Four things have
     to hold for that to be fixed:
 
-    1. one resolver, whose default is ``('Artefact', 'Arousal', 'Move')`` and
-       whose key is order-insensitive;
+    1. one resolver, whose default is ``('Artefact',)`` from 4.8 and whose
+       key is order-insensitive;
     2. a pre-4.4 ``analysed_time`` table migrates to the new key with the set
        its booleans imply, and the new primary key actually enforces
        uniqueness on it;
@@ -4985,21 +4985,26 @@ def test_reject_types_is_first_class():
     from turtlewave_hdEEG.density import event_density
     from turtlewave_hdEEG.utils import (DEFAULT_REJECT_TYPES,
                                         KNOWN_REJECT_TYPES,
+                                        PRE_4_8_DEFAULT_REJECT_TYPES,
                                         resolve_reject_types, reject_key)
+    OLD = list(PRE_4_8_DEFAULT_REJECT_TYPES)
 
     # --- (1) the resolver -------------------------------------------------
-    assert resolve_reject_types() == ('Artefact', 'Arousal', 'Move'), \
-        resolve_reject_types()
-    assert DEFAULT_REJECT_TYPES == ('Artefact', 'Arousal', 'Move')
+    assert resolve_reject_types() == ('Artefact',), resolve_reject_types()
+    assert DEFAULT_REJECT_TYPES == ('Artefact',)
+    assert PRE_4_8_DEFAULT_REJECT_TYPES == ('Artefact', 'Arousal', 'Move')
     assert 'Resp' in KNOWN_REJECT_TYPES and 'Snore' in KNOWN_REJECT_TYPES
-    assert 'Resp' not in DEFAULT_REJECT_TYPES, "Resp must stay opt-in"
-    assert 'Snore' not in DEFAULT_REJECT_TYPES, "Snore must stay opt-in"
+    for opt_in in ('Arousal', 'Move', 'Resp', 'Snore'):
+        assert opt_in not in DEFAULT_REJECT_TYPES, f"{opt_in} must be opt-in"
     print(f"   [ok] default reject set is {resolve_reject_types()}; "
-          f"Resp/Snore opt-in")
+          f"Arousal/Move/Resp/Snore opt-in")
 
     # The booleans subtract from / add to the set; they never define it.
-    assert resolve_reject_types(reject_arousals=False) == ('Artefact', 'Move')
-    assert resolve_reject_types(reject_artifacts=False) == ('Arousal', 'Move')
+    assert resolve_reject_types(reject_arousals=False) == ('Artefact',)
+    assert resolve_reject_types(reject_arousals=True) == ('Artefact', 'Arousal')
+    assert resolve_reject_types(reject_artifacts=False) == ()
+    assert resolve_reject_types(OLD, reject_arousals=False) == \
+        ('Artefact', 'Move')
     assert resolve_reject_types(['Artefact'], reject_arousals=True) == \
         ('Artefact', 'Arousal')
     assert resolve_reject_types([]) == ()
@@ -5108,12 +5113,14 @@ def test_reject_types_is_first_class():
                 _fail("the new primary key does not enforce uniqueness")
             conn.rollback()
 
-            # The 4.4 default set is a DIFFERENT row, not a replacement of the
-            # pre-4.4 one. This is the whole point of the key change.
+            # The 4.4-4.7 default set is a DIFFERENT row, not a replacement
+            # of the pre-4.4 one. This is the whole point of the key change.
             dbwrite.record_analysed_time(conn, 'sub-R', 'NREM2', 1700.0,
-                                         artefact_seconds_excluded=100.0)
+                                         artefact_seconds_excluded=100.0,
+                                         reject_types=OLD)
             dbwrite.record_analysed_time(conn, 'sub-R', 'NREM3', 1150.0,
-                                         artefact_seconds_excluded=50.0)
+                                         artefact_seconds_excluded=50.0,
+                                         reject_types=OLD)
             assert conn.execute(
                 "SELECT analysed_seconds FROM analysed_time WHERE stage='NREM2'"
                 " AND reject_types='Arousal,Artefact'").fetchone()[0] == 1800.0
@@ -5180,25 +5187,29 @@ def test_reject_types_is_first_class():
         else:
             _fail("a missing reject set silently produced a density")
 
-        # With nothing requested and THREE sets on record, the library default
-        # is used and every set found is named.
-        records = []
-
-        class _Capture(logging.Handler):
-            def emit(self, record):
-                records.append(record.getMessage())
-
-        log = logging.getLogger('tw_reject_test')
-        log.setLevel(logging.WARNING)
-        log.addHandler(_Capture())
-        df = event_density(db, event_type='spindle', method='Moelle2011',
-                           stage=['NREM2'], subject='sub-R', logger_=log)
-        warned = [m for m in records if 'different reject sets' in m]
-        assert warned, records
-        assert 'Arousal,Artefact' in warned[0] and 'Artefact' in warned[0]
-        assert df.iloc[0]['reject_types'] == 'Arousal,Artefact,Move', df.iloc[0]
-        print(f"   [ok] an unqualified call on a mixed database warns and "
-              f"uses the default: {warned[0][:96]}...")
+        # With nothing requested and THREE sets stored, no set is guessed:
+        # the read raises, naming every set found, for density (either
+        # missing= mode) and for read_analysed_time.
+        for call in (
+                lambda: event_density(db, event_type='spindle',
+                                      method='Moelle2011', stage=['NREM2'],
+                                      subject='sub-R'),
+                lambda: event_density(db, event_type='spindle',
+                                      method='Moelle2011', stage=['NREM2'],
+                                      subject='sub-R', missing='nan'),
+                lambda: dbwrite.read_analysed_time(db)):
+            try:
+                call()
+            except ValueError as e:
+                msg = str(e)
+                assert 'different reject sets' in msg, msg
+                assert "'Arousal,Artefact'" in msg and "'Artefact'" in msg
+                assert 'reject_types=' in msg, msg
+            else:
+                _fail("an unqualified read on a multi-set database "
+                      "guessed a set")
+        print(f"   [ok] an unqualified read on a multi-set database "
+              f"raises and names the sets: {msg[:96]}...")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -5286,6 +5297,687 @@ def test_reject_types_is_first_class():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_old_default_database_after_4_8():
+    """36b: a database made under the 4.4-4.7 default still reads correctly.
+
+    4.8 reduced the default reject set to ``('Artefact',)``. A database whose
+    runs used ``('Artefact', 'Arousal', 'Move')`` must, with no argument:
+
+    1. read its own denominator (not the new default's, not nothing);
+    2. refuse a same-scope re-detection under the new default, naming the
+       stored set, and leave every old row in place;
+    3. accept a same-scope re-detection that passes the old set;
+    4. keep a new-default run of ANOTHER scope separate; from then on the
+       database stores two sets, so every unqualified read raises and names
+       both, and ``reject_types=`` reads each scope's own denominator;
+    5. do the same for a channel that ran and fired nothing.
+    """
+    print("\n36b. Testing an old-default (4.4-4.7) database under the 4.8 "
+          "default:")
+
+    import logging
+    from turtlewave_hdEEG import dbwrite, ParalEvents
+    from turtlewave_hdEEG.density import event_density
+    from turtlewave_hdEEG.utils import PRE_4_8_DEFAULT_REJECT_TYPES
+
+    OLD = list(PRE_4_8_DEFAULT_REJECT_TYPES)
+    tmp = tempfile.mkdtemp(prefix='tw_old_default_')
+    try:
+        dataset, annot = _synthetic_recording(
+            tmp, ('NREM2', 'NREM2', 'NREM2', 'NREM2'))
+        # An arousal, so the old and new denominators differ by its 10 s.
+        annot.add_event('Arousal', (35.0, 45.0))
+        work = os.path.join(tmp, 'wonambi')
+        os.makedirs(work, exist_ok=True)
+        db = os.path.join(work, 'neural_events.db')
+        pe = ParalEvents(dataset, annot, log_level=logging.CRITICAL)
+        kw = dict(method='Moelle2011', chan=['Cz'], frequency=(11, 16),
+                  stage=['NREM2'], json_dir=work, db_path=db,
+                  subject='sub-T', cat=(1, 1, 1, 0))
+
+        def snapshot():
+            conn = sqlite3.connect(db)
+            try:
+                return (
+                    sorted(conn.execute(
+                        "SELECT uuid, freq_lower FROM events").fetchall()),
+                    sorted(conn.execute(
+                        "SELECT stage, reject_types, analysed_seconds "
+                        "FROM analysed_time").fetchall()))
+            finally:
+                conn.close()
+
+        # --- a 4.7-style run --------------------------------------------
+        assert pe.detect_spindles(reject_types=OLD, **kw), "no spindles"
+        before = snapshot()
+        old_sec = before[1][0][2]
+        assert [r[1] for r in before[1]] == ['Arousal,Artefact,Move'], before
+
+        # (1) unqualified reads find the stored set.
+        df = event_density(db, event_type='spindle', method='Moelle2011',
+                           stage=['NREM2'], subject='sub-T')
+        assert df.iloc[0]['reject_types'] == 'Arousal,Artefact,Move', df
+        assert abs(df.iloc[0]['analysed_minutes'] - old_sec / 60.0) < 1e-9
+        stored = dbwrite.read_analysed_time(db)
+        assert [v['reject_types'] for v in stored.values()] == \
+            ['Arousal,Artefact,Move'], stored
+        print(f"   [ok] unqualified density and read_analysed_time use the "
+              f"stored set ({old_sec:.0f} s analysed)")
+        # The review -> re-detect driver takes the set from here.
+        rec = dbwrite.recover_run_scope(db, 'spindle', 'Moelle2011', 11, 16)
+        assert sorted(rec['reject_types']) == sorted(OLD), rec['reject_types']
+        print(f"   [ok] recover_run_scope gives a re-run the original set "
+              f"{rec['reject_types']}")
+
+        # (2) same scope, new default: refused, nothing changed.
+        try:
+            pe.detect_spindles(**kw)
+        except ValueError as e:
+            msg = str(e)
+            assert "reject_types=['Arousal', 'Artefact', 'Move']" in msg, msg
+            assert '4.8' in msg, msg
+        else:
+            _fail("a new-default run over an old-default scope was accepted")
+        assert snapshot() == before, "the refused run changed the database"
+        # A caller who NAMED the differing set did not inherit the default,
+        # so the refusal must not blame the 4.8 default change.
+        try:
+            pe.detect_spindles(reject_types=['Artefact'], **kw)
+        except ValueError as e:
+            msg = str(e)
+            assert "reject_types=['Arousal', 'Artefact', 'Move']" in msg, msg
+            assert '4.8 changed the default' not in msg, msg
+        else:
+            _fail("an explicit differing set over an old-default scope was "
+                  "accepted")
+        assert snapshot() == before, "the refused run changed the database"
+        print("   [ok] a same-scope run under the new default is refused, "
+              "names the stored set, and changes nothing; the 4.8 note is "
+              "given only when no set was passed")
+
+        # (3) same scope, old set passed: accepted, still one key.
+        assert pe.detect_spindles(reject_types=OLD, **kw)
+        again = snapshot()
+        assert [r[1] for r in again[1]] == ['Arousal,Artefact,Move'], again
+        assert len(again[0]) == len(before[0]), (again[0], before[0])
+        print("   [ok] passing the stored set re-detects the scope in place")
+
+        # (4) another scope (band) under the new default: kept apart.
+        kw_new = dict(kw, frequency=(12, 15))
+        pe.detect_spindles(**kw_new)
+        after = snapshot()
+        keys = sorted({r[1] for r in after[1]})
+        assert keys == ['Arousal,Artefact,Move', 'Artefact'], after[1]
+        assert [r for r in after[1] if r[1] == 'Arousal,Artefact,Move'] == \
+            before[1], "old-key denominator rows changed"
+        assert [u for u in after[0] if u[1] == 11.0] == \
+            [u for u in again[0] if u[1] == 11.0], "old-key events changed"
+        new_sec = [r[2] for r in after[1] if r[1] == 'Artefact'][0]
+        assert abs((new_sec - old_sec) - 10.0) < 0.5, (old_sec, new_sec)
+
+        # Two sets are now stored, so the reader does not guess which one a
+        # count belongs to: every unqualified read raises and names both, and
+        # an explicit reject_types reads its own run's denominator.
+        def _raises_naming_both(**kw):
+            try:
+                event_density(db, event_type='spindle', method='Moelle2011',
+                              stage=['NREM2'], subject='sub-T', **kw)
+            except ValueError as e:
+                msg = str(e)
+                assert "'Arousal,Artefact,Move'" in msg and "'Artefact'" in msg
+                assert 'reject_types=' in msg, msg
+            else:
+                _fail(f"an unqualified read of a two-set database was "
+                      f"answered ({kw})")
+
+        for kw_read in ({'freq_lower': 11, 'freq_upper': 16},
+                        {'freq_lower': 12, 'freq_upper': 15}, {},
+                        {'missing': 'nan'}):
+            _raises_naming_both(**kw_read)
+        try:
+            dbwrite.read_analysed_time(db)
+        except ValueError:
+            pass
+        else:
+            _fail("read_analysed_time answered a two-set database unqualified")
+        old_df = event_density(db, event_type='spindle', method='Moelle2011',
+                               stage=['NREM2'], subject='sub-T',
+                               freq_lower=11, freq_upper=16, reject_types=OLD)
+        assert old_df.iloc[0]['reject_types'] == 'Arousal,Artefact,Move'
+        assert abs(old_df.iloc[0]['analysed_minutes'] - old_sec / 60.0) < 1e-9
+        new_df = event_density(db, event_type='spindle', method='Moelle2011',
+                               stage=['NREM2'], subject='sub-T', freq_lower=12,
+                               freq_upper=15, reject_types=['Artefact'],
+                               missing='nan')
+        if len(new_df):
+            assert new_df.iloc[0]['reject_types'] == 'Artefact', new_df
+            assert abs(new_df.iloc[0]['analysed_minutes']
+                       - new_sec / 60.0) < 1e-9
+        print(f"   [ok] a new-default run of another band adds 'Artefact' "
+              f"rows ({new_sec:.0f} s) beside the old ones; unqualified reads "
+              f"now raise and name both sets; reject_types= reads each "
+              f"band's own denominator")
+
+        # (5) a channel that ran in the old scope and fired nothing: an
+        # unqualified read raises too (nothing is inferred from
+        # detection_runs), and the explicit old set gives its 0 events over
+        # the old run's time.
+        conn = dbwrite.open_write_connection(db)
+        try:
+            dbwrite.upsert_processing_status(
+                conn, 'spindle', 'C4', 'Moelle2011', 11.0, 16.0, 'NREM2',
+                True, error_message='No events detected')
+            conn.commit()
+        finally:
+            conn.close()
+        _raises_naming_both(channel='C4', freq_lower=11, freq_upper=16)
+        z_df = event_density(db, event_type='spindle', method='Moelle2011',
+                             channel='C4', stage=['NREM2'], subject='sub-T',
+                             freq_lower=11, freq_upper=16, reject_types=OLD)
+        assert len(z_df) == 1 and z_df.iloc[0]['n_events'] == 0, z_df
+        assert abs(z_df.iloc[0]['analysed_minutes'] - old_sec / 60.0) < 1e-9
+        print(f"   [ok] a channel that fired nothing raises unqualified and "
+              f"reads 0 events over {old_sec:.0f} s with reject_types=OLD")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_pre_4_4_database_unqualified_read():
+    """36c: a 4.3-shaped database, never opened by 4.4+, reads its own set.
+
+    Its ``analysed_time`` and ``detection_runs`` have no ``reject_types``
+    column, only ``reject_artifacts`` / ``reject_arousals``. An unqualified
+    read must resolve the set those booleans name (for every pair), not the
+    4.8 default, because it is the only set stored; a database holding two
+    pairs must raise, not guess, including through the deprecated booleans
+    when both pairs fit them.
+    """
+    print("\n36c. Testing unqualified reads of a pre-4.4 database:")
+    import json
+    import logging
+    from turtlewave_hdEEG import dbwrite, ParalSWA
+    from turtlewave_hdEEG.density import event_density
+
+    def build(tmp, pairs):
+        """One spindle run on C3 (3 events), one NREM2 row per pair."""
+        db = os.path.join(tmp, 'neural_events.db')
+        ParalSWA(None, None, log_level=logging.CRITICAL
+                 ).initialize_sqlite_database(db)
+        conn = dbwrite.open_write_connection(db)
+        dbwrite.ensure_direct_write_schema(conn)
+        dbwrite.record_run(conn, 'run-1', 'spindle', 'Moelle2011', 'cit',
+                           json.dumps({'frequency': [11.0, 16.0]}), 'None',
+                           'normal', 'NREM2', subject='sub-R',
+                           reject_types=['Artefact'])
+        for i in range(3):
+            t = 100.0 + 5 * i
+            conn.execute(
+                "INSERT INTO events (uuid, event_type, channel, start_time, "
+                "end_time, duration, stage, method, freq_lower, freq_upper, "
+                "run_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (dbwrite.event_uuid5('spindle', 'C3', t, 'Moelle2011', 11.0,
+                                     16.0, 'NREM2'), 'spindle', 'C3', t,
+                 t + 1, 1.0, 'NREM2', 'Moelle2011', 11.0, 16.0, 'run-1'))
+        dbwrite.upsert_processing_status(conn, 'spindle', 'C3', 'Moelle2011',
+                                         11.0, 16.0, 'NREM2', True)
+        conn.commit()
+        # Rewrite both tables to the 4.3 shape: booleans, no reject_types.
+        for v in [r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='view'")]:
+            conn.execute(f"DROP VIEW {v}")
+        conn.execute("DROP TABLE analysed_time")
+        conn.execute(
+            "CREATE TABLE analysed_time (subject TEXT, stage TEXT, "
+            "reject_artifacts INTEGER, reject_arousals INTEGER, "
+            "analysed_seconds REAL, artefact_seconds_excluded REAL, "
+            "epoch_length REAL, source TEXT, annotation_file TEXT, "
+            "turtlewave_version TEXT, processing_timestamp TEXT, "
+            "PRIMARY KEY (subject, stage, reject_artifacts, reject_arousals))")
+        for n, (a, r) in enumerate(pairs):
+            conn.execute(
+                "INSERT INTO analysed_time (subject, stage, reject_artifacts, "
+                "reject_arousals, analysed_seconds, artefact_seconds_excluded,"
+                " source) VALUES ('sub-R', 'NREM2', ?, ?, ?, 0, 'test')",
+                (a, r, 1800.0 + 600.0 * n))
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(detection_runs)")
+                if r[1] != 'reject_types']
+        conn.execute(f"CREATE TABLE dr2 AS SELECT {','.join(cols)} "
+                     f"FROM detection_runs")
+        conn.execute("UPDATE dr2 SET reject_artifacts = ?, reject_arousals = ?",
+                     pairs[0])
+        conn.execute("DROP TABLE detection_runs")
+        conn.execute("ALTER TABLE dr2 RENAME TO detection_runs")
+        conn.commit()
+        conn.close()
+        return db
+
+    for pair, want in (((1, 1), 'Arousal,Artefact'), ((1, 0), 'Artefact'),
+                       ((0, 1), 'Arousal'), ((0, 0), '')):
+        tmp = tempfile.mkdtemp(prefix='tw_pre44_')
+        try:
+            db = build(tmp, [pair])
+            for kw in ({}, {'missing': 'nan'}):
+                df = event_density(db, event_type='spindle', stage=['NREM2'],
+                                   **kw)
+                assert len(df) == 1, df
+                row = df.iloc[0]
+                assert row['reject_types'] == want, (pair, row)
+                assert row['n_events'] == 3, row
+                assert abs(row['analysed_minutes'] - 30.0) < 1e-9, (pair, row)
+            stored = dbwrite.read_analysed_time(db)
+            assert {k: (v['analysed_seconds'], v['reject_types'])
+                    for k, v in stored.items()} == \
+                {('sub-R', 'NREM2'): (1800.0, want)}, (pair, stored)
+            c = sqlite3.connect(db)
+            try:
+                assert 'reject_types' not in dbwrite._table_columns(
+                    c, 'analysed_time'), "a reader migrated the table"
+            finally:
+                c.close()
+            print(f"   [ok] pair {pair}: density and read_analysed_time use "
+                  f"{want or '<nothing rejected>'!r} (30.0 min)")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    tmp = tempfile.mkdtemp(prefix='tw_pre44_two_')
+    try:
+        db = build(tmp, [(1, 1), (1, 0)])
+        for call in (lambda: event_density(db, event_type='spindle',
+                                           stage=['NREM2']),
+                     lambda: event_density(db, event_type='spindle',
+                                           stage=['NREM2'], missing='nan'),
+                     lambda: dbwrite.read_analysed_time(db)):
+            try:
+                call()
+            except ValueError as e:
+                msg = str(e)
+                assert "'Arousal,Artefact'" in msg and "'Artefact'" in msg, msg
+                assert 'reject_types=' in msg, msg
+            else:
+                _fail("a pre-4.4 database holding two boolean pairs was read "
+                      "without a reject set being named")
+        df = event_density(db, event_type='spindle', stage=['NREM2'],
+                           reject_types=['Artefact'])
+        assert abs(df.iloc[0]['analysed_minutes'] - 40.0) < 1e-9, df
+        # The deprecated booleans constrain membership only: Artefact=True
+        # fits both stored pairs (raise), Arousal=False fits one (its row).
+        try:
+            event_density(db, event_type='spindle', stage=['NREM2'],
+                          reject_artifacts=True)
+        except ValueError as e:
+            assert 'reject_types=' in str(e), str(e)
+        else:
+            _fail("reject_artifacts=True fitting two stored sets was answered")
+        df = event_density(db, event_type='spindle', stage=['NREM2'],
+                           reject_arousals=False)
+        assert df.iloc[0]['reject_types'] == 'Artefact', df
+        assert abs(df.iloc[0]['analysed_minutes'] - 40.0) < 1e-9, df
+        print("   [ok] two stored pairs raise and name both; "
+              "reject_types=['Artefact'] reads its own row (40.0 min); the "
+              "booleans raise when two sets fit and read the one that fits")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_unqualified_read_never_guesses():
+    """36d: with no reject set named, a two-set database is never read.
+
+    The three cases the 4.8 reject-set gate found reading the wrong set
+    silently when the reader inferred the set from ``detection_runs``. With
+    no inference, each raises naming both stored sets, and ``reject_types=``
+    reads the right denominator. A database storing ONE set reads it.
+    """
+    print("\n36d. Testing that an unqualified read never guesses the set:")
+    import json
+    import logging
+    from turtlewave_hdEEG import dbwrite, ParalSWA, ParalEvents
+    from turtlewave_hdEEG.density import event_density
+    from turtlewave_hdEEG.utils import PRE_4_8_DEFAULT_REJECT_TYPES
+
+    OLD = list(PRE_4_8_DEFAULT_REJECT_TYPES)
+    A = ['Artefact']
+    SP = ('spindle', 'Moelle2011', 11.0, 16.0)
+
+    def add_run(conn, et, method, lo, hi, key, chans=('C3',), secs=None,
+                link=True, stages='NREM2', params=None):
+        run_id = f"run-{et}-{lo}-{','.join(key)}"
+        dbwrite.record_run(
+            conn, run_id, et, method, 'cit',
+            json.dumps({'frequency': [lo, hi], 'reject_types': key}
+                       if params is None else params),
+            'None', 'normal', stages, subject='sub-R', reject_types=key)
+        for chan in chans:
+            for i in range(3):
+                t = 100.0 + 5.0 * i
+                conn.execute(
+                    "INSERT INTO events (uuid, event_type, channel, "
+                    "start_time, end_time, duration, stage, method, "
+                    "freq_lower, freq_upper, run_id) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (dbwrite.event_uuid5(et, chan, t, method, lo, hi,
+                                         'NREM2'), et, chan, t, t + 1, 1.0,
+                     'NREM2', method, lo, hi, run_id if link else None))
+            dbwrite.upsert_processing_status(conn, et, chan, method, lo, hi,
+                                             'NREM2', True)
+        if secs:
+            dbwrite.record_analysed_time(conn, 'sub-R', 'NREM2', secs,
+                                         artefact_seconds_excluded=0.0,
+                                         reject_types=key)
+
+    def build(tmp, runs, sql=()):
+        db = os.path.join(tmp, 'neural_events.db')
+        ParalSWA(None, None, log_level=logging.CRITICAL
+                 ).initialize_sqlite_database(db)
+        conn = dbwrite.open_write_connection(db)
+        try:
+            dbwrite.ensure_direct_write_schema(conn)
+            for args, kw in runs:
+                add_run(conn, *args, **kw)
+            for q in sql:
+                conn.execute(q)
+            conn.commit()
+        finally:
+            conn.close()
+        return db
+
+    def must_raise(db, **kw):
+        try:
+            event_density(db, subject='sub-R', **kw)
+        except ValueError as e:
+            msg = str(e)
+            assert "'Arousal,Artefact,Move'" in msg and "'Artefact'" in msg, msg
+            assert 'reject_types=' in msg, msg
+        else:
+            _fail(f"an unqualified read of a two-set database was answered "
+                  f"({kw})")
+
+    def minutes(db, key, **kw):
+        df = event_density(db, subject='sub-R', reject_types=key, **kw)
+        return sorted(set(df['analysed_minutes']))
+
+    N2 = dict(event_type='spindle', stage=['NREM2'])
+    # superset2: an old run whose scope a newer run's lookup only loosely
+    # matched (per-epoch stage list, or no band in params_json), beside a
+    # 4.8 run on another channel of the same scope.
+    for name, run_kw, sql in (
+            ('per-epoch stages', dict(stages="['NREM2', 'NREM3']"),
+             ("DELETE FROM db_meta WHERE key LIKE '%stage%'",)),
+            ('no band recorded', dict(params={}), ())):
+        tmp = tempfile.mkdtemp(prefix='tw_noguess_')
+        try:
+            db = build(tmp, [((*SP, OLD), dict(secs=1800., chans=('C1',),
+                                               **run_kw)),
+                             ((*SP, A), dict(secs=2400., chans=('C2',)))],
+                       sql)
+            for kw in (N2, dict(N2, channel='C1'), dict(N2, channel='C2')):
+                must_raise(db, **kw)
+            assert minutes(db, OLD, channel='C1', **N2) == [30.0]
+            assert minutes(db, A, channel='C2', **N2) == [40.0]
+            print(f"   [ok] old run with {name} + 4.8 run on another channel: "
+                  f"unqualified reads raise; reject_types= gives 30 / 40 min")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    # unlinked: CSV-imported events with no run row beside a 4.8 run.
+    SW = ('slow_wave', 'Staresina2015', 0.5, 1.25)
+    SP2 = ('spindle', 'Moelle2011', 12.0, 15.0)
+    for name, second, reads in (
+            ('CSV spindle + 4.8 slow-wave run', SW,
+             (dict(stage=['NREM2']), dict(), dict(stage=['NREM2'],
+                                                  missing='nan'), N2)),
+            ('CSV spindle 11-16 + 4.8 spindle 12-15 run', SP2,
+             (N2, dict(N2, channel='C3'),
+              dict(N2, freq_lower=11, freq_upper=16)))):
+        tmp = tempfile.mkdtemp(prefix='tw_noguess_')
+        try:
+            db = build(tmp, [((*SP, OLD), dict(secs=1800., link=False)),
+                             ((*second, A), dict(secs=2400., chans=('C5',)))],
+                       ("DELETE FROM detection_runs WHERE event_type = "
+                        "'spindle' AND run_id LIKE 'run-spindle-11.0%'",))
+            for kw in reads:
+                must_raise(db, **kw)
+            assert minutes(db, OLD, freq_lower=11, freq_upper=16, **N2) == \
+                [30.0]
+            print(f"   [ok] {name}: {len(reads)} unqualified reads raise; "
+                  f"reject_types=OLD gives the CSV rows 30 min")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    # e2e_loose: a real old-set run relabelled to look pre-4.3 (per-epoch
+    # stages, channel C1), then a 4.8 default run on Cz.
+    tmp = tempfile.mkdtemp(prefix='tw_noguess_e2e_')
+    try:
+        ds, an = _synthetic_recording(tmp, ('NREM2',) * 4)
+        an.add_event('Arousal', (35.0, 45.0))
+        an.add_event('Move', (65.0, 70.0))
+        work = os.path.join(tmp, 'w')
+        os.makedirs(work)
+        db = os.path.join(work, 'neural_events.db')
+        pe = ParalEvents(ds, an, log_level=logging.CRITICAL)
+        kw = dict(method='Moelle2011', chan=['Cz'], frequency=(11, 16),
+                  stage=['NREM2'], json_dir=work, db_path=db,
+                  subject='sub-T', cat=(1, 1, 1, 0))
+        assert pe.detect_spindles(reject_types=OLD, **kw), "no spindles"
+        c = sqlite3.connect(db)
+        c.execute("UPDATE events SET channel='C1'")
+        c.execute("UPDATE processing_status SET channel='C1'")
+        c.execute("UPDATE detection_runs SET stages=?",
+                  ("['NREM2', 'NREM3']",))
+        c.execute("DELETE FROM db_meta WHERE key='stage_format'")
+        c.commit()
+        old_sec = c.execute("SELECT analysed_seconds FROM analysed_time"
+                            ).fetchone()[0]
+        c.close()
+        # One set stored: the unqualified read uses it.
+        df = event_density(db, event_type='spindle', stage=['NREM2'],
+                           subject='sub-T')
+        assert set(df['reject_types']) == {'Arousal,Artefact,Move'}, df
+        assert abs(df.iloc[0]['analysed_minutes'] - old_sec / 60.) < 1e-9
+        try:
+            pe.detect_spindles(**kw)
+            accepted = True
+        except ValueError:
+            accepted = False
+        c = sqlite3.connect(db)
+        keys = sorted(r[0] for r in c.execute(
+            "SELECT DISTINCT reject_types FROM analysed_time"))
+        c.close()
+        if len(keys) > 1:
+            for ch in (None, 'C1', 'Cz'):
+                try:
+                    event_density(db, event_type='spindle', stage=['NREM2'],
+                                  subject='sub-T', channel=ch)
+                except ValueError as e:
+                    assert 'reject_types=' in str(e), str(e)
+                else:
+                    _fail(f"two-set read answered (channel={ch})")
+            c1 = event_density(db, event_type='spindle', stage=['NREM2'],
+                               subject='sub-T', channel='C1',
+                               reject_types=OLD)
+            assert abs(c1.iloc[0]['analysed_minutes'] - old_sec / 60.) < 1e-9
+        print(f"   [ok] real run: one stored set reads it "
+              f"({old_sec:.0f} s); the 4.8 Cz run was "
+              f"{'accepted' if accepted else 'refused'}, stored sets {keys}, "
+              f"and no unqualified read of the result guesses")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_reject_set_switch_by_replace():
+    """36e: after a montage replace switches the set, the new set is usable.
+
+    ``detection_runs`` keeps the replaced run's row. Check 4 used to count
+    it, so after a replace from the 4.4-4.7 set to ``('Artefact',)`` every
+    later run on that scope was refused under EITHER set. Only runs that
+    still own an event row count now: the new set re-runs, the old is refused.
+    """
+    print("\n36e. Testing a reject-set switch made by replace_channels:")
+    import logging
+    from turtlewave_hdEEG import ParalEvents
+    from turtlewave_hdEEG.utils import PRE_4_8_DEFAULT_REJECT_TYPES
+
+    OLD = list(PRE_4_8_DEFAULT_REJECT_TYPES)
+    tmp = tempfile.mkdtemp(prefix='tw_replace_switch_')
+    try:
+        ds, an = _synthetic_recording(tmp, ('NREM2',) * 4)
+        an.add_event('Arousal', (35.0, 45.0))
+        work = os.path.join(tmp, 'w')
+        os.makedirs(work)
+        db = os.path.join(work, 'neural_events.db')
+        pe = ParalEvents(ds, an, log_level=logging.CRITICAL)
+        kw = dict(method='Moelle2011', chan=['Cz'], frequency=(11, 16),
+                  stage=['NREM2'], json_dir=work, db_path=db,
+                  subject='sub-T', cat=(1, 1, 1, 0))
+        assert pe.detect_spindles(reject_types=OLD, **kw), "no spindles"
+        assert pe.detect_spindles(reject_types=['Artefact'],
+                                  replace_channels=['Cz'], **kw)
+        # The same (new) set again: an ordinary idempotent re-run.
+        assert pe.detect_spindles(reject_types=['Artefact'], **kw)
+        try:
+            pe.detect_spindles(reject_types=OLD, **kw)
+        except ValueError as e:
+            assert "reject_types=['Artefact']" in str(e), str(e)
+        else:
+            _fail("a run under the replaced set was accepted over the new "
+                  "set's rows")
+        c = sqlite3.connect(db)
+        try:
+            live = c.execute(
+                "SELECT DISTINCT d.reject_types FROM events e JOIN "
+                "detection_runs d ON d.run_id = e.run_id").fetchall()
+        finally:
+            c.close()
+        assert live == [('Artefact',)], live
+        print("   [ok] after replacing OLD with 'Artefact', an 'Artefact' "
+              "re-run is accepted and an OLD run is refused")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_pac_rows_record_their_reject_set():
+    """36f: pac_coupling keys on the reject set (4.8).
+
+    A pre-4.8 table is migrated in place: its rows are kept and labelled
+    ``PAC_REJECT_NOT_RECORDED`` (their set was never stored), a view over it
+    survives, the journal mode is untouched, and a second open is a no-op.
+    A run under another set adds rows beside the stored ones; the same set
+    replaces its own. An insert that names no set (an older TurtleWave
+    writing into a migrated database) gets the not-recorded label.
+    """
+    print("\n36f. Testing reject_types on pac_coupling:")
+    import logging
+    from turtlewave_hdEEG import dbwrite, ParalPAC
+
+    NR = dbwrite.PAC_REJECT_NOT_RECORDED
+    tmp = tempfile.mkdtemp(prefix='tw_pac_reject_')
+    try:
+        db = os.path.join(tmp, 'neural_events.db')
+        # The 4.7 table, verbatim apart from comments.
+        c = sqlite3.connect(db)
+        c.execute("PRAGMA journal_mode = DELETE")
+        c.execute(
+            "CREATE TABLE pac_coupling (subject TEXT NOT NULL, channel TEXT "
+            "NOT NULL, event_type TEXT NOT NULL, method TEXT NOT NULL, stage "
+            "TEXT NOT NULL, phase_freq_lower REAL NOT NULL, phase_freq_upper "
+            "REAL NOT NULL, amp_freq_lower REAL NOT NULL, amp_freq_upper REAL "
+            "NOT NULL, mi_raw REAL, mi_norm REAL, median_mi_pval REAL, "
+            "preferred_phase_rad REAL, preferred_phase_deg REAL, "
+            "mean_vector_length REAL, rho REAL, rayleigh_z REAL, rayleigh_p "
+            "REAL, n_events INTEGER NOT NULL, idpac TEXT, ref_chan TEXT, "
+            "invert INTEGER, turtlewave_version TEXT, processing_timestamp "
+            "TEXT, source_path TEXT, PRIMARY KEY (subject, channel, "
+            "event_type, method, stage, phase_freq_lower, phase_freq_upper, "
+            "amp_freq_lower, amp_freq_upper))")
+        for ch in ('C3', 'C4'):
+            c.execute(
+                "INSERT INTO pac_coupling (subject, channel, event_type, "
+                "method, stage, phase_freq_lower, phase_freq_upper, "
+                "amp_freq_lower, amp_freq_upper, mi_raw, n_events) VALUES "
+                "('sub-P', ?, 'slow_wave', 'Staresina2015', 'NREM2', 0.5, "
+                "1.25, 11.0, 16.0, 0.11, 100)", (ch,))
+        c.execute("CREATE VIEW v_user_pac AS SELECT channel, mi_raw "
+                  "FROM pac_coupling")
+        c.commit()
+        c.close()
+
+        def state():
+            c = sqlite3.connect(db)
+            try:
+                pk = [r[1] for r in sorted(
+                    c.execute("PRAGMA table_info(pac_coupling)"),
+                    key=lambda r: r[5]) if r[5]]
+                rows = c.execute(
+                    "SELECT channel, reject_types, mi_raw FROM pac_coupling "
+                    "ORDER BY 1, 2").fetchall()
+                return (pk, rows, c.execute(
+                    "PRAGMA journal_mode").fetchone()[0], c.execute(
+                    "SELECT COUNT(*) FROM v_user_pac").fetchone()[0])
+            finally:
+                c.close()
+
+        for i in (1, 2):
+            conn = dbwrite.open_write_connection(db)
+            try:
+                dbwrite.ensure_direct_write_schema(conn)
+            finally:
+                conn.close()
+            pk, rows, journal, n_view = state()
+            assert pk[-1] == 'reject_types' and len(pk) == 10, pk
+            assert rows == [('C3', NR, 0.11), ('C4', NR, 0.11)], rows
+            assert journal == 'delete', journal
+            assert n_view == 2, n_view
+        print(f"   [ok] a 4.7 table migrates: key gains reject_types, rows "
+              f"kept as {NR!r}, view kept, journal 'delete' kept; the second "
+              f"open changes nothing")
+
+        class _FakeDataset:
+            filename = os.path.join(tmp, 'x.set')
+            header = {'s_freq': 100.0}
+
+        pac = ParalPAC(dataset=_FakeDataset(), rootpath=tmp,
+                       log_level=logging.CRITICAL)
+
+        def store(mi, **kw):
+            return pac.store_pac_to_database(
+                db_path=db, subject='sub-P', event_type='slow_wave',
+                method='Staresina2015', stage='NREM2', phase_freq=(0.5, 1.25),
+                amp_freq=(11.0, 16.0), idpac=(1, 2, 4),
+                results={'C3': {'0.5-1.25Hz_11-16Hz': {
+                    'mi_raw': mi, 'n_segments': 90, 'amp_file': 'x.npy'}}},
+                **kw)
+
+        st = store(0.22, reject_types=['Artefact'])
+        assert (st['added'], st['updated']) == (1, 0), st
+        st = store(0.23, reject_types=('Artefact',))
+        assert (st['added'], st['updated']) == (0, 1), st
+        st = store(0.24, reject_types=[])
+        assert (st['added'], st['updated']) == (1, 0), st
+        rows = state()[1]
+        assert rows == [('C3', '', 0.24), ('C3', NR, 0.11),
+                        ('C3', 'Artefact', 0.23), ('C4', NR, 0.11)], rows
+        print("   [ok] another set adds rows beside the stored ones; the same "
+              "set replaces its own; '' (reject nothing) is its own set")
+
+        # An older TurtleWave inserts without the column: labelled NR, and
+        # its INSERT OR REPLACE replaces only the NR row.
+        c = sqlite3.connect(db)
+        c.execute(
+            "INSERT OR REPLACE INTO pac_coupling (subject, channel, "
+            "event_type, method, stage, phase_freq_lower, phase_freq_upper, "
+            "amp_freq_lower, amp_freq_upper, mi_raw, n_events) VALUES "
+            "('sub-P', 'C3', 'slow_wave', 'Staresina2015', 'NREM2', 0.5, "
+            "1.25, 11.0, 16.0, 0.99, 100)")
+        c.commit()
+        c.close()
+        rows = state()[1]
+        assert ('C3', NR, 0.99) in rows and ('C3', 'Artefact', 0.23) in rows
+        assert len(rows) == 4, rows
+        print("   [ok] an insert naming no set (older version) is labelled "
+              "not recorded and leaves the other sets' rows alone")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 class _ListHandler:
     """Collect formatted log records from one logger (test helper)."""
 
@@ -5304,6 +5996,68 @@ class _ListHandler:
 
     def close(self):
         self.logger.removeHandler(self.handler)
+
+
+def test_scoring_changed_warning_caps_channels():
+    """36g: the scoring_changed warning names at most 12 channels.
+
+    On a 256-channel montage it listed every channel. 15 channels detected
+    under another scoring than the denominator's: the warning names 12 and
+    says "and 3 more", and all 15 rows still carry scoring_changed=True.
+    """
+    print("\n36g. Testing the capped scoring_changed channel list:")
+    import json
+    import logging
+    from turtlewave_hdEEG import dbwrite, ParalSWA
+    from turtlewave_hdEEG.density import event_density, _capped_names
+
+    assert _capped_names(['b', 'a']) == 'a, b'
+    assert _capped_names([f'E{i:03d}' for i in range(1, 14)]).endswith(
+        'E012 and 1 more')
+    tmp = tempfile.mkdtemp(prefix='tw_cap_')
+    cap = _ListHandler('tw_test_cap')
+    try:
+        db = os.path.join(tmp, 'neural_events.db')
+        ParalSWA(None, None, log_level=logging.CRITICAL
+                 ).initialize_sqlite_database(db)
+        conn = dbwrite.open_write_connection(db)
+        try:
+            dbwrite.ensure_direct_write_schema(conn)
+            dbwrite.record_run(conn, 'r1', 'spindle', 'Moelle2011', 'c',
+                               json.dumps({'frequency': [11.0, 16.0]}),
+                               'None', 'normal', 'NREM2', subject='sub-C',
+                               reject_types=['Artefact'])
+            chans = [f'E{i:03d}' for i in range(1, 16)]
+            for ch in chans:
+                conn.execute(
+                    "INSERT INTO events (uuid, event_type, channel, "
+                    "start_time, end_time, duration, stage, method, "
+                    "freq_lower, freq_upper, run_id) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (dbwrite.event_uuid5('spindle', ch, 10.0, 'Moelle2011',
+                                         11.0, 16.0, 'NREM2'), 'spindle', ch,
+                     10.0, 11.0, 1.0, 'NREM2', 'Moelle2011', 11.0, 16.0,
+                     'r1'))
+            dbwrite.record_analysed_time(conn, 'sub-C', 'NREM2', 600.0,
+                                         reject_types=['Artefact'])
+            conn.execute("UPDATE detection_runs SET annotation_hash = 'old'")
+            conn.execute("UPDATE analysed_time SET annotation_hash = 'new'")
+            conn.commit()
+        finally:
+            conn.close()
+        cap.logger.setLevel(logging.DEBUG)
+        df = event_density(db, event_type='spindle', stage=['NREM2'],
+                           logger_=cap.logger)
+        assert len(df) == 15 and df['scoring_changed'].all(), df
+        msgs = [m for m in cap.records if 'scoring changed' in m]
+        assert len(msgs) == 1, cap.records
+        assert 'E001, E002' in msgs[0] and 'E012 and 3 more' in msgs[0], msgs
+        assert 'E013' not in msgs[0], msgs[0]
+        print("   [ok] 15 flagged channels: the warning names E001..E012 "
+              "'and 3 more'; all 15 rows flagged")
+    finally:
+        cap.close()
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_comodulogram_runs_and_has_amp_by_phase_shape():
@@ -7324,6 +8078,12 @@ if __name__ == "__main__":
     test_lacourse_state_survives_repeat_calls()
     test_lacourse_duration_bound_drives_yield()
     test_reject_types_is_first_class()
+    test_old_default_database_after_4_8()
+    test_pre_4_4_database_unqualified_read()
+    test_unqualified_read_never_guesses()
+    test_reject_set_switch_by_replace()
+    test_pac_rows_record_their_reject_set()
+    test_scoring_changed_warning_caps_channels()
     test_comodulogram_runs_and_has_amp_by_phase_shape()
     test_pac_event_band_filter_is_exact()
     test_sw_default_band_follows_the_method()

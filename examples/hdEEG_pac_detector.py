@@ -582,7 +582,8 @@ def main():
     print(f"Subject: {subject}")
     print(f"Write PAC results to database: {write_db} ({db_path})")
 
-    reject_types = ['Artefact', 'Arousal', 'Move']
+    # 4.8 default: Artefact only; add 'Arousal'/'Move' to exclude them too.
+    reject_types = ['Artefact']
 
     # Create modified analyze_pac method to handle method selection in SQL queries
     def modified_analyze_pac(event_type, pair_with_spindles=False):

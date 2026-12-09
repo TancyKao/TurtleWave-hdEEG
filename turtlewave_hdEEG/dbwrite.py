@@ -2019,33 +2019,14 @@ def guard_run_id(conn, event_type, method, freq_lower=None, freq_upper=None,
         f"them, or pass force=True to overwrite and lose the provenance link.")
 
 
-def ensure_pac_schema(conn):
-    """Create the ``pac_coupling`` table and its indexes if absent.
+#: ``pac_coupling.reject_types`` of a row whose reject set is unknown: every
+#: row written before 4.8 (migrated by :func:`ensure_pac_schema`), a CSV
+#: back-fill that was not told the set, and a row an older TurtleWave writes
+#: into a migrated database (the column default). Not a valid reject key, so
+#: it can never be mistaken for a set, including ``''`` (rejected nothing).
+PAC_REJECT_NOT_RECORDED = '<not recorded>'
 
-    Purely additive: it never touches ``events``, ``processing_status``,
-    ``sleep_cycles`` or ``stage_durations``. The primary key is the natural
-    key of a PAC result (subject, channel, event type, method, stage, and the
-    phase/amplitude frequency bounds), so a re-run with identical parameters
-    replaces its own row rather than inserting a duplicate.
-
-    This lives in ``dbwrite`` rather than ``pacprocessor`` so that
-    :func:`ensure_direct_write_schema` can create the table on every detection
-    run. A reader (review GUI, analysis notebook) then never hits
-    ``OperationalError: no such table: pac_coupling`` on a database where PAC
-    has not been run yet — it sees an empty table, which is the truth.
-
-    Parameters
-    ----------
-    conn : sqlite3.Connection
-        Open write connection. The caller owns the connection lifecycle;
-        this function commits but does not close.
-
-    Returns
-    -------
-    None
-    """
-    conn.execute('''
-    CREATE TABLE IF NOT EXISTS pac_coupling (
+_PAC_COLUMNS_SQL = """
         -- Natural key
         subject TEXT NOT NULL,
         channel TEXT NOT NULL,
@@ -2056,6 +2037,9 @@ def ensure_pac_schema(conn):
         phase_freq_upper REAL NOT NULL,
         amp_freq_lower REAL NOT NULL,
         amp_freq_upper REAL NOT NULL,
+        -- reject_key of the annotation types excluded (4.8); see
+        -- PAC_REJECT_NOT_RECORDED for rows whose set is unknown.
+        reject_types TEXT NOT NULL DEFAULT '<not recorded>',
 
         -- Coupling metrics (NaN stored as NULL)
         mi_raw REAL,
@@ -2083,8 +2067,89 @@ def ensure_pac_schema(conn):
 
         PRIMARY KEY (subject, channel, event_type, method, stage,
                      phase_freq_lower, phase_freq_upper,
-                     amp_freq_lower, amp_freq_upper)
-    )''')
+                     amp_freq_lower, amp_freq_upper, reject_types)
+"""
+
+
+def ensure_pac_schema(conn, logger=None):
+    """Create the ``pac_coupling`` table and its indexes if absent.
+
+    Purely additive: it never touches ``events``, ``processing_status``,
+    ``sleep_cycles`` or ``stage_durations``. The primary key is the natural
+    key of a PAC result (subject, channel, event type, method, stage, the
+    phase/amplitude frequency bounds and, from 4.8, the reject set), so a
+    re-run with identical parameters replaces its own row rather than
+    inserting a duplicate, and a run under another reject set adds rows
+    beside the stored ones instead of replacing them, as ``analysed_time``
+    does.
+
+    A table made before 4.8 has no ``reject_types`` column. It is migrated in
+    place in one transaction (SQLite cannot alter a primary key, so it is a
+    create/copy/drop/rename): the rows are kept and labelled
+    :data:`PAC_REJECT_NOT_RECORDED`, because the set they were computed under
+    was never stored and cannot be recovered (any caller could pass any
+    set). Views that read the table are dropped for the rename and recreated
+    from their stored SQL. Idempotent; the journal mode is not touched.
+
+    This lives in ``dbwrite`` rather than ``pacprocessor`` so that
+    :func:`ensure_direct_write_schema` can create the table on every detection
+    run. A reader (review GUI, analysis notebook) then never hits
+    ``OperationalError: no such table: pac_coupling`` on a database where PAC
+    has not been run yet — it sees an empty table, which is the truth.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        Open write connection. The caller owns the connection lifecycle;
+        this function commits but does not close.
+    logger : logging.Logger or None, optional
+        Logger for the one-line migration notice. Default ``None``.
+
+    Returns
+    -------
+    None
+    """
+    conn.execute("CREATE TABLE IF NOT EXISTS pac_coupling (%s)"
+                 % _PAC_COLUMNS_SQL)
+    old_cols = _table_columns(conn, 'pac_coupling')
+    if 'reject_types' not in old_cols:
+        conn.commit()
+        views = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'view' "
+            "AND sql LIKE '%pac_coupling%'").fetchall()
+        try:
+            conn.execute("BEGIN")
+            for name, _sql in views:
+                conn.execute(f'DROP VIEW "{name}"')
+            conn.execute("DROP TABLE IF EXISTS pac_coupling_new")
+            conn.execute("CREATE TABLE pac_coupling_new (%s)"
+                         % _PAC_COLUMNS_SQL)
+            keep = [c for c in old_cols
+                    if c in _table_columns(conn, 'pac_coupling_new')]
+            n = conn.execute(
+                "INSERT INTO pac_coupling_new (%s, reject_types) "
+                "SELECT %s, ? FROM pac_coupling"
+                % (", ".join(keep), ", ".join(keep)),
+                (PAC_REJECT_NOT_RECORDED,)).rowcount
+            conn.execute("DROP TABLE pac_coupling")
+            # Legacy rename: do not re-parse every other view in the schema
+            # (one that names a missing table would abort the rename).
+            conn.execute("PRAGMA legacy_alter_table = ON")
+            conn.execute(
+                "ALTER TABLE pac_coupling_new RENAME TO pac_coupling")
+            for _name, sql in views:
+                conn.execute(sql)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute("PRAGMA legacy_alter_table = OFF")
+        if logger is not None:
+            logger.info(
+                "Migrated pac_coupling: added reject_types to the key; %d "
+                "stored row(s) labelled %r (their reject set was never "
+                "stored).", n, PAC_REJECT_NOT_RECORDED)
 
     conn.execute('CREATE INDEX IF NOT EXISTS idx_pac_subject ON pac_coupling(subject)')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_pac_channel ON pac_coupling(channel)')
@@ -3291,19 +3356,31 @@ def stored_reject_keys(conn, subject=None):
     -------
     list of str
         Sorted, distinct :func:`turtlewave_hdEEG.utils.reject_key` values.
-        Empty when the table is absent, empty, or pre-4.4 (no column).
+        Empty when the table is absent or empty. A pre-4.4 table (no
+        ``reject_types`` column) is read from its two booleans, which is all
+        those rows can name: ``Artefact`` and/or ``Arousal``.
     """
-    if 'reject_types' not in (_table_columns(conn, 'analysed_time') or ()):
+    from .utils import reject_key
+    cols = _table_columns(conn, 'analysed_time') or ()
+    if 'reject_types' in cols:
+        sql = "SELECT DISTINCT reject_types FROM analysed_time"
+    elif {'reject_artifacts', 'reject_arousals'} <= set(cols):
+        sql = ("SELECT DISTINCT reject_artifacts, reject_arousals "
+               "FROM analysed_time")
+    else:
         return []
-    sql = "SELECT DISTINCT reject_types FROM analysed_time"
     params = []
     if subject is not None:
         sql += " WHERE subject = ?"
         params.append(str(subject))
     try:
-        return sorted(str(r[0]) for r in conn.execute(sql, params))
+        rows = conn.execute(sql, params).fetchall()
     except sqlite3.Error:
         return []
+    if 'reject_types' in cols:
+        return sorted(str(r[0]) for r in rows)
+    return sorted({reject_key((['Artefact'] if a else [])
+                              + (['Arousal'] if r else [])) for a, r in rows})
 
 
 def resolve_stored_reject_key(conn, subject=None, reject_types=None,
@@ -3312,24 +3389,24 @@ def resolve_stored_reject_key(conn, subject=None, reject_types=None,
     """Pick which stored reject set a density/denominator read should use.
 
     A reader that silently assumes the library default would answer "no
-    denominator" for every database written before that default changed, and a
-    reader that ignores the key would divide one run's count by another run's
-    time. Neither is acceptable, so:
+    denominator" for every database written before that default changed (4.4
+    added ``Move``; 4.8 reduced it to ``Artefact``), and a reader that ignores
+    the key would divide one run's count by another run's time. Neither is
+    acceptable, and the reader does not guess which run a count came from, so:
 
     * ``reject_types`` given -> that set, exactly. It is the only argument that
       can name a whole set, so it is taken as an assertion.
-    * nothing given and the database holds exactly ONE reject set -> that set
-      (logged at INFO: it is unambiguous, whatever the library default happens
-      to be today);
-    * nothing given and the database holds SEVERAL -> the library default, with
-      a warning listing every set found, because pooling them would mix
-      denominators computed over different time.
+    * nothing given and the database (for ``subject``) stores exactly ONE
+      reject set -> that set, logged at INFO;
+    * nothing given and it stores SEVERAL -> ``ValueError`` naming every set
+      and the ``reject_types=`` argument to pass;
+    * nothing given and it stores NONE -> the library default (the read then
+      finds no row and the caller reports the denominator missing).
     * only the deprecated booleans given -> they constrain ``Artefact`` and
       ``Arousal`` membership and say NOTHING about any other type, so the
-      stored sets are filtered by that membership; a unique match wins,
-      otherwise the library default is used. Reading ``reject_artifacts=True``
-      as "and also Move, because that is today's default" would make every
-      pre-4.4 denominator unreadable through the shim.
+      stored sets are filtered by that membership: a unique match wins,
+      several matches raise ``ValueError`` as above, and no match falls back
+      to the set the booleans imply on today's default.
 
     Parameters
     ----------
@@ -3350,6 +3427,11 @@ def resolve_stored_reject_key(conn, subject=None, reject_types=None,
         The :func:`turtlewave_hdEEG.utils.reject_key` to filter on.
     resolved : tuple of str
         The same set as a tuple, for messages and provenance.
+
+    Raises
+    ------
+    ValueError
+        When no ``reject_types`` is given and more than one stored set fits.
     """
     from .utils import reject_key, resolve_reject_types
     log = logger or logging.getLogger('turtlewave_hdEEG.dbwrite')
@@ -3359,57 +3441,35 @@ def resolve_stored_reject_key(conn, subject=None, reject_types=None,
                                         reject_arousals, logger_=log)
         return reject_key(resolved), resolved
 
-    present = [k for k in stored_reject_keys(conn, subject) if k is not None]
+    def _fits(key):
+        # The booleans, when given, constrain membership only (see above).
+        types = key.split(',')
+        return all(want is None or bool(want) == (name in types)
+                   for want, name in ((reject_artifacts, 'Artefact'),
+                                      (reject_arousals, 'Arousal')))
 
-    if reject_artifacts is not None or reject_arousals is not None:
-        # A partial constraint, not a full set (see the docstring).
-        def _matches(key):
-            types = [t for t in key.split(',') if t]
-            if (reject_artifacts is not None
-                    and bool(reject_artifacts) != ('Artefact' in types)):
-                return False
-            if (reject_arousals is not None
-                    and bool(reject_arousals) != ('Arousal' in types)):
-                return False
-            return True
-
-        candidates = [k for k in present if _matches(k)]
-        if len(candidates) == 1:
-            only = candidates[0]
-            return only, tuple(t for t in only.split(',') if t)
-        if len(candidates) > 1:
-            log.warning(
-                "reject_artifacts/reject_arousals cannot name a whole reject "
-                "set, and this database holds %d sets consistent with them "
-                "(%s). The library default (%s) is used. Pass reject_types= to "
-                "choose.", len(candidates),
+    candidates = [k for k in stored_reject_keys(conn, subject)
+                  if k is not None and _fits(k)]
+    if len(candidates) > 1:
+        raise ValueError(
+            "This database stores density denominators for %d different "
+            "reject sets (%s) and the read did not say which one to use. Their "
+            "analysed time covers different seconds, so choosing one would "
+            "divide one run's event count by another run's time. Pass "
+            "reject_types= naming the set the counted events were detected "
+            "under, e.g. reject_types=%r." % (
+                len(candidates),
                 "; ".join(repr(k or '<nothing rejected>') for k in candidates),
-                ", ".join(resolve_reject_types(None, None, None)))
-        resolved = resolve_reject_types(reject_types, reject_artifacts,
-                                        reject_arousals, logger_=log)
-        return reject_key(resolved), resolved
-
-    if len(present) == 1:
-        only = present[0]
-        resolved = tuple(t for t in only.split(',') if t)
+                [t for t in candidates[0].split(',') if t]))
+    if len(candidates) == 1:
+        only = candidates[0]
         log.info(
-            "No reject_types requested; this database holds denominators for "
-            "exactly one reject set (%r), so that one is used.",
+            "No reject_types requested; this database stores denominators for "
+            "one reject set (%r) that fits the request, so that one is used.",
             only or '<nothing rejected>')
-        return only, resolved
-
-    resolved = resolve_reject_types(None, None, None, logger_=log)
-    if len(present) > 1:
-        log.warning(
-            "This database holds density denominators for %d different reject "
-            "sets (%s) and none was requested, so the library default (%s) is "
-            "used. Rows stored under the other set(s) are NOT included -- "
-            "their analysed time covers different seconds and pooling them "
-            "would divide one run's event count by another run's time. Pass "
-            "reject_types= to choose explicitly.",
-            len(present),
-            "; ".join(repr(k or '<nothing rejected>') for k in present),
-            ", ".join(resolved))
+        return only, tuple(t for t in only.split(',') if t)
+    resolved = resolve_reject_types(None, reject_artifacts, reject_arousals,
+                                    logger_=log)
     return reject_key(resolved), resolved
 
 
@@ -3441,6 +3501,11 @@ def read_analysed_time(db_path, subject=None, reject_artifacts=None,
         'artefact_seconds_excluded': float or None, 'source': str,
         'reject_types': str}}``.
         Empty when the table is absent or holds no matching row.
+
+    Raises
+    ------
+    ValueError
+        When no reject set is given and the table holds more than one.
     """
     out = {}
     conn = sqlite3.connect(db_path, timeout=60.0)
@@ -3681,8 +3746,9 @@ def ensure_direct_write_schema(conn, logger=None):
         conn.execute('ALTER TABLE processing_status_new RENAME TO processing_status')
 
     # (4) pac_coupling: created eagerly so a reader never faces a missing
-    # table on a database where PAC has not (yet) been run.
-    ensure_pac_schema(conn)
+    # table on a database where PAC has not (yet) been run. Also migrates a
+    # pre-4.8 table to the reject_types key.
+    ensure_pac_schema(conn, logger=logger)
 
     # (5) analysed_time: the density denominator. Created eagerly for the same
     # reason -- density.event_density must be able to tell "no denominator
@@ -5158,7 +5224,11 @@ def recover_run_scope(db_path, event_type, method, freq_lower=None,
         preferred from the ``reject_types`` column, falling back to
         ``params_json`` and finally to what the two booleans imply (which is
         exact for a pre-4.4 run, since those runs could reject nothing else).
-        The two booleans are still returned, derived as membership.
+        An empty list is a recorded "reject nothing"; ``None`` means the run
+        recorded no set at all (no column, no ``params_json`` entry, both
+        booleans NULL), so test it with ``is not None``, not truthiness.
+        The two booleans are still returned, derived as membership (``None``
+        when the set is ``None``).
 
         ``ref_chan`` and ``polar`` are returned as real Python objects: preferred
         from the typed ``params_json`` when present (P3+ runs), otherwise parsed
@@ -5237,6 +5307,8 @@ def recover_run_scope(db_path, event_type, method, freq_lower=None,
                 rejects = [t for t in str(rj_types).split(',') if t]
             elif isinstance(params.get('reject_types'), (list, tuple)):
                 rejects = [str(t) for t in params['reject_types']]
+            elif rj_a is None and rj_r is None:
+                rejects = None   # nothing recorded; NOT "rejected nothing"
             else:
                 rejects = (['Artefact'] if rj_a else []) + (['Arousal'] if rj_r
                                                             else [])
@@ -5251,8 +5323,10 @@ def recover_run_scope(db_path, event_type, method, freq_lower=None,
                 'cat': params.get('cat'),
                 'cat_recorded': 'cat' in params,
                 'reject_types': rejects,
-                'reject_artifacts': 'Artefact' in rejects,
-                'reject_arousals': 'Arousal' in rejects,
+                'reject_artifacts': (None if rejects is None
+                                     else 'Artefact' in rejects),
+                'reject_arousals': (None if rejects is None
+                                    else 'Arousal' in rejects),
                 'stages': stages,
                 'params': params,
                 # The library version that WROTE the run. Needed to read a
@@ -7038,22 +7112,33 @@ def _recorded_reject_keys(conn, event_type, methods, freq_lower, freq_upper):
         Distinct :func:`turtlewave_hdEEG.utils.reject_key` values. Rows whose
         ``reject_types`` is NULL are omitted: a run that recorded no reject set
         cannot be shown to differ from anything, and guessing one would refuse
-        valid work.
+        valid work. ``detection_runs`` keeps the row of a run whose events
+        were all replaced since, so when at least one matching run still owns
+        an event row (``events.run_id``) only those runs count; when none does
+        (CSV imports, pre-P3 rows with no ``run_id``) every matching run does.
     """
     import json as _json
     if 'reject_types' not in (_table_columns(conn, 'detection_runs') or ()):
         return set()
     try:
         rows = conn.execute(
-            "SELECT reject_types, params_json FROM detection_runs "
+            "SELECT reject_types, params_json, run_id FROM detection_runs "
             "WHERE event_type = ? AND method IN (%s) "
             "AND reject_types IS NOT NULL" % ",".join("?" * len(methods)),
             [str(event_type)] + list(methods)).fetchall()
+        live = set()
+        if rows and 'run_id' in (_table_columns(conn, 'events') or ()):
+            ids = sorted({str(r[2]) for r in rows})
+            live = {str(r[0]) for r in conn.execute(
+                "SELECT DISTINCT run_id FROM events WHERE run_id IN (%s)"
+                % ",".join("?" * len(ids)), ids)}
     except sqlite3.Error:
         return set()
+    if live:
+        rows = [r for r in rows if str(r[2]) in live]
 
     keys = set()
-    for rt, params_json in rows:
+    for rt, params_json, _run_id in rows:
         if freq_lower is not None and freq_upper is not None and params_json:
             try:
                 band = (_json.loads(params_json) or {}).get('frequency')
@@ -7074,7 +7159,8 @@ def assert_stage_format_compatible(conn, event_type, methods, freq_lower,
                                    freq_upper, *, stage_token,
                                    channels=None, replace_channels=None,
                                    db_path=None, logger=None,
-                                   reject_types=None):
+                                   reject_types=None,
+                                   reject_types_defaulted=False):
     """Refuse a run that would append a duplicate set instead of replacing.
 
     :func:`event_uuid5` hashes the stage, and the stage is also the last
@@ -7094,6 +7180,18 @@ def assert_stage_format_compatible(conn, event_type, methods, freq_lower,
     default change makes this the ordinary case: re-detecting a 4.3 scope adds
     ``Move`` to the reject set. Checked as check 4 below, and only when the
     caller passes ``reject_types``.
+
+    Check 4 is narrower than "one reject set per scope". It refuses only when
+    the channels this run will write (minus ``replace_channels``; every
+    channel when ``channels`` is ``None``) already hold rows of this event
+    type, method and band, AND a run recorded in ``detection_runs`` for that
+    event type, method and band (any stage set, any channel; runs that still
+    own an event row preferred, see :func:`_recorded_reject_keys`) used a
+    different set. So it does NOT stop a run on channels with no rows yet from
+    using another set than the scope's other channels: one scope can hold two
+    reject sets across channels, and density readers then need
+    ``reject_types=``. It can also refuse a run because of a run over another
+    stage set in the same band.
 
     Two different situations produce the duplication, and both are checked
     here:
@@ -7153,6 +7251,12 @@ def assert_stage_format_compatible(conn, event_type, methods, freq_lower,
         an empty set, which is a real set meaning "reject nothing". Every
         detector passes its resolved tuple; a new detector that forgets to
         loses check 4 only, and keeps checks 1-3.
+    reject_types_defaulted : bool, optional
+        True when the caller passed no reject set at all (``reject_types``
+        and both deprecated booleans ``None``), so ``reject_types`` is the
+        library default. Only then does a check-4 refusal add the note that
+        4.8 changed that default; a caller who named a set did not inherit
+        it. Default False.
 
     Returns
     -------
@@ -7376,10 +7480,15 @@ def assert_stage_format_compatible(conn, event_type, methods, freq_lower,
                 f"density denominator (analysed_time) IS keyed on the reject "
                 f"set, so that union would then be divided by one set's "
                 f"analysed time. Channels affected (first 10): {chans_hit}. "
-                f"{how_to_proceed} If you meant to change the reject set "
-                f"(4.4 added 'Move' to the default), re-detect the whole "
-                f"montage with replace_channels=<all channels> so the old "
-                f"rows are deleted in the same transaction.")
+                f"{how_to_proceed} To keep this scope's reject set, pass "
+                f"reject_types={[t for t in differing[0].split(',') if t]!r}"
+                + (" (4.8 changed the default from Artefact, Arousal, Move to "
+                   "Artefact only, so a run that passes nothing now differs "
+                   "from a 4.4-4.7 run)" if reject_types_defaulted else "")
+                + f". If you meant to change the reject set, "
+                f"re-detect the whole montage with replace_channels=<all "
+                f"channels> so the old rows are deleted in the same "
+                f"transaction.")
         if logger is not None and n_rows:
             logger.debug(
                 "Reject-set check passed: this scope's recorded run(s) used "
