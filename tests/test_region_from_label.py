@@ -15,7 +15,8 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from turtlewave_hdEEG.utils import region_from_label  # noqa: E402
+from turtlewave_hdEEG.utils import (region_from_label, region_map,  # noqa: E402
+                                   detect_montage)
 
 TABLE = {
     'frontal': ['Fp1', 'Fpz', 'FP1h', 'AFp3', 'AF7', 'AFz', 'AFF5h', 'F3', 'Fz', 'F11',
@@ -106,10 +107,83 @@ def test_reference_file_counts():
     print(f"   [ok] {counts}; other = {sorted(others)}")
 
 
+EGI256 = [f'E{n}' for n in range(1, 257)]
+
+#: Region counts over E1..E256 of the built-in HydroCel GSN 256 table
+#: (generator ``_scratch/egi256_regions/make_egi256_regions.py``).
+EGI256_COUNTS = {'frontal': 41, 'central': 63, 'parietal': 34, 'temporal': 22,
+                 'occipital': 12, 'other': 84}
+
+#: Face, cheek and neck sites below the T9/T10/P9/P10 ring.
+EGI256_BELOW_RING = [
+    67, 73, 82, 91, 92, 93, 94, 102, 103, 104, 105, 111, 112, 113, 114, 120,
+    121, 122, 123, 133, 134, 135, 136, 145, 146, 147, 148, 156, 157, 158, 165,
+    166, 167, 168, 174, 175, 176, 177, 187, 188, 189, 190, 199, 200, 201, 208,
+    209, 216, 217, 218, 219, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234,
+    235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249,
+    250, 251, 252, 253, 254, 255, 256]
+
+
+def test_egi256_region_map():
+    """HydroCel GSN 256 table, net detection and the 10-20 fallback."""
+    print("\n4. EGI HydroCel GSN 256 region map:")
+    reg = region_map(EGI256)
+    assert detect_montage(EGI256) == 'egi256'
+    spots = {'E21': 'frontal', 'E36': 'frontal', 'E224': 'frontal',
+             'E59': 'central', 'E183': 'central', 'E101': 'parietal',
+             'E116': 'occipital', 'E126': 'occipital', 'E150': 'occipital',
+             'E69': 'temporal', 'E202': 'temporal', 'E68': 'temporal',
+             'E106': 'parietal', 'E169': 'parietal',
+             'E31': 'other', 'E94': 'other', 'E190': 'other',      # Nz, M1, M2
+             'E241': 'other', 'E256': 'other', 'E145': 'other',    # face/neck
+             'E147': 'other', 'E67': 'other', 'E252': 'other'}     # FT9, F9
+    wrong = {k: (reg[k], v) for k, v in spots.items() if reg[k] != v}
+    assert not wrong, wrong
+    print(f"   [ok] {len(spots)} spot checks (Fz F3 F4 C3 C4 Pz O1 Oz O2 T3 "
+          f"T4 T9 P9 P10; Nz M1 M2; face/neck)")
+    counts = {}
+    for r in reg.values():
+        counts[r] = counts.get(r, 0) + 1
+    assert counts == EGI256_COUNTS, counts
+    below = sorted(int(c[1:]) for c, r in reg.items()
+                   if r == 'other' and c not in ('E31', 'E94', 'E190'))
+    assert below == sorted(set(EGI256_BELOW_RING) - {94, 190}), below
+    print(f"   [ok] counts over E1..E256: {counts}")
+    # E257 (vertex reference, Cz) and odd spellings
+    assert region_map(EGI256 + ['E257'])['E257'] == 'central'
+    alt = region_map(['EEG E21', 'e59-E257', 'E200', 'VREF', 'ECG'])
+    assert alt == {'EEG E21': 'frontal', 'e59-E257': 'central',
+                   'E200': 'other', 'VREF': 'other', 'ECG': 'other'}, alt
+    print("   [ok] E257 central; 'EEG ' prefix, bipolar and case handled")
+    # 128-channel net: same labels, different positions -> not mapped
+    egi128 = [f'E{n}' for n in range(1, 130)]
+    assert detect_montage(egi128) == 'egi_unknown'
+    assert set(region_map(egi128).values()) == {'other'}
+    assert detect_montage([f'E{n}' for n in range(1, 66)]) == 'egi_unknown'
+    assert detect_montage(['E1', 'E300']) == 'egi_unknown'
+    print("   [ok] EGI 64/128 nets (max E<n> <= 129) and E>257 stay 'other'")
+    # forcing, and 10-20 sets unchanged
+    assert region_map(['E21'], montage='egi256') == {'E21': 'frontal'}
+    assert region_map(['E21'])['E21'] == 'other'
+    assert region_map(EGI256, montage='10-20')['E21'] == 'other'
+    named = [lab for labs in TABLE.values() for lab in labs
+             if lab and lab != 'E12']
+    assert detect_montage(named) is None
+    assert region_map(named) == {lab: region_from_label(lab) for lab in named}
+    try:
+        region_map(['Cz'], montage='egi128')
+        raise AssertionError("unknown montage accepted")
+    except ValueError:
+        pass
+    print("   [ok] montage='egi256' forces, '10-20' and non-EGI sets follow "
+          "region_from_label")
+
+
 if __name__ == "__main__":
     print("TESTING region_from_label")
     print("=========================")
     test_label_table()
     test_parsing_rules()
     test_reference_file_counts()
+    test_egi256_region_map()
     print("\nAll region_from_label tests passed.")

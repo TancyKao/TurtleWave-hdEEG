@@ -3,7 +3,7 @@
 The PAC Processor module provides functionality for analyzing phase-amplitude coupling in EEG data.
 
 `ParalPAC.analyze_pac` can persist its per-channel results directly to a
-`pac_coupling` table in `neural_events.db` (`write_db=True`; see
+`pac_coupling` table in the events database (`write_db=True`; see
 `store_pac_to_database`). Existing PAC result CSVs can be back-filled into the
 same table with `import_pac_csv_to_database` (one CSV) or
 `backfill_pac_directory` (a whole results tree) — see

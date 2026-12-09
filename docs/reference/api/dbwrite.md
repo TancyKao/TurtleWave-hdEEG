@@ -1,7 +1,8 @@
 # Direct-to-Database Write API Reference
 
 The `dbwrite` module holds the shared primitives that `ParalEvents`, `ParalSWA`,
-`ParalKC` and `ParalPAC` use to write results straight into `neural_events.db`
+`ParalKC` and `ParalPAC` use to write results straight into the recording's database
+(`<recording>_neural_events.db` since 4.7, or an existing `neural_events.db`)
 — the default path since 4.2 (`write_db=None`). It also provides the on-demand
 DB → CSV export used to pull a flat file back out of the database, and the
 `analysed_time` schema/readers that back
@@ -15,12 +16,14 @@ split.
 
 A few of these primitives are worth knowing about even outside a detection call:
 
-- **`resolve_db_target(db_path, output_dir, logger)`** is the single source of
-  truth for "which database file does this run write to" — explicit `db_path`
-  wins, then a database beside `output_dir`/`json_dir`, then
-  `./neural_events.db`. Every detector and `analyze_pac` call this rather than
+- **`resolve_db_target(db_path, output_dir, logger, recording)`** is the single
+  source of truth for "which database file does this run write to" — explicit
+  `db_path` wins, then a database beside `output_dir`/`json_dir`, then one in
+  the current folder. Every detector and `analyze_pac` call this rather than
   resolving a path locally; an unresolvable target raises instead of silently
-  downgrading to no write at all.
+  downgrading to no write at all. See
+  [Database naming and recording identity](#database-naming-and-recording-identity-47)
+  for the rules inside a folder.
 - **`recording_root_from_db(db_path)`** derives the recording's root directory
   from a database path (stripping a trailing `wonambi` component), used as the
   `root_dir` hint for `derive_subject`.
@@ -74,6 +77,120 @@ A few of these primitives are worth knowing about even outside a detection call:
   the [`turtlewave_set_journal_mode` console script](cli.md) uses it directly
   as its `--mode` argparse `choices`, so a typo is rejected at the CLI before
   any database is touched.
+
+### Database naming and recording identity (4.7)
+
+Since 4.7 a database is named after the recording it holds:
+`<recording stem>_neural_events.db`, where the stem is the `.set` file name
+without its extension (`MCI042_BL.set` gives `MCI042_BL_neural_events.db`).
+
+`resolve_db_target` picks the file inside a folder in this order:
+
+1. An existing `neural_events.db`. A folder from before 4.7 keeps using it.
+   The exception is a legacy `neural_events.db` stamped with another
+   recording: it is skipped only if that other recording's file is still in the
+   same folder (it is then that recording's database). If the stamped file is
+   gone, the database is taken to be this recording renamed, and the identity
+   check below decides.
+2. An existing `<stem>_neural_events.db` for this recording.
+3. A new `<stem>_neural_events.db`, when `recording` is given.
+4. `neural_events.db`, when no recording is given (callers that predate 4.7).
+
+Named databases of different recordings sit side by side in one folder; each
+recording gets its own and the others are left alone. If a folder holds both
+`neural_events.db` and this recording's named database, the run cannot tell
+which one is meant and `resolve_db_target` raises
+[`DatabaseFolderConflict`][turtlewave_hdEEG.dbwrite.DatabaseFolderConflict]
+naming both files. Move one out of the folder and run again; check which one
+holds your review decisions before deleting either.
+
+- **`db_name_for(recording)`** returns the file name for a recording. It raises
+  `ValueError` for a name with no usable stem.
+- **`existing_db_in(folder)`** returns the one database in a folder, for
+  callers with no recording, and raises when there are several.
+- **`is_database_name(name)`** is true for both naming forms.
+- **`rename_db_to_recording(db_path, recording)`** renames a database to its
+  recording's name and moves its `-journal`, `-wal` and `-shm` files with it.
+  It refuses when the target exists, when the database is locked, or when its
+  stored recording has another stem. Close every GUI and script that has the
+  database open first: an idle connection cannot always be detected, and that
+  program's next write then fails. The command-line wrapper is
+  [`turtlewave_rename_db`](cli.md#rename-a-database-after-its-recording).
+
+#### Recording identity
+
+Detection stamps the recording into `db_meta` the first time it writes:
+`recording_file`, `recording_n_samples`, `recording_s_freq` and
+`recording_start_time`. On every later run it compares:
+
+- A different **number of samples** or **sampling rate** raises
+  [`RecordingIdentityError`][turtlewave_hdEEG.dbwrite.RecordingIdentityError]
+  before anything is written. Another recording's events never belong in this
+  database.
+- A different **file name** or **start time** alone only logs a warning (a
+  renamed or re-exported file).
+- A database with no stamp (written before 4.7) falls back to the subject-name
+  check. The first 4.7 detection run stamps it. If an unstamped legacy database
+  holds events from two recordings, that run stamps it with its own recording;
+  check such a database before you continue.
+
+The functions are `recording_identity`, `stored_recording_identity`,
+`check_recording_identity` (read-only), `stamp_recording_identity` and
+`enforce_recording_identity` (the check-then-stamp call detectors make). The
+review GUI and the detection GUI only read the identity; **neither GUI ever
+stamps it.**
+
+### Scoring changed since the events were detected (4.7)
+
+Each detection run records an `annotation_hash` (`scoring_hash`) of the sleep
+scoring it used, in `analysed_time` and `detection_runs`. The hash covers the
+epochs and the rejection events for one rater, not XML formatting, cycle
+markers or detector events.
+
+- **`assert_scoring_unchanged`** runs before a detector's first write. If any
+  channel of the run already holds events of the same scope (event type,
+  method, band, stages) detected under a different hash, it raises
+  [`ScoringChangedError`][turtlewave_hdEEG.dbwrite.ScoringChangedError]
+  and writes nothing. Adding new events beside the old ones would count both
+  scorings in the density numerator. Rows from before 4.7 have no hash and are
+  never compared.
+- **`stale_scoring_channels`** is the read-only version: it lists the stale
+  channels of a scope. The detection GUI calls it before it starts a run.
+- **`replace_channels`** on the detectors names the channels to re-detect. Their
+  old events are deleted and detected again under the current scoring. Other
+  channels and methods are not changed.
+- Review decisions are carried over to the new events. A decision moves to the
+  new event of the same method and band that starts within 0.1 s of the old
+  one, when exactly one such event exists. A decision with no match, or more
+  than one, stays in the database but is hidden in the review GUI.
+- **`SCORING_CHANGED_ADVICE`** is the closing sentence of every "scoring
+  changed" message, so a script user is told to use `replace_channels`.
+- `density.event_density` adds a `scoring_changed` column, set per channel.
+  It is true for a channel whose events came from a run that used a different
+  scoring from the one that produced the denominator, so a channel re-detected
+  with `replace_channels` reads false while channels left under the old
+  scoring read true. If the denominator itself mixes two scorings, every
+  channel of that event type and method reads true. A warning names the
+  flagged channels. Rows from before 4.7, and zero-event rows, read false
+  unless the denominator mixes two scorings.
+
+### Review sample columns (4.7)
+
+`event_reviews` gains two columns, added to an existing database on first open.
+At that moment `db_meta['review_context_since']` records the time.
+
+- **`sample_id`** is the review sample a decision was made in. `store_event_review`
+  takes `sample_id=None, blind=None`; the review GUI passes the current sample
+  when you decide an event that belongs to it.
+- **`blind`** is 1 when the other reviewers' decisions were hidden while you
+  decided, 0 when they were visible, and NULL when not recorded.
+
+Only decisions made in the sample count toward its precision
+(`review_sampling.compute_review_precision`). A decision with no `sample_id` was
+made while browsing and is void with reason `not_in_sample`. A legacy row,
+meaning one reviewed before `review_context_since` or on a table without the
+column, still counts. `review_precision` gains `n_nonblind`, the number of
+counted decisions made with others visible. They are counted, not excluded.
 
 ### Event reviews, thresholds and population figures (4.6)
 

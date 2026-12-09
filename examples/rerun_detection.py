@@ -91,7 +91,8 @@ def _parse_args(argv):
     p.add_argument('--annot', required=True,
                    help='rerun_sidecar.xml (base staging + reviewer artefacts)')
     p.add_argument('--eeg', required=True, help='EEG data file (.set/.edf/...)')
-    p.add_argument('--db', required=True, help='neural_events.db to update')
+    p.add_argument('--db', required=True,
+                   help='database to update, or its wonambi folder')
     p.add_argument('--channels', required=True,
                    help='CSV of SELECTED re-detect channels (no header, one '
                         'per row) -- the replace scope')
@@ -157,7 +158,10 @@ def main(argv=None):
 
     db_path = args.db
     if os.path.isdir(db_path):
-        db_path = os.path.join(db_path, 'neural_events.db')
+        # A folder resolves like detection: an existing neural_events.db,
+        # else <recording>_neural_events.db.
+        db_path = dbwrite.resolve_db_target(db_path=db_path,
+                                            recording=args.eeg)
 
     selected = read_channels_from_csv(args.channels) or []
     selected = [str(c) for c in selected]

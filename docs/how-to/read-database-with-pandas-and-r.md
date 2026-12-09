@@ -1,7 +1,9 @@
-# How to Read `neural_events.db` from pandas and R
+# How to Read the Events Database from pandas and R
 
-Since 4.2, detection writes straight into `neural_events.db` and does not
-produce a CSV. This guide shows the query patterns that replace loading a CSV
+Since 4.2, detection writes straight into the events database and does not
+produce a CSV. Since 4.7 that file is named `<recording>_neural_events.db`; a
+folder from before 4.7 keeps `neural_events.db`. The examples below use either
+name. This guide shows the query patterns that replace loading a CSV
 for downstream statistics, in both pandas and R.
 
 ## Where did my CSV go?
@@ -21,10 +23,10 @@ get tabular data back:
    [`export_events_to_csv`](../reference/api/dbwrite.md), which writes the
    same column layout the legacy exporters did:
    ```python
-   from turtlewave_hdEEG import export_events_to_csv
+   from turtlewave_hdEEG import export_events_to_csv, existing_db_in
 
    csv_path = export_events_to_csv(
-       db_path="wonambi/neural_events.db",
+       db_path=existing_db_in("wonambi"),
        event_type="spindle", method="Moelle2011",
        frequency=(11, 13), stage=["NREM2", "NREM3"],
        output_dir="wonambi/spindle_results",
@@ -42,7 +44,7 @@ rather than a CSV at all.
 ## Prerequisites
 
 - Events (and, if you want density, `analysed_time`) already detected into
-  `neural_events.db` — see [Detect Spindles](detect-spindles.md) or the other
+  the events database — see [Detect Spindles](detect-spindles.md) or the other
   detector how-to pages. A database produced with `--legacy-json` /
   `write_db=False` has no `analysed_time` table; density queries against it
   will fail (see [Report event density](#report-event-density)).
@@ -72,8 +74,13 @@ rather than a CSV at all.
 ```python
 import sqlite3
 import pandas as pd
+from turtlewave_hdEEG import existing_db_in
 
-conn = sqlite3.connect("wonambi/neural_events.db")
+# The one database in the folder: <recording>_neural_events.db, or
+# neural_events.db in a folder from before 4.7. Open it read-only so a wrong
+# path cannot create an empty file that later blocks detection.
+db = existing_db_in("wonambi")
+conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
 
 spindles = pd.read_sql_query(
     """
@@ -115,7 +122,11 @@ spindles_with_provenance = spindles.merge(runs, on='run_id', how='left')
 library(DBI)
 library(RSQLite)
 
-con <- dbConnect(RSQLite::SQLite(), "wonambi/neural_events.db")
+# The one database in the folder: <recording>_neural_events.db (4.7 and later)
+# or neural_events.db. Read-only, so a wrong path cannot create an empty file.
+db <- list.files("wonambi", pattern = "neural_events\\.db$", full.names = TRUE)
+stopifnot(length(db) == 1)
+con <- dbConnect(RSQLite::SQLite(), db, flags = SQLITE_RO)
 
 spindles <- dbGetQuery(con, "
     SELECT channel, start_time, duration, stage, method,
@@ -148,10 +159,11 @@ artefact load. `event_density` reads the correct denominator from
 path:
 
 ```python
+from turtlewave_hdEEG import existing_db_in
 from turtlewave_hdEEG.density import event_density, format_density_table
 
 density_df = event_density(
-    "wonambi/neural_events.db",
+    existing_db_in("wonambi"),
     event_type="spindle", method="Moelle2011",
     stage=["NREM2", "NREM3"],
     reject_types=["Artefact", "Arousal", "Move"],  # must match the detection run
@@ -301,7 +313,7 @@ Python, or `reticulate`/`RcppCNPy` from R if you need it there.
 
 ## A note on concurrent access
 
-`neural_events.db` is a single SQLite file. Reading it from pandas or R while
+The events database is a single SQLite file. Reading it from pandas or R while
 a detection run or the review GUI holds a write connection can block for the
 duration of a busy-timeout, or fail outright on some network filesystems. See
 [Database concurrency and journalling](../explanation/database-concurrency-and-journalling.md)

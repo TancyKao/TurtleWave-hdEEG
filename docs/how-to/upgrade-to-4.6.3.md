@@ -50,7 +50,7 @@ cp neural_events.db neural_events.db.bak-pre-4.6.3
     ```python
     import sqlite3
 
-    conn = sqlite3.connect('neural_events.db')
+    conn = sqlite3.connect('file:neural_events.db?mode=ro', uri=True)  # read-only: never creates a file
     print(conn.execute(
         "SELECT event_type, method, freq_lower, freq_upper, COUNT(*) "
         "FROM events GROUP BY 1, 2, 3, 4").fetchall())

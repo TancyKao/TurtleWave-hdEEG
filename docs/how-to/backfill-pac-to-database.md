@@ -3,7 +3,7 @@
 This guide shows you how to load phase-amplitude coupling (PAC) results that
 were already written to CSV by `ParalPAC.analyze_pac` /
 `export_pac_parameters_to_csv` into the `pac_coupling` table of
-`neural_events.db`, without re-running the analysis.
+the events database, without re-running the analysis.
 
 ## When to use this
 
@@ -17,7 +17,7 @@ per-channel CSV with `examples/backfill_pac_to_db.py`.
 ```bash
 python examples/backfill_pac_to_db.py \
     --root /path/to/SUBJECT/wonambi/pac_results \
-    --db   /path/to/SUBJECT/wonambi/neural_events.db
+    --db   /path/to/SUBJECT/wonambi/<recording>_neural_events.db
 ```
 
 By default (`--subject` omitted, or `folder`) the subject id is resolved by
@@ -30,7 +30,7 @@ explicitly whenever `--root` isn't itself the subject directory:
 
 ```bash
 python examples/backfill_pac_to_db.py \
-    --root .../pac_results --db .../neural_events.db --subject SUB001
+    --root .../pac_results --db .../<recording>_neural_events.db --subject SUB001
 ```
 
 ## Ordering matters if your CSVs predate the preferred-phase fix
@@ -112,7 +112,7 @@ label):
 ```python
 pac.import_pac_csv_to_database(
     csv_path="pac_results/Wamsley2012/NREM2NREM3/E101_slow_wave_pha-0.5-1.25Hz_amp-11-16Hz_pac_parameters.csv",
-    db_path="neural_events.db",
+    db_path="SUB001_neural_events.db",
     subject="SUB001",
 )
 ```

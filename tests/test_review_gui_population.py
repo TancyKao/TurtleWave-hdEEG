@@ -1125,6 +1125,64 @@ check('108', "[108] F1h, F2h and Fz are frontal in the table whatever the "
       and rg._region_for_channel('XYZ') == 'other', repr(dict(reg)))
 
 
+# EGI HydroCel GSN 256: the QC table takes utils.region_map's table, the
+# regions the review sample stratifies by; 10-20 and 64/128 nets unchanged
+from turtlewave_hdEEG.utils import region_map                 # noqa: E402
+P_egi = os.path.join(TMP, 'egi256.db')
+build(P_egi, {f"E{i}": (6, 0.0) for i in range(1, 257)})
+win = open_window(P_egi)
+refresh(win)
+reg256 = win._qc_df.set_index('channel')['region'].to_dict()
+want256 = region_map([f"E{i}" for i in range(1, 257)])
+picks = {'E21': 'frontal', 'E59': 'central', 'E101': 'parietal',
+         'E116': 'occipital', 'E69': 'temporal', 'E241': 'other'}
+check('egi256', "E1..E256 database: E21 frontal, E59 central, E101 "
+      "parietal, E116 occipital, E69 temporal, E241 other, and every "
+      "channel's table region equals region_map",
+      len(reg256) == 256 and all(reg256[c] == r for c, r in picks.items())
+      and reg256 == want256,
+      repr({c: reg256.get(c) for c in picks}))
+# the coordinate rule no longer overrides the table on a 256 net
+win.detail_dock_w._coords = {c: (0.0, 0.0) for c in reg256}  # all 'central'
+refresh(win)
+reg256b = win._qc_df.set_index('channel')['region'].to_dict()
+check('egi256xy', "with coordinates loaded the 256 net still reads the "
+      "table (not the xy rule)", reg256b == want256,
+      repr({c: reg256b.get(c) for c in picks}))
+check('egi256nb', "neighbour fallback (no coordinates) groups by the table "
+      "region", rg._region_for_channel('E116', regions=win._montage_regions())
+      == 'occipital')
+win.close()
+
+P_1020 = os.path.join(TMP, 'tenty.db')
+labels_1020 = ['Fz', 'F3', 'C3', 'Cz', 'P3', 'Pz', 'O1', 'T7', 'FT9', 'M1']
+build(P_1020, {c: (6, 0.0) for c in labels_1020})
+win = open_window(P_1020)
+refresh(win)
+reg1020 = win._qc_df.set_index('channel')['region'].to_dict()
+check('egi1020', "10-20 set unchanged: region_from_label per label, no "
+      "EGI table", win._montage_regions() is None
+      and reg1020 == {c: region_from_label(c) for c in labels_1020},
+      repr(reg1020))
+win.close()
+
+P_128 = os.path.join(TMP, 'egi128.db')
+build(P_128, {f"E{i}": (6, 0.0) for i in range(1, 129)})
+win = open_window(P_128)
+refresh(win)
+reg128 = win._qc_df.set_index('channel')['region'].to_dict()
+xy128 = {f"E{i}": (0.1, -0.3) for i in range(1, 129)}        # parietal
+win.detail_dock_w._coords = xy128
+refresh(win)
+reg128xy = win._qc_df.set_index('channel')['region'].to_dict()
+check('egi128', "128 net keeps the old rule: index guess without "
+      "coordinates, xy rule with them",
+      win._montage_regions() is None
+      and reg128 == {f"E{i}": rg._region_for(f"E{i}") for i in range(1, 129)}
+      and set(reg128xy.values()) == {'parietal'},
+      repr((reg128.get('E21'), reg128.get('E116'), reg128xy.get('E21'))))
+win.close()
+
 # amp flag: trigger, z and exclusion on a hand-made montage [106, 112]
 def amp_events(spec, n=40):
     """``spec``: {channel: (amplitudes, peak-to-peak)} -> an events frame."""

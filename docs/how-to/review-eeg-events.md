@@ -4,10 +4,11 @@ This guide provides practical solutions for specific QC-triage tasks in the Turt
 
 ## Prerequisites
 
-The review GUI reads events out of `neural_events.db` — it doesn't detect
-anything itself. Before you can review, events must already be detected into
-that database. By default they already are — detection writes straight into
-`neural_events.db`:
+The review GUI reads events out of the recording's database
+(`<recording>_neural_events.db` since 4.7, or `neural_events.db` in a folder from
+before 4.7) — it doesn't detect anything itself. Before you can review, events
+must already be detected into that database. By default they already are —
+detection writes straight into it:
 
 - [Detect Spindles](detect-spindles.md) (or slow waves / K-complexes /
   PAC — any detector works)
@@ -294,7 +295,7 @@ This writes a Markdown summary — channel count, excluded channels, excluded ti
 **Solution:**
 
 1. Verify you loaded the correct EEG file (**File → Open EEG File…**)
-2. Check that the EEG file path matches the one used during event detection
+2. Check that the EEG file is the one used during event detection. A database made by 4.7 or later stores its recording's length and sampling rate, and the GUI unloads an EEG file that differs
 3. Ensure the EEG file format is supported (`.set`, `.fdt`, `.edf`)
 4. Check the console for error messages
 

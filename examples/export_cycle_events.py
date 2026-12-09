@@ -120,14 +120,18 @@ def find_databases():
     Returns
     -------
     list of str
-        Absolute paths to ``neural_events.db`` files.
+        Absolute paths to ``neural_events.db`` and
+        ``<recording>_neural_events.db`` files.
     """
     if DB_PATH:
         return [DB_PATH]
     if not ROOT or not os.path.isdir(ROOT):
         return []
-    pattern = os.path.join(ROOT, "*", "wonambi", "neural_events.db")
-    return sorted(glob.glob(pattern))
+    # neural_events.db, or <recording>_neural_events.db since 4.7.
+    pattern = os.path.join(ROOT, "*", "wonambi", "*neural_events.db")
+    return sorted(p for p in glob.glob(pattern)
+                  if os.path.basename(p) == "neural_events.db"
+                  or os.path.basename(p).endswith("_neural_events.db"))
 
 
 def db_subjects(conn):

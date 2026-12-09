@@ -34,7 +34,11 @@ care about, same as any other version.
 - `write_db` moves from defaulting to `False` to defaulting to `None`
   (**AUTO**) on `detect_spindles`, `detect_slow_waves`, `detect_kcomplexes`
   and `analyze_pac`. AUTO resolves a database path (explicit `db_path` →
-  sibling of the output/`json_dir` → `./neural_events.db`) and writes there.
+  sibling of the output/`json_dir` → a database in the current folder) and
+  writes there. Since 4.7 the file in that folder is an existing
+  `neural_events.db`, else `<recording>_neural_events.db` (see
+  [Upgrade to 4.7](upgrade-to-4.7.md)); in 4.2 it was always
+  `neural_events.db`.
   `write_db=False` still works exactly as before — nothing about the legacy
   path changed.
 - Per-channel JSON is no longer written on the default path. The
@@ -79,7 +83,7 @@ care about, same as any other version.
 
 ## One database, one subject: what the guard does
 
-One `neural_events.db` per subject has always been the deployment contract —
+One database per subject (`neural_events.db`, or `<recording>_neural_events.db` since 4.7) has always been the deployment contract —
 `events` has no subject column, and an event's id is a `uuid5` of
 `(event_type, channel, start_time, method, band, stage)` alone, so two
 subjects sharing a database collide silently: identical channel labels at

@@ -188,11 +188,13 @@ def test_carry_over_on_replace():
         (fz,) = _write(conn, 'Fz', [(100.0, 100.8)])
         (sw,) = _write(conn, 'Cz', [(500.0, 500.9)], event_type='slow_wave',
                        method='Massimini2004', band=(0.5, 4.0))
+        # Decided in sample S1 (4.7: only such decisions count for it).
         dbwrite.store_event_review(conn, cz[0], 'accept', 'alice',
-                                   comment='clear')
+                                   comment='clear', sample_id='S1')
         dbwrite.store_event_review(conn, cz[1], 'reject', 'alice',
-                                   reason='artefact')
-        dbwrite.store_event_review(conn, cz[2], 'unsure', 'alice')
+                                   reason='artefact', sample_id='S1')
+        dbwrite.store_event_review(conn, cz[2], 'unsure', 'alice',
+                                   sample_id='S1')
         dbwrite.store_event_review(conn, fz, 'reject', 'alice',
                                    reason='artefact')
         dbwrite.store_event_review(conn, sw, 'accept', 'alice')

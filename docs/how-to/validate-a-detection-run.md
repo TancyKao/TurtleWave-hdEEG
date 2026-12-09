@@ -134,9 +134,12 @@ To draw it from Python:
 
 ```python
 from turtlewave_hdEEG import draw_review_sample
+from turtlewave_hdEEG import existing_db_in
 from turtlewave_hdEEG.dbwrite import open_write_connection
 
-conn = open_write_connection('wonambi/neural_events.db')
+# The existing database in the folder (either name). Never pass a path you
+# have not checked: opening a missing file creates an empty one.
+conn = open_write_connection(existing_db_in('wonambi'))
 sample_id = draw_review_sample(conn, run_id='<any run of the scope>',
                                event_type='spindle', n_total=120, seed=1)
 ```
@@ -145,10 +148,18 @@ To list every stored label on a sample, with the rules that void a stale one,
 call `read_sample_labels(conn, sample_id)`. The valid labels of a reviewer number
 `sample_progress(...)['n_reviewed']`.
 
-`draw_review_sample` raises on an empty scope (including EGI `E<n>` labels,
-which map to region `other`), when the runs of the scope have different
+`draw_review_sample` raises on an empty scope, when the runs of the scope have different
 parameters (unless `allow_mixed_params=True`), and when `n_total` is under
 twice the number of non-empty cells.
+
+EGI HydroCel GSN 256 recordings (`E1` to `E256`) are supported through a
+built-in table. A channel takes the region of its 10-10 site when it has a name,
+and of the nearest named site otherwise. The 83 face, cheek and neck sites below
+the T9/T10/P9/P10 ring are left out as `other`, because they record muscle and
+eye activity, not cortex. That is about a third of the net, so a warning about
+events outside the five regions is expected. EGI 64 and 128 nets (`E1` to `E65`
+or `E129`) are still refused, because the table does not fit them; map their
+channels to 10-20 names first.
 
 A scope detected before 4.6 has no stored figures. It is stratified by region
 and stage only, nothing is flagged, and a warning is logged. Call
@@ -196,7 +207,7 @@ region needs more.
 5. **DECISION**, with `Progress  0 of 120 in sample` and the checkbox **Go to
    next sample event after deciding**.
 6. The status bar: `Reviewer: TK`, the channel and epoch, and `Decisions save to
-   neural_events.db as you make them.`
+   {database file name} as you make them.`
 
 Decisions on events outside the sample are saved, and the status line says
 `Saved, outside the review sample: not counted in precision.`
@@ -342,9 +353,9 @@ At an accept rate near 0.8, kappa is low even when agreement is high, so read
 Rejected events stay in the database. To leave them out of a number, ask for it:
 
 ```python
-from turtlewave_hdEEG import event_density
+from turtlewave_hdEEG import event_density, existing_db_in
 
-df = event_density('wonambi/neural_events.db', event_type='spindle',
+df = event_density(existing_db_in('wonambi'), event_type='spindle',
                    exclude_rejected=True, reviewer='TK')
 ```
 

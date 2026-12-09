@@ -7,7 +7,9 @@ Implements revision 2 of ``_scratch/research/event-review/sample_spec.md``
   (subject, event_type, method, freq_lower, freq_upper, stage token) --
   across every ``run_id`` in it, minus channels marked ``drop`` in
   ``channel_qc`` (or passed in ``exclude_channels``), channels outside the
-  five scalp regions of :func:`~turtlewave_hdEEG.utils.region_from_label`,
+  five scalp regions of :func:`~turtlewave_hdEEG.utils.region_map` (10-20 /
+  10-5 names, or the HydroCel GSN 256 table when the scope's ``E<n>`` labels
+  show that net),
   and events whose own epoch stage is not NREM2 / NREM3.
 * **Flag**, frozen at draw time from the stored review figures (spindles):
   ``in_band = 0`` or ``low_prominence = 1`` or ``amp_ratio < 2.0`` or
@@ -45,7 +47,7 @@ from collections import Counter, defaultdict
 import numpy as np
 
 from . import dbwrite
-from .utils import region_from_label
+from .utils import detect_montage, region_map
 
 logger = logging.getLogger('turtlewave_hdEEG.review_sampling')
 
@@ -79,7 +81,7 @@ PRECISION_COLUMNS = (
     'n_sampled', 'n_reviewed', 'n_accept', 'n_reject', 'n_unsure',
     'n_decided', 'p_hat', 'ci_lo', 'ci_hi', 'n_eff', 'unsure_rate',
     'p_lo_bound', 'p_hi_bound', 'reason_counts', 'census', 'note', 'verdict',
-    'computed_at', 'turtlewave_version', 'design_hash',
+    'computed_at', 'turtlewave_version', 'design_hash', 'n_nonblind',
 )
 
 _SAMPLE_COLUMNS = (
@@ -156,6 +158,7 @@ _DDL = (
         reason_counts TEXT,          -- JSON {reason: n} over rejects
         census INTEGER, note TEXT, verdict TEXT,
         computed_at TEXT, turtlewave_version TEXT, design_hash TEXT,
+        n_nonblind INTEGER,          -- decisions made with others' visible
         PRIMARY KEY (sample_id, reviewer, label_source, domain_type, domain)
     )''',
 )
@@ -559,18 +562,24 @@ def ensure_review_sampling_schema(conn, logger=None):
         "SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")}
     needed = {'review_sample_designs', 'review_samples', 'review_precision',
               'idx_review_samples_cell'}
-    if needed <= have:
-        if 'n_no_figures' not in _cols(conn, 'review_sample_designs'):
-            conn.execute("ALTER TABLE review_sample_designs "
-                         "ADD COLUMN n_no_figures TEXT")
-            conn.commit()
-        return False
-    for ddl in _DDL:
-        conn.execute(ddl)
-    conn.commit()
-    (logger or globals()['logger']).info(
-        "Created review sampling tables: %s", sorted(needed - have))
-    return True
+    created = not needed <= have
+    if created:
+        for ddl in _DDL:
+            conn.execute(ddl)
+    # Columns added after the tables first shipped.
+    altered = False
+    for table, col, col_type in (
+            ('review_sample_designs', 'n_no_figures', 'TEXT'),
+            ('review_precision', 'n_nonblind', 'INTEGER')):
+        if col not in _cols(conn, table):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}")
+            altered = True
+    if created or altered:
+        conn.commit()
+    if created:
+        (logger or globals()['logger']).info(
+            "Created review sampling tables: %s", sorted(needed - have))
+    return created
 
 
 # ---------------------------------------------------------------------------
@@ -685,14 +694,17 @@ def _population(conn, sc, exclude_channels=None, use_channel_qc=True,
     out_counts = Counter()
     no_figures = Counter()
     events = []
-    region_cache = {}
+    channels = sorted({r[1] for r in rows if r[1] is not None})
+    montage = detect_montage(channels)
+    regions = region_map(channels)
+    if montage == 'egi256':
+        log.info("Scope %s: EGI HydroCel GSN 256 labels; regions from the "
+                 "built-in 256 table", sc)
     for (uid, chan, start, end, run, stage, *figs) in rows:
         if chan in excluded:
             out_counts['channel_excluded'] += 1
             continue
-        region = region_cache.get(chan)
-        if region is None:
-            region = region_cache[chan] = region_from_label(chan)
+        region = regions.get(chan, 'other')
         if region not in REGIONS:
             out_counts[f'region:{region}'] += 1
             continue
@@ -726,11 +738,14 @@ def _population(conn, sc, exclude_channels=None, use_channel_qc=True,
                        'flag_components': None if comps is None
                        else ','.join(comps)})
     if not events:
+        hint = (" EGI 'E<n>' labels of a net other than HydroCel GSN 256 "
+                "(highest electrode number <= 129 or > 257) map to 'other' "
+                "and need a montage-specific region map."
+                if montage == 'egi_unknown' else '')
         raise ValueError(
             f"No in-scope events in {sc}: every event fell outside the five "
             f"scalp regions x NREM2/NREM3 or on an excluded channel "
-            f"({dict(out_counts)}). EGI 'E<n>' labels map to 'other' and need "
-            f"a montage-specific region map; refusing to draw nothing.")
+            f"({dict(out_counts)}).{hint} Refusing to draw nothing.")
     n_other = sum(v for k, v in out_counts.items() if k.startswith('region:'))
     if n_other > 0.10 * len(rows):
         log.warning("%d of %d scope events are on channels outside the five "
@@ -754,11 +769,12 @@ def _population(conn, sc, exclude_channels=None, use_channel_qc=True,
             'run_ids': run_ids, 'subject': subject,
             'flag_available': flag_available,
             'flag_components': (fig_needed if flag_available else []),
-            'figures_revision': SPEC_REVISION, 'population_hash': pop_hash}
+            'figures_revision': SPEC_REVISION, 'population_hash': pop_hash,
+            'montage': montage}
 
 
 def _design(pop, total, n_shared, amp_ratio_cutoff, allow_mixed_params):
-    return {
+    design = {
         'design_version': DESIGN_VERSION, 'total': int(total),
         'n_shared': int(n_shared),
         'flag_share_rule': 'ceil(max(0.5, N_hF/N_h) * n_h), <= n_h - 1',
@@ -775,6 +791,11 @@ def _design(pop, total, n_shared, amp_ratio_cutoff, allow_mixed_params):
         'census_label_n': CENSUS_LABEL_N,
         'end_time_tolerance_s': END_TIME_TOL_S,
     }
+    if pop.get('montage') == 'egi256':
+        # Recorded only when used, so 10-20 designs (and their sample ids)
+        # are unchanged.
+        design['region_map'] = 'egi256'
+    return design
 
 
 def _sample_id(sc, subject, seed, design_hash, population_hash):
@@ -979,8 +1000,9 @@ def draw_review_sample(conn, run_id=None, event_type=None, n_total=120,
     Raises
     ------
     ValueError
-        Unresolvable or empty scope (including EGI ``E<n>`` montages, whose
-        labels map to region ``'other'``), mixed parameters without
+        Unresolvable or empty scope (including EGI ``E<n>`` nets other than
+        HydroCel GSN 256, whose labels map to region ``'other'``), mixed
+        parameters without
         ``allow_mixed_params``, or ``n_total < 2 H``.
     """
     log = logger or globals()['logger']
@@ -1198,12 +1220,34 @@ def top_up_region(conn, sample_id, region, n=TOP_UP_N, logger=None):
 # Labels, progress and precision
 # ---------------------------------------------------------------------------
 
-def _labels(conn, sample_id, rows, reviewer=None, voided=None):
+def _as_utc(text):
+    """ISO text -> UTC-aware datetime; None if unparseable.
+
+    A naive value is read as local time (how ``reviewed_at`` was stamped
+    before it carried an offset). Comparing in UTC keeps the order right
+    across an offset change (daylight saving, another machine's zone).
+    """
+    try:
+        t = datetime.datetime.fromisoformat(str(text))
+    except (TypeError, ValueError):
+        return None
+    return t.astimezone(datetime.timezone.utc)
+
+
+def _labels(conn, sample_id, rows, reviewer=None, voided=None, blind=None):
     """Valid labels on the sample's events.
 
     When ``voided`` is a list, every label that does NOT count is appended
     to it as ``(uuid, reviewer, decision, reason, reviewed_at, why)`` with
-    ``why`` in ``'missing'``, ``'end_moved'``, ``'other_sample_end'``.
+    ``why`` in ``'missing'``, ``'end_moved'``, ``'other_sample_end'``,
+    ``'not_in_sample'``. When ``blind`` is a dict it is filled with
+    ``{(reviewer, uuid): event_reviews.blind}`` (1, 0 or None) for every
+    counted label.
+
+    A decision with no ``sample_id`` was made outside sample mode (browsing)
+    and does not count (``'not_in_sample'``), unless it is a legacy row:
+    reviewed before ``db_meta['review_context_since']``, when the column did
+    not yet exist, or on a table that still lacks the column.
 
     Returns ``(labels, stale, missing)``: ``labels[reviewer][uuid] =
     (decision, reason, reviewed_at)``; ``stale`` uuids whose current end time
@@ -1231,7 +1275,10 @@ def _labels(conn, sample_id, rows, reviewer=None, voided=None):
         return labels, stale, missing
     has_sid = 'sample_id' in rev_cols
     sel = ("uuid, reviewer, decision, reason, reviewed_at, "
-           + ("sample_id" if has_sid else "NULL"))
+           + ("sample_id" if has_sid else "NULL") + ", "
+           + ("blind" if 'blind' in rev_cols else "NULL"))
+    since = (_as_utc(dbwrite.get_db_meta(
+        conn, dbwrite.REVIEW_CONTEXT_SINCE_KEY)) if has_sid else None)
     other_end = {}
     for i in range(0, len(uuids), 900):
         chunk = uuids[i:i + 900]
@@ -1241,9 +1288,13 @@ def _labels(conn, sample_id, rows, reviewer=None, voided=None):
         if reviewer is not None:
             sql += " AND reviewer = ?"
             params.append(reviewer)
-        for uid, rv, dec, reason, at, sid in conn.execute(sql, params):
+        for uid, rv, dec, reason, at, sid, bl in conn.execute(sql, params):
             why = ('missing' if uid in missing
                    else 'end_moved' if uid in stale else None)
+            if why is None and sid is None and since is not None:
+                at_t = _as_utc(at) if at else None
+                if at_t is None or at_t >= since:
+                    why = 'not_in_sample'
             if sid is not None and sid != sample_id:
                 if (sid, uid) not in other_end:
                     hit = conn.execute(
@@ -1260,6 +1311,8 @@ def _labels(conn, sample_id, rows, reviewer=None, voided=None):
                     voided.append((uid, rv, dec, reason, at, why))
                 continue
             labels[rv][uid] = (dec, reason, at)
+            if blind is not None:
+                blind[(rv, uid)] = bl
     return labels, stale, missing
 
 
@@ -1316,8 +1369,10 @@ def sample_progress(conn, sample_id, reviewer=None, shared_only=False):
         by_cell[r['cell']]['reviewed'] += r['uuid'] in merged
     dec = Counter(v[0] for v in merged.values())
     gaps = None
-    times = sorted(datetime.datetime.fromisoformat(v[2])
-                   for v in merged.values() if v[2])
+    # UTC: stamps with and without an offset (pre-4.6 rows) cannot be
+    # compared as they are, and offsets may differ between sessions.
+    times = sorted(t for t in (_as_utc(v[2]) for v in merged.values()
+                               if v[2]) if t is not None)
     if len(times) >= 2:
         diffs = [(b - a).total_seconds() for a, b in zip(times, times[1:])]
         diffs = [d for d in diffs if d <= 300]
@@ -1350,9 +1405,10 @@ def read_sample_labels(conn, sample_id, reviewer=None):
 
     A label is void (``valid`` False) when its event is no longer in
     ``events`` (``void_reason`` ``'missing'``), when the event's end time
-    moved more than 0.05 s since the draw (``'end_moved'``), or when it was
+    moved more than 0.05 s since the draw (``'end_moved'``), when it was
     made in another sample whose stored end time differs by more than that
-    (``'other_sample_end'``). These are the rules
+    (``'other_sample_end'``), or when it was made outside sample mode after
+    the database started recording the sample (``'not_in_sample'``). These are the rules
     :func:`compute_review_precision` and :func:`sample_progress` use, so the
     valid labels of one reviewer number exactly ``sample_progress(...,
     reviewer)['n_reviewed']``.
@@ -1473,7 +1529,10 @@ def compute_review_precision(conn, sample_id, reviewer=None,
         Columns :data:`PRECISION_COLUMNS`. ``verdict``: scope
         ``TRUSTWORTHY`` / ``NOT_TRUSTWORTHY``; region ``IN`` / ``EXCLUDE`` /
         ``TOP_UP``; any domain ``INCOMPLETE`` when a sub-cell has no label,
-        ``NO_DATA`` when nothing was decided.
+        ``NO_DATA`` when nothing was decided. ``n_nonblind``: how many of the
+        domain's counted labels were made with other reviewers' decisions
+        visible (``event_reviews.blind = 0``); labels with ``blind`` not
+        recorded are not counted in it. Counted, not excluded.
 
     Raises
     ------
@@ -1489,7 +1548,8 @@ def compute_review_precision(conn, sample_id, reviewer=None,
         raise ValueError("label_source must be 'primary' or 'consensus'")
     des = _design_row(conn, sample_id)
     rows = _sample_rows(conn, sample_id)
-    labels, stale, missing = _labels(conn, sample_id, rows)
+    blind = {}
+    labels, stale, missing = _labels(conn, sample_id, rows, blind=blind)
     if stale or missing:
         log.warning("Sample %s: %d stale and %d missing events carry no "
                     "valid label (re-review or draw anew).", sample_id,
@@ -1497,8 +1557,10 @@ def compute_review_precision(conn, sample_id, reviewer=None,
     if reviewer is None:
         reviewer = _resolve_primary(labels, rows)
     lab = dict(labels.get(reviewer, {}))
+    label_by = dict.fromkeys(lab, reviewer)
     if label_source == 'consensus':
         lab.update(labels.get('consensus', {}))
+        label_by.update(dict.fromkeys(labels.get('consensus', {}), 'consensus'))
     top_ups = json.loads(des['top_ups'] or '{}')
 
     by_cell = defaultdict(list)
@@ -1520,6 +1582,9 @@ def compute_review_precision(conn, sample_id, reviewer=None,
         est = _domain_row(rl, strata, m_k)
         est.update(domain_type=name_type, domain=name,
                    n_sampled=len(members))
+        est['n_nonblind'] = sum(
+            1 for r, _ in rl
+            if blind.get((label_by[r['uuid']], r['uuid'])) == 0)
         est['census'] = int(all(r['n_k'] >= r['pop_k'] for r in members))
         n_pop = {}
         for r in members:

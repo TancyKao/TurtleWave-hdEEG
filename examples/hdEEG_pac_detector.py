@@ -335,7 +335,9 @@ CONFIG = {
     'root_dir': r"S:\Sleep\2. STAFF\Tancy\OSA CPAP Events\sub-10DS\BL",
     'edf_file': "OSA_10DS_clean_rebuilt.set",
     'xml_file': "OSA_10DS_clean_rebuilt.xml",
-    'db_file': "neural_events.db",
+    # None: the database in wonambi/ (an existing neural_events.db, else
+    # <recording>_neural_events.db). Set a file name to force one.
+    'db_file': None,
     
     # Channel selection (choose one method):
     # Option 1: Use a CSV file with channel names
@@ -423,14 +425,22 @@ def main():
     if args.xml_file is None:
         args.xml_file = "OSA_BL03RA_clean_rebuilt.xml"
     
-    if args.db_file is None:
-        args.db_file = "neural_events.db"
     
     if args.output_dir is None:
         args.output_dir = os.path.join(args.root_dir, "wonambi", "pac_results")
     
     # Construct database path
-    db_path = os.path.join(args.root_dir, "wonambi", args.db_file)
+    # Database: an explicit --db_file, else the one in wonambi/ resolved for
+    # this recording (existing neural_events.db, else
+    # <recording>_neural_events.db). Resolved from a folder under wonambi/
+    # so a missing wonambi/ is never taken for a database file name.
+    from turtlewave_hdEEG import resolve_db_target
+    db_path = (os.path.join(args.root_dir, "wonambi", args.db_file)
+               if args.db_file else
+               resolve_db_target(
+                   output_dir=os.path.join(args.root_dir, "wonambi",
+                                           "pac_results"),
+                   recording=os.path.join(args.root_dir, args.edf_file)))
     
     # List methods if requested
     if args.list_methods:

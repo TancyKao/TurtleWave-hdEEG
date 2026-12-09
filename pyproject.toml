@@ -66,6 +66,8 @@ eeg_review_gui = "frontend.eeg_review_gui:main"
 # Journal-mode repair tool. A console script because examples/ is not shipped
 # in the wheel, so a pip user cannot reach examples/set_db_journal_mode.py.
 turtlewave_set_journal_mode = "turtlewave_hdEEG.cli:main"
+# Renames neural_events.db to <recording>_neural_events.db (4.7).
+turtlewave_rename_db = "turtlewave_hdEEG.cli:rename_main"
 
 # Both the library package and the GUI frontend are shipped in the wheel.
 [tool.setuptools.packages.find]

@@ -184,7 +184,7 @@ def reject_key(reject_types):
 
 
 #: Default concatenation for detection: concatenate cycles, stages and
-#: discontinuous signal, keep event types separate. What the GUI and the Gadi
+#: discontinuous signal, keep event types separate. What the GUI and the batch
 #: drivers pass, and the only value under which a channel gets ONE threshold.
 DEFAULT_CAT = (1, 1, 1, 0)
 
@@ -788,8 +788,9 @@ def region_from_label(label):
     containing ``T`` is temporal; the others are looked up in the row table
     (cerebellar ``Cb`` is ``'neck'``, ``OCb`` is occipital). Mastoid and
     earlobe sites (``M1``, ``A2``), ``Nz``, EGI ``E<n>`` labels, non-EEG
-    channels and anything unparseable give ``'other'``; EGI labels need
-    their own montage-specific mapping.
+    channels and anything unparseable give ``'other'``. For EGI nets use
+    :func:`region_map`, which sees the whole channel set and applies the
+    HydroCel GSN 256 table when the set shows that net.
     """
     if label is None:
         return 'other'
@@ -805,6 +806,107 @@ def region_from_label(label):
         return 'temporal'
     return _REGION_BY_PREFIX.get(prefix, 'other')
 
+
+_EGI_LABEL = re.compile(r'^E(\d+)$')
+
+#: Montage names :func:`region_map` accepts besides ``'auto'``.
+REGION_MONTAGES = ('10-20', 'egi256')
+
+
+def _clean_label(label):
+    """Label as :func:`region_from_label` reads it (upper case, no ``EEG ``)."""
+    text = str(label).strip()
+    if text[:4].upper() == 'EEG ':
+        text = text[4:].strip()
+    return text.split('-', 1)[0].strip().upper()
+
+
+def _egi_number(label):
+    """Electrode number of an EGI ``E<n>`` label, else ``None``."""
+    if label is None:
+        return None
+    match = _EGI_LABEL.match(_clean_label(label))
+    return int(match.group(1)) if match else None
+
+
+def detect_montage(channels):
+    """Name the electrode net a channel set comes from, as far as regions go.
+
+    Parameters
+    ----------
+    channels : iterable of str
+        Every channel label of the recording (or of the detection scope).
+        Pass the whole set: one EGI label alone does not tell the net.
+
+    Returns
+    -------
+    str or None
+        ``'egi256'`` when the set holds an ``E<n>`` label with
+        ``129 < n <= 257`` and none above 257 (EGI HydroCel GSN 256);
+        ``'egi_unknown'`` when it holds ``E<n>`` labels of another net
+        (64/128 nets number E1..E65 / E1..E129, which the 256 table does not
+        fit); ``None`` when there are no ``E<n>`` labels (10-20 / 10-5 names).
+    """
+    numbers = [n for n in (_egi_number(c) for c in channels) if n is not None]
+    if not numbers:
+        return None
+    top = max(numbers)
+    if 129 < top <= 257:
+        return 'egi256'
+    return 'egi_unknown'
+
+
+def region_map(channels, montage='auto'):
+    """Scalp region of every channel of a recording.
+
+    Parameters
+    ----------
+    channels : iterable of str
+        Every channel label of the recording, or at least of the detection
+        scope. The whole set decides the net (see :func:`detect_montage`).
+    montage : {'auto', '10-20', 'egi256'}, optional
+        ``'auto'`` (default) uses :func:`detect_montage`; ``'egi256'`` forces
+        the HydroCel GSN 256 table; ``'10-20'`` uses
+        :func:`region_from_label` for every label.
+
+    Returns
+    -------
+    dict
+        ``{channel: region}`` for each distinct channel as given, with region
+        one of ``'frontal'``, ``'central'``, ``'parietal'``, ``'temporal'``,
+        ``'occipital'``, ``'neck'`` or ``'other'``.
+
+    Raises
+    ------
+    ValueError
+        Unknown ``montage``.
+
+    Notes
+    -----
+    On a HydroCel GSN 256 net, ``E1``..``E257`` take the fixed table in
+    :mod:`turtlewave_hdEEG._egi256_regions`: named 10-10 sites by their name,
+    other sites by the nearest named site, and the face, cheek and neck
+    sites below the T9/T10/P9/P10 ring (83 of E1..E256, plus Nz) as
+    ``'other'``. Labels that are not ``E<n>`` (``Cz``, ``VREF``, ``ECG``) and
+    numbers outside the table fall back to :func:`region_from_label`.
+    Every other set (including ``'egi_unknown'`` nets) uses
+    :func:`region_from_label`, so EGI 64/128 labels stay ``'other'``.
+    """
+    channels = list(dict.fromkeys(channels))
+    if montage == 'auto':
+        montage = detect_montage(channels)
+    elif montage not in REGION_MONTAGES:
+        raise ValueError(f"montage must be 'auto' or one of {REGION_MONTAGES}, "
+                         f"got {montage!r}")
+    table = {}
+    if montage == 'egi256':
+        from ._egi256_regions import EGI256_REGIONS as table
+    out = {}
+    for chan in channels:
+        number = _egi_number(chan)
+        out[chan] = (table[number] if number in table
+                     else region_from_label(chan))
+    return out
 
 def interpolated_channels(header, channels=None):
     """The selected channels the recording marks as interpolated.

@@ -140,7 +140,9 @@ win.write_log = lambda message: None
 win.output_dir = tmp
 win.annot_file_path = os.path.join(tmp, 'annot.xml')
 open(win.annot_file_path, 'w').write('<annotations/>')
-win.annotations = object()          # truthy: skip the CustomAnnotations load
+# every Run reads the scoring file on the GUI thread (4.7); this stub
+# file is not a scoring, so the read is replaced by a stand-in object
+tg.CustomAnnotations = lambda path: object()
 win.dataset = object()
 win.selected_channels = ['E1']
 win.resolve_subject = lambda explicit=None: 'sub-test'

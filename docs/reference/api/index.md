@@ -21,7 +21,7 @@ This section provides detailed technical documentation for all TurtleWave hdEEG 
 - [**Direct-to-Database Write**](dbwrite.md) - the `write_db=None` (default) detection path, `detection_runs` provenance, DB → CSV export
 - [**Event Metrics**](event_metrics.md) - per-event review figures computed at detection time
 - [**Review Sampling**](review_sampling.md) - stratified review sample, weighted precision and rater agreement
-- [**Event Density**](density.md) - per-channel density derived on read from `neural_events.db`
+- [**Event Density**](density.md) - per-channel density derived on read from the events database
 - [**Journal-Mode CLI**](cli.md) - `turtlewave_set_journal_mode` console script for converting a database's SQLite journal mode
 - [**Re-run Guards**](rerun.md) - Correctness guards for scoped channel re-detection
 - [**Utilities**](utils.md) - Artefact-free density denominators and other shared helpers
@@ -45,7 +45,7 @@ This section provides detailed technical documentation for all TurtleWave hdEEG 
 ## Usage Pattern
 
 Every `Paral*` processor takes a `wonambi.dataset.Dataset` and an annotations
-object, then detects straight into `neural_events.db` — no export or import
+object, then detects straight into the recording's events database — no export or import
 step:
 
 ```python
@@ -60,7 +60,7 @@ annot = CustomAnnotations('subject001_annotations.xml')
 event_processor = ParalEvents(dataset=data, annotations=annot)
 
 # Detect. write_db defaults to None (AUTO): events go straight into
-# neural_events.db in wonambi/, resolved from json_dir. No per-channel JSON
+# <recording>_neural_events.db in wonambi/, resolved from json_dir. No per-channel JSON
 # is written.
 event_processor.detect_spindles(
     method='Ferrarelli2007',

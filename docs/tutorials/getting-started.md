@@ -217,7 +217,7 @@ When detection ends, a message box confirms it:
 
 *The message box shown when spindle detection finishes (highlighted).*
 
-The highlighted box says that the events were written to the database, gives the path of `neural_events.db`, and says that no CSV is written by detection. Use **Export CSV** on the tab if you need a flat file. It points you to the **Log** tab for the per-stage counts and density.
+The highlighted box says that the events were written to the database, gives the path of the database, and says that no CSV is written by detection. Use **Export CSV** on the tab if you need a flat file. It points you to the **Log** tab for the per-stage counts and density.
 
 ![Log tab after a spindle run](../images/gui_spindle_detLogInfo_v4.6.0.png)
 
@@ -254,7 +254,7 @@ Take a moment to review these numbers. They tell the story of your data.
 
 Navigate to your output directory. You'll find:
 
-**`neural_events.db`** - SQLite database holding every detected spindle
+**`<recording>_neural_events.db`** (or `neural_events.db` in a folder from before 4.7) - SQLite database holding every detected spindle
 
 - One row per event, in the `events` table (`event_type = 'spindle'`)
 - Queryable with SQL, pandas (`pd.read_sql_query`), or R (`DBI`/`RSQLite`) —
@@ -272,7 +272,7 @@ Navigate to your output directory. You'll find:
 - Documents parameters used
 
 !!! tip "Next steps with your data"
-    Query `neural_events.db` straight from Python or R — see
+    Query the database straight from Python or R — see
     [Read the database with pandas and R](../how-to/read-database-with-pandas-and-r.md)
     for query patterns, or how to pull a flat CSV back out if a downstream
     tool needs one.
@@ -293,7 +293,7 @@ The pattern you just learned applies to all TurtleWave analyses:
 
 1. **Load data** - Select your recording
 2. **Annotate** - Map sleep stages and artifacts
-3. **Detect** - Run event detection; results land in `neural_events.db`
+3. **Detect** - Run event detection; results land in the recording's database
    directly, with no separate import step
 4. **Review** - Triage detected events in the QC dashboard
 
@@ -311,7 +311,7 @@ Now that you understand the basics, you're ready to explore more:
   review those events: triage flagged channels and drill into epochs before
   you trust the counts
 - [Read the database with pandas and R](../how-to/read-database-with-pandas-and-r.md)
-  — query `neural_events.db` directly for statistics, or pull a CSV back out
+  — query the database directly for statistics, or pull a CSV back out
   if a downstream tool needs one
 
 **Try different event types:**

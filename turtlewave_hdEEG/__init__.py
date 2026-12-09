@@ -2,7 +2,7 @@
 turtlewave_hdEEG - Extended Wonambi for large EEG datasets
 """
 
-__version__ = '4.6.3'
+__version__ = '4.7.0'
 
 # Opt-in only: with TURTLEWAVE_QUIET_WONAMBI=1 in the environment, silence the
 # two Wonambi 7.15 DeprecationWarnings BEFORE Wonambi is imported below (the
@@ -47,6 +47,15 @@ from .dbwrite import (export_events_to_csv, default_csv_path, fmt_freq_token,
                       stage_tokens_covering, resolve_stage_tokens,
                       pooled_denominator, stage_format,
                       assert_stage_format_compatible)
+from .dbwrite import (db_name_for, rename_db_to_recording, existing_db_in,
+                      DatabaseFolderConflict, RecordingIdentityError,
+                      DatabaseInUseError, ScoringChangedError,
+                      SCORING_CHANGED_ADVICE, stale_scoring_channels,
+                      assert_scoring_unchanged,
+                      RECORDING_IDENTITY_KEYS, recording_identity,
+                      stored_recording_identity, check_recording_identity,
+                      stamp_recording_identity, enforce_recording_identity,
+                      scoring_hash)
 from .dbwrite import (ensure_event_reviews_schema, store_event_review,
                       delete_event_review,
                       read_event_reviews, ensure_reviewed_view,
@@ -55,7 +64,7 @@ from .dbwrite import (ensure_event_reviews_schema, store_event_review,
                       REVIEW_REASON_CATEGORY)
 from .density import event_density, format_density_table
 from .utils import (derive_subject, normalize_subject, read_channels_from_csv,
-                    region_from_label,
+                    region_from_label, region_map, detect_montage,
                     DEFAULT_REJECT_TYPES, KNOWN_REJECT_TYPES,
                     resolve_reject_types, reject_key,
                     PUBLISHED_BAND_SW_METHODS, DEFAULT_MASSIMINI_SW_BAND,

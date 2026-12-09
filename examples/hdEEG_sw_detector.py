@@ -30,6 +30,7 @@ import sys
 from turtlewave_hdEEG.utils import read_channels_from_csv
 from turtlewave_hdEEG import open_dataset  # reads both EEGLAB layouts
 from turtlewave_hdEEG import ParalSWA, CustomAnnotations, fmt_freq_token
+from turtlewave_hdEEG import resolve_db_target
 import logging
 import argparse as _ap
 
@@ -97,7 +98,11 @@ channels_csv_path = os.path.join(root_dir, "channels.csv")
 data_file = os.path.join(root_dir, datafilename)
 annot_file = _cli.annot if _cli.annot else os.path.join(root_dir, "wonambi", annotfilename)
 out_dir = os.path.join(root_dir, "wonambi", "sw_results")
-db_path = os.path.join(root_dir, "wonambi",'neural_events.db')
+# The database in wonambi/: an existing neural_events.db, else
+# <recording>_neural_events.db (one database per recording).
+# Resolved from out_dir (the database sits in its parent, wonambi/), so a
+# missing wonambi/ folder is created rather than taken for a file name.
+db_path = resolve_db_target(output_dir=out_dir, recording=data_file)
 
 
 # 2. Load dataset and annotations

@@ -1,8 +1,10 @@
-# How to Run With `neural_events.db` on a Network Drive
+# How to Run With the Events Database on a Network Drive
 
 This guide shows you how to fix `disk I/O error` when a detection or backfill
-script writes to `neural_events.db` on a mapped network drive, a Dropbox- or
-OneDrive-synced folder, or any other non-local filesystem.
+script writes to the events database on a mapped network drive, a Dropbox- or
+OneDrive-synced folder, or any other non-local filesystem. Since 4.7 the
+database is named `<recording>_neural_events.db`; a folder from before 4.7 keeps
+`neural_events.db`. This page writes `neural_events.db` for either name.
 
 ## When to use this
 
@@ -52,14 +54,14 @@ turtlewave_set_journal_mode /path/to/wonambi/neural_events.db --mode DELETE
 ```
 
 Or convert every subject in a tree at once — either point it at the root
-directory (it searches recursively for files named `neural_events.db`
-specifically; use `--glob` below for any other filename), or give it an
+directory (it searches recursively for files named `neural_events.db` or
+`<recording>_neural_events.db`; use `--glob` below for any other filename), or give it an
 explicit glob:
 
 ```bash
 turtlewave_set_journal_mode /path/to/ROOT --mode DELETE
 # or
-turtlewave_set_journal_mode --glob "/path/to/ROOT/*/wonambi/neural_events.db" --mode DELETE
+turtlewave_set_journal_mode --glob "/path/to/ROOT/*/wonambi/*neural_events.db" --mode DELETE
 ```
 
 Each database is reported on its own line and one failure does not abort the

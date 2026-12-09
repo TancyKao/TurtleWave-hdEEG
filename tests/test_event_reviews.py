@@ -956,11 +956,15 @@ def test_gui_path_creates_views():
             "SELECT name FROM sqlite_master WHERE type='view'")}
         assert {'events_reviewed', 'v_event_density_reviewed'} <= names, names
         assert 'v_event_density' not in names   # not this step's view
-        assert not dbwrite._table_columns(conn, 'db_meta')
+        # Only the review-context boundary (4.7) is written: no version or
+        # stage-format stamp, so the GUI never claims to have written events.
+        keys = {r[0] for r in conn.execute("SELECT key FROM db_meta")}
+        assert keys == {dbwrite.REVIEW_CONTEXT_SINCE_KEY}, keys
         assert dbwrite.ensure_event_reviews_schema(conn) is False
         conn.close()
     print("   [ok] events_reviewed + v_event_density_reviewed created; no "
-          "db_meta stamp; second call a no-op")
+          "version/stage db_meta stamp (only review_context_since); second "
+          "call a no-op")
 
 
 def test_rebuild_maps_unknown_reason():
@@ -1019,6 +1023,101 @@ def test_rebuild_maps_unknown_reason():
           "columns added")
 
 
+def _events_fixture(conn):
+    conn.execute(LEGACY_EVENTS_DDL)
+    conn.execute(LEGACY_STATUS_DDL)
+    for u, t in (('u1', 1.0), ('u2', 2.0)):
+        conn.execute("INSERT INTO events (uuid, event_type, channel, "
+                     "start_time, stage, method, freq_lower, freq_upper) "
+                     "VALUES (?, 'spindle', 'Cz', ?, 'NREM2', 'Moelle2011', "
+                     "11, 16)", (u, t))
+
+
+def test_sample_id_blind_migration():
+    """4.7: sample_id and blind added to a 4.6 table, boundary recorded."""
+    print("\n19. sample_id / blind on a 4.6 event_reviews table:")
+    ddl46 = "\n".join(
+        line for line in dbwrite._event_reviews_ddl('event_reviews').splitlines()
+        if 'sample_id TEXT' not in line and 'blind INTEGER' not in line)
+    assert 'sample_id' not in ddl46 and 'blind' not in ddl46
+    with Workdir() as tmp:
+        db = os.path.join(tmp, 'v46.db')
+        conn = sqlite3.connect(db)
+        _events_fixture(conn)
+        conn.execute(ddl46)
+        conn.execute("INSERT INTO event_reviews (uuid, reviewer, decision, "
+                     "reviewed_at) VALUES ('u1', 'alice', 'accept', "
+                     "'2026-10-01T10:00:00+10:00')")
+        conn.commit()
+        conn.close()
+
+        # Read-only reader on the un-migrated table: NULLs, no write.
+        ro = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        got = dbwrite.read_event_reviews(ro)
+        ro.close()
+        assert list(got.columns) == list(dbwrite.REVIEW_COLUMNS) + ['orphaned']
+        assert got.sample_id.isna().all() and got.blind.isna().all()
+
+        conn = sqlite3.connect(db)
+        dbwrite.ensure_event_reviews_schema(conn)
+        cols = dbwrite._table_columns(conn, 'event_reviews')
+        assert {'sample_id', 'blind'} <= cols, cols
+        since = dbwrite.get_db_meta(conn, dbwrite.REVIEW_CONTEXT_SINCE_KEY)
+        assert since and since > '2026-10-01', since
+        dbwrite.ensure_event_reviews_schema(conn)
+        assert dbwrite.get_db_meta(
+            conn, dbwrite.REVIEW_CONTEXT_SINCE_KEY) == since
+        row = dbwrite.store_event_review(conn, 'u2', 'reject', 'bob',
+                                         reason='artefact', sample_id='S1',
+                                         blind=True)
+        assert row['sample_id'] == 'S1' and row['blind'] == 1
+        dbwrite.store_event_review(conn, 'u1', 'accept', 'carol', blind=False)
+        got = {(r.uuid, r.reviewer): (r.sample_id, r.blind)
+               for r in dbwrite.read_event_reviews(conn).itertuples()}
+        assert got[('u2', 'bob')] == ('S1', 1), got
+        assert got[('u1', 'carol')][1] == 0 and got[('u1', 'carol')][0] is None
+        sid_a, blind_a = got[('u1', 'alice')]
+        assert sid_a is None
+        assert blind_a is None or blind_a != blind_a   # NULL (NaN in pandas)
+        conn.close()
+
+        # A fresh table records the boundary too.
+        fresh = os.path.join(tmp, 'fresh.db')
+        conn = sqlite3.connect(fresh)
+        _events_fixture(conn)
+        conn.commit()
+        assert dbwrite.ensure_event_reviews_schema(conn) is True
+        assert dbwrite.get_db_meta(conn, dbwrite.REVIEW_CONTEXT_SINCE_KEY)
+        conn.close()
+    print(f"   [ok] read-only reader returns NULLs; columns added; "
+          f"review_context_since={since} set once; sample_id/blind round-trip")
+
+
+def test_stale_rebuild_keeps_sample_id_blind():
+    """The stale-CHECK rebuild copies sample_id and blind."""
+    print("\n20. Stale-CHECK rebuild keeps sample_id / blind:")
+    stale = dbwrite._event_reviews_ddl('event_reviews').replace(
+        "'not-isolated', ", "")
+    assert stale != dbwrite._event_reviews_ddl('event_reviews')
+    with Workdir() as tmp:
+        db = os.path.join(tmp, 'stale47.db')
+        conn = sqlite3.connect(db)
+        _events_fixture(conn)
+        conn.execute(stale)
+        conn.execute("INSERT INTO event_reviews (uuid, reviewer, decision, "
+                     "reviewed_at, sample_id, blind) VALUES ('u1', 'alice', "
+                     "'reject', '2026-10-20T10:00:00+10:00', 'S9', 0)")
+        conn.commit()
+        assert dbwrite._rebuild_event_reviews_if_stale(conn) is True
+        dbwrite.ensure_event_reviews_schema(conn)
+        row = conn.execute("SELECT sample_id, blind FROM event_reviews "
+                           "WHERE uuid = 'u1'").fetchone()
+        assert row == ('S9', 0), row
+        conn.close()
+    print("   [ok] rebuilt under the current CHECK; sample_id='S9', blind=0 "
+          "kept")
+
+
 TESTS = [
     test_round_trip_and_checks,
     test_exclusion_view_density_export,
@@ -1038,6 +1137,8 @@ TESTS = [
     test_commit_false_is_rollbackable,
     test_gui_path_creates_views,
     test_rebuild_maps_unknown_reason,
+    test_sample_id_blind_migration,
+    test_stale_rebuild_keeps_sample_id_blind,
 ]
 
 

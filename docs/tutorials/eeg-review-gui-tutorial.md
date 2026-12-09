@@ -13,7 +13,7 @@ Welcome! In this tutorial, we'll walk through your first QC pass with the Turtle
     Make sure you have:
 
     - TurtleWave installed (`pip install turtlewave-hdEEG`)
-    - An event database file (`neural_events.db` from event detection)
+    - An event database file (`<recording>_neural_events.db`, or `neural_events.db` in a folder from before 4.7, from event detection)
     - The corresponding EEG data file (`.set` or `.fdt` format)
     - Optional: Sleep stage annotation file (`.xml` format)
 
@@ -35,9 +35,9 @@ topography, the global worst-events list, and channel detail.
 
 ## Step 2: Load Your Data
 
-1. **File → Open Database…** and select your `neural_events.db`
-2. **File → Open EEG File…** and select the matching `.set`/`.fdt` file
-3. **File → Open Annotation File…** (optional) to load sleep stages
+1. **File → Open EEG File…** and select the `.set`/`.fdt` file the events were detected on
+2. **File → Open Database…** and select the database in that recording's `wonambi` folder (`<recording>_neural_events.db`, or `neural_events.db` in an older folder)
+3. **File → Open Annotation File…** (optional) to load the scorer's sleep stages, not a `_review-qc` copy
 
 The toolbar LEDs (DB / XML / EEG) light up as each source loads, and the
 Channels (QC) tab populates with one row per channel.
@@ -61,7 +61,7 @@ the topography; the `n checks flagged` link above the table takes you there. The
 
 *The Channels (QC) tab with a spindle run loaded.*
 
-1. **File** menu, open: **Open Database…**, **Open EEG File…**, **Open Annotation File…** and **Export re-run package…**.
+1. **File** menu, open: **Open EEG File…**, **Open Database…**, **Open Annotation File…** and **Export re-run package…**.
 2. The source indicators `DB`, `XML` and `EEG 277 ch` in the top bar, with the
    recording length (`rec 5h 21m`) and total sleep time (`TST 5h 1m`) beside
    them.
