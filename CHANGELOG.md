@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.7.0] — 2026-12-09
+
 Re-run any analysis that used `detrend=True`, and any detection GUI session in which the scoring XML or the recording changed after the first Run.
 
 ### Added
@@ -17,7 +19,7 @@ Re-run any analysis that used `detrend=True`, and any detection GUI session in w
 - Density output gains a per-channel `scoring_changed` column.
 - `event_reviews` gains `sample_id` and `blind` columns, and `review_precision` gains `n_nonblind`.
 - Detection GUI shows its version.
-- Review sample and precision report support EGI HydroCel GSN 256 recordings (built-in region table); `region_map` and `detect_montage` are new utilities.
+- Review sample and precision report support EGI HydroCel GSN 256 recordings; `region_map` and `detect_montage` are new utilities.
 - Review GUI warns when a review-qc or re-run sidecar file is opened as the annotation file.
 - Review GUI shows a dialog when a decision fails to save.
 
@@ -34,6 +36,7 @@ Re-run any analysis that used `detrend=True`, and any detection GUI session in w
 - `detrend=True` never ran; results change where it was used.
 - Detection GUI cached the scoring at the first Run and ignored later changes (another recording, Generate Annotations, a re-score, another annotation file); re-run such sessions.
 - Review GUI's subject check also compared the folders between a file and its `sub-` folder, so a file could match the wrong subject.
+- Detection GUI: without the library installed, choosing a published slow-wave band shows a clear error instead of crashing.
 
 ## [4.6.3] — 2026-10-18
 
@@ -58,7 +61,6 @@ Re-run PAC (library or GUI) if your database holds more than one band of a metho
 - Detection GUI PAC runs select events from the chosen detection band only; before, they pooled every stored band of the method.
 - `ParalSWA.detect_slow_waves` without `frequency=` uses the published band for Ngo2015 (0.5–3.5 Hz) and Staresina2015 (0.5–1.25 Hz) instead of a 4 Hz low-pass; new rows carry the new band token, so they do not share a scope with old default runs. Massimini defaults are unchanged.
 - `ParalKC` with `method='Massimini2004'` and no explicit criteria uses Massimini's criteria (−80 µV, 140 µV, 0.3–1.0 s) instead of AASM's, and records the applied criteria in the run parameters. The default method is unchanged.
-- Detection GUI: without the library installed, choosing a published slow-wave band shows a clear error instead of crashing.
 
 ## [4.6.2] — 2026-10-07
 
