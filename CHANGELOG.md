@@ -51,6 +51,7 @@ The default reject set is now `Artefact` only, so default results are not compar
 - `LargeDataset` dropped the only event of an older-format `.set`, so a lone boundary was not masked and the start date and `etc.stages` scoring could be lost; regenerate scoring XMLs and detections from such files.
 - A scope can be re-detected after a replace that switched its reject set.
 - Review GUI's Draw sample dialog no longer writes to the database on Cancel.
+- Detection GUI "Database belongs to another recording" dialog: the two recording lines no longer wrap.
 
 ## [4.7.0] — 2026-12-09
 

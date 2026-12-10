@@ -291,10 +291,17 @@ def _native(path):
     return QtCore.QDir.toNativeSeparators(str(path)) if path else ''
 
 
-def _min_width(box, width=None):
+def _min_width(box, width=None, fit=()):
     """Keep a QMessageBox at least ``DIALOG_MIN_WIDTH`` px wide, so the
     lines the user compares do not wrap: a spacer across the last row of its
-    grid layout."""
+    grid layout.
+
+    ``fit`` names lines of the informative text that must stay on one line
+    whatever the font: the informative label gets a minimum width from its
+    own font metrics. That width is capped below the widest box Qt allows
+    on this screen, so a very long file name wraps instead of pushing the
+    dialog off screen.
+    """
     lay = box.layout()
     if lay is None or not hasattr(lay, 'rowCount'):
         return
@@ -302,6 +309,20 @@ def _min_width(box, width=None):
                                       QtWidgets.QSizePolicy.Minimum,
                                       QtWidgets.QSizePolicy.Expanding),
                 lay.rowCount(), 0, 1, lay.columnCount())
+    label = box.findChild(QtWidgets.QLabel, 'qt_msgbox_informativelabel')
+    if not fit or label is None:
+        return
+    label.ensurePolished()     # a style sheet may set the label's font
+    fm = label.fontMetrics()
+    need = max(fm.horizontalAdvance(line) for line in fit) + 4
+    # Qt sizes the box from the screen under the cursor, so cap from that one
+    screen = (QtWidgets.QApplication.screenAt(QtGui.QCursor.pos())
+              or QtWidgets.QApplication.primaryScreen())
+    screen_w = screen.availableGeometry().width() if screen else 1024
+    # QMessageBox never grows past this (Qt's own limit in updateSize);
+    # 120 px leaves room for the icon column and the margins
+    hard = screen_w if screen_w <= 1024 else min(screen_w - 480, 1000)
+    label.setMinimumWidth(min(need, hard - 120))
 
 
 def snapshot_recording_folder(path):
@@ -7294,18 +7315,23 @@ class TurtleWaveGUI(QMainWindow):
         path = state.get('path')
         set_path = self._loaded_path() or ''
         set_base = os.path.basename(set_path) or 'unknown file'
+        fit = ()
         if kind == 'mismatch':
             stored, cur = state['stored'], state['current']
             box.setWindowTitle(DB_OTHER_TITLE)
             box.setText(DB_MISMATCH_TEXT)
-            box.setInformativeText(DB_MISMATCH_INFO.format(
+            recs = (fmt_recording(stored.get('recording_file'),
+                                  stored.get('recording_n_samples'),
+                                  stored.get('recording_s_freq')),
+                    fmt_recording(set_base, cur.get('recording_n_samples'),
+                                  cur.get('recording_s_freq')))
+            info = DB_MISMATCH_INFO.format(
                 db_basename=os.path.basename(path),
-                stored=fmt_recording(stored.get('recording_file'),
-                                     stored.get('recording_n_samples'),
-                                     stored.get('recording_s_freq')),
-                current=fmt_recording(set_base,
-                                      cur.get('recording_n_samples'),
-                                      cur.get('recording_s_freq'))))
+                stored=recs[0], current=recs[1])
+            box.setInformativeText(info)
+            # the two recording lines are compared: never wrap them
+            fit = [ln for ln in info.split('\n')
+                   if any(r in ln for r in recs)]
             box.setDetailedText(f"Database: {_native(path)}\n"
                                 f"Recording: {_native(set_path)}")
         else:
@@ -7324,7 +7350,7 @@ class TurtleWaveGUI(QMainWindow):
         close = box.addButton(DB_CLOSE, QMessageBox.RejectRole)
         box.setDefaultButton(choose)
         box.setEscapeButton(close)
-        _min_width(box)
+        _min_width(box, fit=fit)
         self._exec_box(box)
         if box.clickedButton() is not choose:
             return
