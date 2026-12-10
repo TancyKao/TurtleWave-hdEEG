@@ -21,6 +21,20 @@ import tempfile
 
 REAL_STDOUT = sys.stdout          # captured BEFORE any TurtleWaveGUI exists
 
+import faulthandler                                          # noqa: E402
+import traceback                                             # noqa: E402
+
+faulthandler.enable(file=sys.__stderr__)
+
+
+def _report_uncaught(etype, value, tb):
+    print(''.join(traceback.format_exception(etype, value, tb)),
+          file=REAL_STDOUT, flush=True)
+    sys.exit(1)
+
+
+sys.excepthook = _report_uncaught
+
 
 def say(*a):
     print(*a, file=REAL_STDOUT, flush=True)
@@ -360,7 +374,10 @@ check('C3', "1a dialog is at least 560 px wide and a full fmt_recording "
       "line fits on one line of its informative text",
       mb is not None and mb.width() >= 560 and fits,
       repr((mb.width() if mb else None,
-            info_lbl.width() if info_lbl else None)))
+            info_lbl.width() if info_lbl else None,
+            info_lbl.fontMetrics().horizontalAdvance(line)
+            if info_lbl else None,
+            info_lbl.font().family() if info_lbl else None)))
 win._exec_box = driver(log, 'Close')
 
 # 1c: same length and rate, renamed file

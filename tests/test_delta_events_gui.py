@@ -136,6 +136,7 @@ tg.QMessageBox.information = staticmethod(
     lambda *a, **k: infos_seen.append((a[1], a[2])))
 tg.QMessageBox.critical = staticmethod(
     lambda *a, **k: errors_seen.append((a[1], a[2])))
+_real_thread = tg.threading.Thread
 tg.threading.Thread = _SyncThread
 
 win = tg.TurtleWaveGUI()
@@ -531,6 +532,10 @@ check(17, "PAC list hides DeltaZC until 'Show delta-wave methods'; then "
 KEEP = [win]
 
 # ---- 18: optional imports --------------------------------------------------------
+# tg.threading is the threading module itself; subprocess on Windows reads
+# the child's output in threads, so the real Thread is put back for the
+# two calls.
+tg.threading.Thread = _real_thread
 no_qt = subprocess.run(
     [PY, '-c', "import sys; sys.modules['PyQt5'] = None; "
      "sys.modules['pyqtgraph'] = None; import turtlewave_hdEEG as t; "
@@ -547,6 +552,7 @@ no_lib = subprocess.run(
      "assert er.event_kind('slow_wave', 'X') == 'slow_wave'; print('ok')"],
     cwd=ROOT, capture_output=True, text=True,
     env=dict(os.environ, QT_QPA_PLATFORM='offscreen'))
+tg.threading.Thread = _SyncThread
 check(18, "the library imports with PyQt5/pyqtgraph blocked; both GUI "
       "modules import with the library blocked and carry the stubs",
       no_qt.returncode == 0 and no_lib.returncode == 0

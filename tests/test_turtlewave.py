@@ -7577,11 +7577,23 @@ def test_deltazc_existing_methods_unchanged():
         with contextlib.redirect_stdout(io.StringIO()):
             now = cap.capture_golden(tmp)
         assert set(now) == set(gold['runs']), (set(now), set(gold['runs']))
+        # The fixture was captured on one machine; other platforms and
+        # SciPy/BLAS builds differ in the last bits of the filtered signal.
+        # Event counts must match exactly, times and amplitudes to 1e-6.
         for key, chans in gold['runs'].items():
-            assert now[key] == chans, f"{key} differs from {gold['base_sha']}"
+            for ch, fields in chans.items():
+                got = now[key][ch]
+                n_g, n_n = len(fields['start']), len(got['start'])
+                assert n_g == n_n, (f"{key} {ch}: {n_n} events, fixture "
+                                    f"{n_g} ({gold['base_sha'][:7]})")
+                dev = {f: max((abs(a - b) for a, b in zip(v, got[f])),
+                              default=0.0) for f, v in fields.items()}
+                assert all(d <= 1e-6 for d in dev.values()), (
+                    f"{key} {ch} differs from {gold['base_sha'][:7]}: "
+                    f"max deviation per field {dev}")
         n = sum(len(v['Cz']['start']) for v in gold['runs'].values())
-        print(f"[ok] {len(now)} method x polarity runs ({n} events) are "
-              f"identical to the fixture captured at {gold['base_sha'][:7]}")
+        print(f"[ok] {len(now)} method x polarity runs ({n} events) match "
+              f"(same counts, values within 1e-6) the fixture captured at {gold['base_sha'][:7]}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
