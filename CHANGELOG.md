@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.8.0] — 2026-12-10
+
 The default reject set is now `Artefact` only, so default results are not comparable with 4.4–4.7 runs: pass the old set to keep a cohort comparable, regenerate scoring XMLs and detections made from older-format `.set` files that hold a single event, and upgrade every environment that reads a database before writing to it with this release. See [Upgrade to 4.8.0](docs/how-to/upgrade-to-4.8.0.md) and [Upgrade Before Writing DeltaZC Rows](docs/how-to/upgrade-before-delta-waves.md).
 
 ### Added
