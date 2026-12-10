@@ -16,10 +16,11 @@ try:
 except ImportError:  # run as a script
     import sample_review as sr
     import event_review as er
-
-_MUTED = '#888888'
-_WARN = '#e0a334'
-_ACCENT = '#5a8fce'
+# colours of the active theme (read when a widget is built or redrawn)
+try:
+    from frontend.review_theme import THEME
+except ImportError:  # run as a script
+    from review_theme import THEME
 
 
 def _settings():
@@ -44,7 +45,7 @@ class SampleBar(QtWidgets.QWidget):
         lay = QtWidgets.QHBoxLayout(self)
         lay.setContentsMargins(4, 0, 4, 0)
         self.label = QtWidgets.QLabel(sr.NO_SAMPLE_TEXT)
-        self.label.setStyleSheet("font-size:11px;color:#e5e5e5;")
+        self.label.setStyleSheet(f"font-size:11px;color:{THEME['text']};")
         self.label.setToolTip(sr.FREE_BROWSING_TIP)
         lay.addWidget(self.label, 1)
         self.btn_draw = QtWidgets.QPushButton("Draw sample…")
@@ -105,7 +106,7 @@ class DrawSampleDialog(QtWidgets.QDialog):
         # waves only); hidden when there is nothing to say
         self.scope_note = QtWidgets.QLabel(scope_note or '')
         self.scope_note.setWordWrap(True)
-        self.scope_note.setStyleSheet(f"color:{_MUTED};font-size:11px;")
+        self.scope_note.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         self.scope_note.setVisible(bool(scope_note))
         form.addRow('', self.scope_note)
         self.size_spin = QtWidgets.QSpinBox()
@@ -133,7 +134,7 @@ class DrawSampleDialog(QtWidgets.QDialog):
         lay.addWidget(self.table)
         self.note = QtWidgets.QLabel('')
         self.note.setWordWrap(True)
-        self.note.setStyleSheet(f"color:{_MUTED};font-size:11px;")
+        self.note.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         lay.addWidget(self.note)
         self.existing = QtWidgets.QLabel(existing_note or '')
         self.existing.setWordWrap(True)
@@ -141,7 +142,7 @@ class DrawSampleDialog(QtWidgets.QDialog):
         lay.addWidget(self.existing)
         # heading over the "no event can be sampled" refusal only
         self.error_title = QtWidgets.QLabel(sr.NO_EVENTS_TITLE)
-        self.error_title.setStyleSheet(f"color:{_WARN};font-weight:bold;")
+        self.error_title.setStyleSheet(f"color:{THEME['warn']};font-weight:bold;")
         # error: the refusal's text, or the exception itself (then the
         # library's NoSampleableEventsError is recognised by type)
         self.error_title.setVisible(error is not None and bool(str(error))
@@ -149,7 +150,7 @@ class DrawSampleDialog(QtWidgets.QDialog):
         lay.addWidget(self.error_title)
         self.error = QtWidgets.QLabel(str(error) if error is not None else '')
         self.error.setWordWrap(True)
-        self.error.setStyleSheet(f"color:{_WARN};")
+        self.error.setStyleSheet(f"color:{THEME['warn']};")
         self.error.setVisible(error is not None and bool(str(error)))
         lay.addWidget(self.error)
         box = QtWidgets.QDialogButtonBox()
@@ -253,7 +254,7 @@ class PrecisionRuleDialog(QtWidgets.QDialog):
         row.addWidget(QtWidgets.QLabel('.'))
         lay.addLayout(row)
         note = QtWidgets.QLabel(sr.CONVENTION_NOTE)
-        note.setStyleSheet(f"color:{_MUTED};font-size:11px;")
+        note.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         lay.addWidget(note)
         box = QtWidgets.QDialogButtonBox()
         box.addButton('Cancel', QtWidgets.QDialogButtonBox.RejectRole)
@@ -344,7 +345,7 @@ class PrecisionReportDialog(QtWidgets.QDialog):
             lambda it: self.eventRequested.emit(str(it.data(Qt.UserRole))))
         bl.addWidget(self.event_list)
         self.list_hint = QtWidgets.QLabel(sr.LIST_HINT)
-        self.list_hint.setStyleSheet(f"color:{_MUTED};font-size:11px;")
+        self.list_hint.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         bl.addWidget(self.list_hint)
         self.second = QtWidgets.QLabel('')
         self.second.setWordWrap(True)
@@ -440,7 +441,8 @@ class PrecisionReportDialog(QtWidgets.QDialog):
         self._sentence_text = sr.report_sentence(rv, labels, n_total,
                                                  er.REASON_LABEL)
         self.sentence.setText(sr.report_sentence(
-            rv, labels, n_total, er.REASON_LABEL, links=True, accent=_ACCENT))
+            rv, labels, n_total, er.REASON_LABEL, links=True,
+            accent=THEME['link']))
         line = sr.precision_line(df) or ''
         self.precision.setText(line)
         self.precision.setToolTip(sr.precision_tip(rv) if line else '')
@@ -449,7 +451,7 @@ class PrecisionReportDialog(QtWidgets.QDialog):
         self.verdict_level = level
         self.verdict.setStyleSheet(
             "font-size:13px;font-weight:600;color:"
-            + ('#69b35d' if level == 'ok' else _WARN) + ";")
+            + (THEME['ok'] if level == 'ok' else THEME['warn']) + ";")
         self._fill_grid(df)
         if self._open_list is not None:
             self._show_list(self._open_list)
@@ -480,12 +482,12 @@ class PrecisionReportDialog(QtWidgets.QDialog):
                 it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 it.setToolTip(tip)
                 if lvl == 'warn':
-                    it.setForeground(QtGui.QColor(_WARN))
+                    it.setForeground(QtGui.QColor(THEME['warn']))
                     f = it.font()
                     f.setWeight(QtGui.QFont.DemiBold)
                     it.setFont(f)
                 elif lvl == 'muted':
-                    it.setForeground(QtGui.QColor(_MUTED))
+                    it.setForeground(QtGui.QColor(THEME['text_3']))
                 self.grid.setItem(i, j, it)
                 self.cells[(region, stage or 'All stages')] = (text, tip)
         # Size the table to its content from size hints: before the dialog

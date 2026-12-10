@@ -59,6 +59,8 @@ For runs detected with 4.5 or earlier the check metrics are not recorded.
 [Decide whether an event is genuine](decide-if-an-event-is-genuine.md) gives the
 six checks to apply and the reason codes. A decision never removes the event.
 
+*Screenshots of the review GUI in this guide predate the light default of 4.8.0 and show the dark theme.*
+
 ![A rejected event on the epoch strip and trace](../images/gui_review_event_reject2_v4.6.0.png)
 
 *The same event after it was rejected.*

@@ -1,0 +1,151 @@
+{
+ "armed_qss": "QPushButton { border: 1px solid #5a8fce; }",
+ "excluded_purple": "#a371f7",
+ "flag_bg_const": {
+  "dead": [
+   40,
+   44,
+   52,
+   255
+  ],
+  "hard": [
+   74,
+   35,
+   38,
+   255
+  ],
+  "soft": [
+   72,
+   57,
+   28,
+   255
+  ]
+ },
+ "heat_bg": {
+  "0.4": null,
+  "1.0": [
+   16,
+   21,
+   29,
+   255
+  ],
+  "2.5": [
+   70,
+   55,
+   23,
+   255
+  ],
+  "3.0": [
+   80,
+   62,
+   24,
+   255
+  ],
+  "4.0": [
+   117,
+   44,
+   43,
+   255
+  ],
+  "5.0": [
+   141,
+   50,
+   48,
+   255
+  ],
+  "7.0": [
+   165,
+   57,
+   54,
+   255
+  ]
+ },
+ "impossible_amp": "#f85149",
+ "qc_cells": {
+  "A": {
+   "flag_bg": [
+    74,
+    35,
+    38,
+    255
+   ],
+   "flag_fg": [
+    224,
+    83,
+    63,
+    255
+   ],
+   "status_html": "kept"
+  },
+  "B": {
+   "flag_bg": [
+    72,
+    57,
+    28,
+    255
+   ],
+   "flag_fg": [
+    224,
+    163,
+    52,
+    255
+   ],
+   "status_html": "kept"
+  },
+  "C": {
+   "flag_bg": [
+    40,
+    44,
+    52,
+    255
+   ],
+   "flag_fg": [
+    155,
+    166,
+    181,
+    255
+   ],
+   "status_html": "kept"
+  },
+  "D": {
+   "flag_bg": [
+    48,
+    34,
+    36,
+    255
+   ],
+   "flag_fg": [
+    136,
+    136,
+    136,
+    255
+   ],
+   "status_html": "<span style='color:#e0533f'>\u00d7 excluded</span> \u00b7 <span style='color:#5a8fce'>\u21bb re-detect</span>"
+  },
+  "E": {
+   "flag_bg": null,
+   "flag_fg": [
+    105,
+    179,
+    93,
+    255
+   ],
+   "status_html": "kept \u00b7 <span style='color:#5a8fce'>\u21bb re-detect</span>"
+  }
+ },
+ "state_rd": "#5a8fce",
+ "swatch_qss": {
+  "delta_wave": "background:#9ad0ec;border-radius:2px;",
+  "k_complex": "background:#d680e0;border-radius:2px;",
+  "pac": "background:#a78bfa;border-radius:2px;",
+  "slow_wave": "background:#5fd3a4;border-radius:2px;",
+  "spindle": "background:#f0b056;border-radius:2px;"
+ },
+ "tick_rgb": [
+  [
+   229,
+   229,
+   229
+  ]
+ ]
+}

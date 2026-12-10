@@ -16,6 +16,29 @@ import re
 import numpy as np
 import pandas as pd
 
+try:
+    from frontend import review_theme as _theme
+except ImportError:  # run as a script
+    import review_theme as _theme
+
+# ---------------------------------------------------------------------------
+# Theme (View menu of the review GUI; 4.8.0 spec, section 13)
+# ---------------------------------------------------------------------------
+
+THEME_LIGHT_ACTION = 'Light theme'
+THEME_DARK_ACTION = 'Dark theme'
+THEME_ACTION_TIP = ('Colours of the review GUI. A change applies the next '
+                    'time you open it.')
+#: status bar after picking the theme the window is not drawn in
+THEME_NEXT_OPEN_STATUS = ('The {name} theme applies the next time you open '
+                          'the review GUI.')
+#: status bar after picking the theme the window is drawn in
+THEME_IN_USE_STATUS = 'The {name} theme is in use.'
+THEME_SETTING_KEY = 'review/theme'
+THEME_DEFAULT = 'light'
+#: WCAG 2 contrast ratio of two colours (review_theme.contrast_ratio)
+contrast_ratio = _theme.contrast_ratio
+
 # ---------------------------------------------------------------------------
 # Version (both GUIs' status bars and About boxes)
 # ---------------------------------------------------------------------------
@@ -2285,13 +2308,13 @@ def shown_chip_text(what, n, total, channel):
     """``Showing: rejected · 3 of 1,847 on PPOz ✕`` (R5.0)."""
     return (f"Showing: {what} · {int(n):,} of {int(total):,} on {channel} ✕")
 STRIP_LEGEND = ('grey bars = events per epoch · red = amplitude outliers · '
-                'purple = excluded time · white line = current epoch')
+                'purple = excluded time · blue band = current epoch')
 STRIP_LEGEND_SAMPLE = ' · blue ticks = sample events'
 #: the strip legend while a review sample is active: no outlier colour
 STRIP_LEGEND_NO_OUTLIERS = ('grey bars = events per epoch · purple = '
-                            'excluded time · white line = current epoch')
+                            'excluded time · blue band = current epoch')
 #: appended while Show events filters (R5.0)
-STRIP_LEGEND_SHOWN = ' · grey ticks below = epochs with shown events'
+STRIP_LEGEND_SHOWN = ' · marks along the bottom = epochs with shown events'
 SAVE_LINE = 'Decisions save to {db} as you make them.'
 SAVE_LINE_NO_NAME = 'Set a reviewer name to save decisions.'
 SAVE_LINE_NO_STORE = ('Decisions cannot be saved: this TurtleWave library has '

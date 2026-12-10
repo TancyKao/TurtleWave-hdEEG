@@ -53,6 +53,9 @@ import frontend.turtlewave_gui as tg                          # noqa: E402
 import frontend.eeg_review_gui as rg                          # noqa: E402
 
 app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+# the saved theme (TW_REVIEW_THEME=dark runs these checks in dark)
+THEME_NAME = rg.apply_theme_from_settings()
+print(f"  review theme: {THEME_NAME}", file=sys.__stdout__, flush=True)
 
 
 class LogSpy:
@@ -608,7 +611,7 @@ check('5c', "caption text",
       'density excludes Artefact, Arousal, Movement · from the '
       'detection run', repr(dock.mask_caption.text()))
 check('5c', "normal colour when read from the run",
-      '#6b7585' in dock.mask_caption.styleSheet(),
+      rg.THEME['text_caption'] in dock.mask_caption.styleSheet(),
       dock.mask_caption.styleSheet())
 # The widened-lookup source is a reading, not a guess, so it must NOT pick up
 # the warning colour (only 'assumed ...' does).
@@ -619,7 +622,7 @@ check('5c', "widened source reads correctly",
       'density excludes Artefact, Arousal · from another run in this file',
       repr(dock.mask_caption.text()))
 check('5c', "widened source keeps the NORMAL colour",
-      '#6b7585' in dock.mask_caption.styleSheet(),
+      rg.THEME['text_caption'] in dock.mask_caption.styleSheet(),
       dock.mask_caption.styleSheet())
 dock.set_denominator_mask(['Artefact', 'Arousal', 'Move'],
                           'assumed (not recorded)', pending_marks=3)
@@ -628,7 +631,7 @@ check('5c', "assumed + pending marks",
       and 'assumed (not recorded)' in dock.mask_caption.text(),
       repr(dock.mask_caption.text()))
 check('5c', "warning colour when assumed",
-      '#d29922' in dock.mask_caption.styleSheet(),
+      rg.THEME['warn_note'] in dock.mask_caption.styleSheet(),
       dock.mask_caption.styleSheet())
 
 say("\n" + "=" * 78)

@@ -12,6 +12,11 @@ import inspect
 import json
 import math
 
+try:
+    from frontend import review_theme as _theme
+except ImportError:  # run as a script
+    import review_theme as _theme
+
 #: ``review_samples.flag_components`` token -> words shown after a decision.
 FLAG_WORDS = {'off_band': 'off-band', 'low_prominence': 'low prominence',
               'low_amp_ratio': 'amplitude under 2× background',
@@ -407,11 +412,14 @@ def reason_counts(labels, reason_label):
 
 
 def report_sentence(name, labels, n_total, reason_label, links=False,
-                    accent='#5a8fce'):
+                    accent=None):
     """``TK reviewed 120 of 120 sampled events: 119 accepted, 1 rejected
     (artefact 1).`` (R5.0); with ``links`` the reasons and ``{u} unsure``
-    are HTML links ``reason:{token}`` / ``unsure``."""
+    are HTML links ``reason:{token}`` / ``unsure``, coloured ``accent``
+    (default: the active theme's ``link`` colour)."""
     import html as _html
+    if accent is None:
+        accent = _theme.THEME['link']
     vals = list(labels.values())
     a = sum(1 for d, _r in vals if d == 'accept')
     r = sum(1 for d, _r in vals if d == 'reject')

@@ -39,6 +39,8 @@ The default reject set is now `Artefact` only, so default results are not compar
 - Review GUI dashboard method and band lists show only the methods of the event kind being viewed.
 - Review sampling explains in words why a scope has no events to sample.
 - The scoring-changed warning lists at most 12 channels.
+- Review GUI opens in a light theme; View ▸ Dark theme brings back the dark one from the next start.
+- Figures exported from the review GUI follow the theme on screen, so they have a white background by default.
 - Docs: new [Upgrade to 4.8.0](docs/how-to/upgrade-to-4.8.0.md) page.
 - Docs: `Staresina2015` and `Ngo2015` with a 1–4.5 Hz band do not detect delta waves; the upper bound replaces the published low-pass but the duration gate stays published.
 

@@ -14,6 +14,8 @@ channel's rows in the events database.
 A time range you exclude in the Epochs tab does not change events already
 detected. It takes effect through this package.
 
+*Screenshots of the review GUI in this guide predate the light default of 4.8.0 and show the dark theme.*
+
 ![A saved time exclusion in the Epochs tab](../images/gui_review_event_excludeTimeRange2_v4.6.0.png)
 
 *A saved exclusion (hatched, `excluded`) and its row under **EXCLUDED TIME**.*

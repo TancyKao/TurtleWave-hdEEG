@@ -76,6 +76,17 @@ try:
     from frontend import event_review as _er
 except ImportError:  # run as a script
     import event_review as _er
+# Every colour the review GUI draws: light and dark palettes. Qt-free.
+try:
+    from frontend import review_theme
+except ImportError:  # run as a script
+    import review_theme
+THEME = review_theme.THEME
+EVT_COLOR = review_theme.EVT_COLOR
+STAGE_COLOR = review_theme.STAGE_COLOR
+ALPHA = review_theme.ALPHA
+_rgb_of = review_theme.rgb
+_rgba_of = review_theme.rgba
 #: module-level so a test can patch the version the window shows
 turtlewave_version = _er.turtlewave_version
 CHECK_COLUMNS = _er.CHECK_COLUMNS
@@ -1740,8 +1751,8 @@ class TimelineWidget(PlotWidget):
     scored epoch (its true [start, end] width) by stage via STAGE_COLOR (gray/magenta/blue/teal/green for
     Wake/REM/N1/N2/N3). Click anywhere to emit the row index of the event in
     current_events whose start_time is closest to the click. The currently-
-    selected event is shown as a white vertical line with an accent-blue
-    ▼ arrow above it (set_current_event_marker)."""
+    selected event is shown as a vertical line in the ``cursor`` colour
+    with an accent-blue ▼ arrow above it (set_current_event_marker)."""
 
     event_clicked = pyqtSignal(int)
 
@@ -1756,7 +1767,8 @@ class TimelineWidget(PlotWidget):
         self._trec = 0.0
         # persistent marker overlays — re-added after every clear()
         self._cursor = pg.InfiniteLine(angle=90, movable=False,
-                                       pen=pg.mkPen('w', width=1.4))
+                                       pen=pg.mkPen(THEME['cursor'],
+                                                    width=1.4))
         self._cursor.setZValue(20); self._cursor.hide(); self.addItem(self._cursor)
         self._arrow = pg.ArrowItem(angle=-90, headLen=10, tipAngle=30,
                                    pen=pg.mkPen(THEME['accent'], width=1),
@@ -1799,7 +1811,7 @@ class TimelineWidget(PlotWidget):
                 pass
 
     def set_current_event_marker(self, t):
-        """Place / move the white cursor + ▼ arrow at recording time t.
+        """Place / move the cursor line + ▼ arrow at recording time t.
         Pass None to hide both."""
         if t is None or not np.isfinite(t):
             self._cursor.hide(); self._arrow.hide(); return
@@ -1879,7 +1891,8 @@ class EEGDetailWidget(PlotWidget):
         self.event_items = []
         
         if waveform_data is None:
-            text = pg.TextItem('No waveform data available', anchor=(0.5, 0.5))
+            text = pg.TextItem('No waveform data available', anchor=(0.5, 0.5),
+                               color=THEME['text_2'])
             self.addItem(text)
             return
         
@@ -1924,7 +1937,7 @@ class EEGDetailWidget(PlotWidget):
                     
                     # Highlight target channel with better visual distinction
                     is_target = ch == target_channel
-                    color = (211, 47, 47) if is_target else (66, 66, 66)  # Red for target, dark gray for others
+                    color = _rgb_of('bad' if is_target else 'trace_raw')
                     linewidth = 2.5 if is_target else 1.2
                     alpha = 255 if is_target else 153  # 1.0 vs 0.6
                     
@@ -1936,14 +1949,13 @@ class EEGDetailWidget(PlotWidget):
                     # Channel label with background for better readability
                     # Position label at the baseline (y_offset) where the trace is centered
                     label_x = start_time - (end_time - start_time) * 0.02
-                    bg_color = (255, 255, 255) if not is_target else (255, 235, 238)
                     border_color = color
                     
                     label = pg.TextItem(
                         ch,
                         anchor=(1, 0.5),  # Right-aligned, vertically centered
                         color=border_color,
-                        fill=mkBrush(*bg_color, 230),
+                        fill=mkBrush(*_rgba_of('plot_label_bg', 230)),
                         border=mkPen(*border_color, width=1.5 if is_target else 1)
                     )
                     # Position label at the same y_offset as the trace baseline
@@ -1955,7 +1967,7 @@ class EEGDetailWidget(PlotWidget):
                     baseline = pg.InfiniteLine(
                         pos=y_offset,
                         angle=0,
-                        pen=mkPen((128, 128, 128), width=0.3, style=QtCore.Qt.DashLine)
+                        pen=mkPen(THEME['plot_axis'], width=0.3, style=QtCore.Qt.DashLine)
                     )
                     self.addItem(baseline)
                     self.event_items.append(baseline)
@@ -1972,7 +1984,7 @@ class EEGDetailWidget(PlotWidget):
                 vline = pg.InfiniteLine(
                     pos=current_mark,
                     angle=90,
-                    pen=mkPen((128, 128, 128), width=1, style=QtCore.Qt.DashLine)
+                    pen=mkPen(THEME['plot_axis'], width=1, style=QtCore.Qt.DashLine)
                 )
                 self.addItem(vline)
                 self.event_items.append(vline)
@@ -1985,7 +1997,7 @@ class EEGDetailWidget(PlotWidget):
             event_region = pg.LinearRegionItem(
                 values=[event_row['start_time'], event_row['end_time']],
                 orientation='vertical',
-                brush=mkBrush(255, 205, 210, 64),  # #FFCDD2 with alpha
+                brush=mkBrush(*_rgba_of('bad', 40)),
                 movable=False
             )
             # Remove default lines from LinearRegionItem
@@ -1998,12 +2010,12 @@ class EEGDetailWidget(PlotWidget):
             start_line = pg.InfiniteLine(
                 pos=event_row['start_time'],
                 angle=90,
-                pen=mkPen((211, 47, 47), width=2.5)
+                pen=mkPen(THEME['bad'], width=2.5)
             )
             end_line = pg.InfiniteLine(
                 pos=event_row['end_time'],
                 angle=90,
-                pen=mkPen((211, 47, 47), width=2.5)
+                pen=mkPen(THEME['bad'], width=2.5)
             )
             self.addItem(start_line)
             self.addItem(end_line)
@@ -2014,9 +2026,9 @@ class EEGDetailWidget(PlotWidget):
             duration_label = pg.TextItem(
                 f"{event_row['duration']:.2f}s",
                 anchor=(0.5, 1),
-                color=(211, 47, 47),
-                fill=mkBrush(255, 255, 255, 230),
-                border=mkPen((211, 47, 47), width=1)
+                color=THEME['bad'],
+                fill=mkBrush(*_rgba_of('plot_label_bg', 230)),
+                border=mkPen(THEME['bad'], width=1)
             )
             duration_label.setPos(mid_time, event_height - y_spacing/4)
             self.addItem(duration_label)
@@ -2145,11 +2157,9 @@ class EEGDetailWidget(PlotWidget):
 # QC-by-outlier-triage widgets (Channels / Epochs surfaces)
 # ============================================================================
 
-_FLAG_BG = {
-    'hard': QtGui.QColor(74, 35, 38),
-    'soft': QtGui.QColor(72, 57, 28),
-    'dead': QtGui.QColor(40, 44, 52),
-}
+#: Amp flag -> ``THEME`` role of its cell background (read at use time)
+_FLAG_BG_ROLE = {'hard': 'flag_hard_bg', 'soft': 'flag_soft_bg',
+                 'dead': 'flag_dead_bg'}
 _QC_COLS = [   # UX spec revision 5, R5.0: eight columns, amplitude QC only
     ('channel', 'Channel'), ('region', 'Region'), ('n', 'Events'),
     ('density', 'Density /min'), ('mean_amp', 'Mean amp µV'),
@@ -2178,7 +2188,6 @@ REMOVE_EXCLUSION_TIP = ('Stop excluding this time. It is deleted from this '
                         'review (and its review-qc record) and counts as '
                         'analysed time again here; export a new re-run '
                         'package to apply this at re-detection.')
-EXCLUDED_PURPLE = '#a371f7'
 
 
 SAMPLE_BANNER_TEXT = ('Review sample in progress: channel checks are hidden. '
@@ -2295,7 +2304,6 @@ class _ElidedLabel(QLabel):
 #: Column index of each key in the QC table (for hiding / header tooltips).
 _QC_COL_INDEX = {k: i for i, (k, _) in enumerate(_QC_COLS)}
 
-_STATE_RD_COLOR = '#5a8fce'    # ↻ queued for re-detection
 # Note: density / pct_in_artefact / verdict are still computed and used —
 # verdict still shades rows (BackgroundRole) and drives Drop/Keep; density
 # still appears in the Epochs-tab title — they're just hidden from the table.
@@ -2315,13 +2323,13 @@ def _heat_bg(z):
     t = max(0.0, min(1.0, (z - 0.5) / (6.0 - 0.5)))
     a = 0.10 + t * 0.55
     if z > 3.5:
-        base = (248, 81, 73)
+        base = _rgb_of('heat_red')
     elif z > 2.0:
-        base = (210, 153, 34)
+        base = _rgb_of('heat_amber')
     else:
-        base = (88, 116, 160)
+        base = _rgb_of('heat_blue')
         a *= 0.5
-    bg = (11, 14, 19)  # window bg, for flat blend onto opaque cell
+    bg = _rgb_of('heat_blend_bg')  # flat blend onto an opaque cell
     return QtGui.QColor(*[int(bg[i] + (base[i] - bg[i]) * a) for i in range(3)])
 
 
@@ -2336,8 +2344,8 @@ def _hms(seconds):
 def _h_label(text):
     """Small uppercase section header used in the docks."""
     q = QLabel(text)
-    q.setStyleSheet("color:#6b7585;font-size:10px;font-weight:600;"
-                    "letter-spacing:0.05em;margin-top:6px;")
+    q.setStyleSheet(f"color:{THEME['text_caption']};font-size:10px;"
+                    "font-weight:600;letter-spacing:0.05em;margin-top:6px;")
     return q
 
 
@@ -2359,8 +2367,8 @@ TOPO_METRIC_LABEL = {'density': 'density (ev/min)',
                      'max_p2p': 'max p2p (µV)'}
 TOPO_METRIC_LABEL.update({c: v[1] for c, v in CHECK_COLUMNS.items()})
 
-# Shared "impossible physiological scale" red used by both worst lists.
-IMPOSSIBLE_AMP_COLOR = '#f85149'
+# The "impossible physiological scale" red of both worst lists is
+# THEME['outlier_text'], read at use time.
 
 
 def _amp_cell(amp):
@@ -2465,7 +2473,7 @@ class ChannelQCModel(QAbstractTableModel):
             if role == Qt.ForegroundRole:
                 return QtGui.QColor(THEME['text_3'])
             if role == Qt.BackgroundRole:
-                return QtGui.QColor(48, 34, 36)
+                return QtGui.QColor(THEME['excluded_row_bg'])
             return -1 if role == Qt.UserRole else QVariant()
         val = rec.get(key, '')
         queued = str(rec.get('channel', '')) in self._redetect
@@ -2478,7 +2486,7 @@ class ChannelQCModel(QAbstractTableModel):
         if key == 'verdict' and role == _STATUS_HTML_ROLE:
             head = (f"<span style='color:{THEME['bad']}'>× excluded</span>"
                     if dropped else 'kept')
-            return head + (f" · <span style='color:{_STATE_RD_COLOR}'>"
+            return head + (f" · <span style='color:{THEME['redetect']}'>"
                            f"↻ re-detect</span>" if queued else '')
         if role == Qt.DisplayRole:
             if key == 'verdict':
@@ -2524,15 +2532,15 @@ class ChannelQCModel(QAbstractTableModel):
                 if c is not None:
                     return c
             if dropped:
-                return QtGui.QColor(48, 34, 36)
+                return QtGui.QColor(THEME['excluded_row_bg'])
             flag = str(rec.get('flag', ''))
-            if key == 'flag' and flag in _FLAG_BG:
-                return _FLAG_BG[flag]
+            if key == 'flag' and flag in _FLAG_BG_ROLE:
+                return QtGui.QColor(THEME[_FLAG_BG_ROLE[flag]])
         if role == Qt.ForegroundRole:
             if key == 'flag':
                 return {'hard': QtGui.QColor(THEME['bad']),
                         'soft': QtGui.QColor(THEME['warn']),
-                        'dead': QtGui.QColor(155, 166, 181)}.get(
+                        'dead': QtGui.QColor(THEME['flag_dead_fg'])}.get(
                     str(val or ''), QtGui.QColor(THEME['ok']))
             if key == 'verdict' and dropped:
                 return QtGui.QColor(THEME['bad'])
@@ -2697,11 +2705,11 @@ class EventDecisionPanel(QWidget):
         lay.addWidget(self.hidden_lbl)
         self.empty_lbl = QLabel(self.EMPTY_TEXT)
         self.empty_lbl.setWordWrap(True)
-        self.empty_lbl.setStyleSheet("color:#888888;font-size:11px;")
+        self.empty_lbl.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         lay.addWidget(self.empty_lbl)
         self.note_lbl = QLabel("")
         self.note_lbl.setWordWrap(True)
-        self.note_lbl.setStyleSheet("color:#888888;font-size:11px;")
+        self.note_lbl.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         self.note_lbl.setVisible(False)
         lay.addWidget(self.note_lbl)
         self._rows_box = QWidget()
@@ -2765,7 +2773,7 @@ class EventDecisionPanel(QWidget):
         lay.addLayout(cur)
         self.current_sub = QLabel("")
         self.current_sub.setWordWrap(True)
-        self.current_sub.setStyleSheet("color:#888888;font-size:11px;")
+        self.current_sub.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         lay.addWidget(self.current_sub)
         nrow = QHBoxLayout()
         self.prev_btn = QPushButton("◀ Prev  [")
@@ -2790,7 +2798,7 @@ class EventDecisionPanel(QWidget):
         lay.addWidget(self.progress_lbl)
         self.hint_lbl = QLabel(self.HINT)
         self.hint_lbl.setWordWrap(True)
-        self.hint_lbl.setStyleSheet("color:#888888;font-size:11px;")
+        self.hint_lbl.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         lay.addWidget(self.hint_lbl)
         # end of the review sample (replaces the hint line)
         self.end_box = QWidget()
@@ -2867,7 +2875,7 @@ class EventDecisionPanel(QWidget):
         r = 0
         for row in self._rows:
             lab = QLabel(row['label'])
-            lab.setStyleSheet("color:#b8b8b8;font-size:11px;")
+            lab.setStyleSheet(f"color:{THEME['text_2']};font-size:11px;")
             rich = self._value_html(row)
             val = QLabel(rich if rich is not None else str(row['value']))
             val.setTextFormat(Qt.RichText if rich is not None
@@ -2876,8 +2884,8 @@ class EventDecisionPanel(QWidget):
             val.setWordWrap(True)
             val.setStyleSheet(
                 "font-family:'IBM Plex Mono',monospace;font-size:12px;"
-                + ("color:#888888;" if row.get('level') == 'muted'
-                   else "color:#e5e5e5;"))
+                + (f"color:{THEME['text_3']};" if row.get('level') == 'muted'
+                   else f"color:{THEME['text']};"))
             if row.get('tooltip'):
                 val.setToolTip(row['tooltip'])
                 lab.setToolTip(row['tooltip'])
@@ -2889,7 +2897,7 @@ class EventDecisionPanel(QWidget):
                 sl = QLabel(text)
                 sl.setWordWrap(True)
                 sl.setAlignment(Qt.AlignRight)
-                sl.setStyleSheet("font-size:11px;color:#888888;")
+                sl.setStyleSheet(f"font-size:11px;color:{THEME['text_3']};")
                 self._grid.addWidget(sl, r, 1)
                 subs.append(sl)
             self._row_widgets[row['key']] = (lab, val, subs)
@@ -3004,15 +3012,18 @@ class EventDecisionPanel(QWidget):
 
     #: an ARMED button (waiting for a reason, nothing written yet) has the
     #: 1 px accent border and NO fill; a CHECKED one (the saved decision) is
-    #: filled and bold (``QPushButton:checked`` in ``DARK_QSS``), so the two
+    #: filled and bold (``QPushButton:checked`` in ``app_qss()``), so the two
     #: read differently (spec R4.2)
-    ARMED_QSS = "QPushButton { border: 1px solid #5a8fce; }"
+    @staticmethod
+    def armed_qss():
+        """Style sheet of an armed decision button (active palette)."""
+        return f"QPushButton {{ border: 1px solid {THEME['accent']}; }}"
 
     def set_armed(self, decision, hint=None):
         """Show an armed Reject/Unsure (or none) and its hint: the button
         gets a dashed accent border, the reason grid a 1 px accent border."""
         for d, b in self.btn.items():
-            b.setStyleSheet(self.ARMED_QSS if d == decision else "")
+            b.setStyleSheet(self.armed_qss() if d == decision else "")
         self.grid_box.setStyleSheet(
             f"#reasonGrid{{border:1px solid {THEME['accent']};}}"
             if decision else "")
@@ -3227,7 +3238,7 @@ class ChannelDetailDock(QWidget):
         # this session) must never be conflated.
         self.mask_caption = QLabel("")
         self.mask_caption.setWordWrap(True)
-        self.mask_caption.setStyleSheet("color:#6b7585;font-size:11px;")
+        self.mask_caption.setStyleSheet(f"color:{THEME['text_caption']};font-size:11px;")
         self.mask_caption.setToolTip(
             "Time marked with these events was not searched for events and is "
             "not counted in the denominator. Read from the detection run that "
@@ -3237,7 +3248,7 @@ class ChannelDetailDock(QWidget):
         # under the density figure; hidden otherwise)
         self.density_note = QLabel("")
         self.density_note.setWordWrap(True)
-        self.density_note.setStyleSheet("color:#d29922;font-size:11px;")
+        self.density_note.setStyleSheet(f"color:{THEME['warn_note']};font-size:11px;")
         self.density_note.setVisible(False)
         lay.addWidget(self.density_note)
 
@@ -3264,7 +3275,7 @@ class ChannelDetailDock(QWidget):
         # population-check caption (not recorded / which run)
         self.checks_caption = QLabel("")
         self.checks_caption.setWordWrap(True)
-        self.checks_caption.setStyleSheet("color:#6b7585;font-size:11px;")
+        self.checks_caption.setStyleSheet(f"color:{THEME['text_caption']};font-size:11px;")
         lay.addWidget(self.checks_caption)
         self._checks_recorded = None
         self.flagged = FlaggedChannelList()
@@ -3297,7 +3308,7 @@ class ChannelDetailDock(QWidget):
         # --- strong divider: everything below is scoped to ONE channel ---
         divider = QtWidgets.QFrame()
         divider.setFrameShape(QtWidgets.QFrame.HLine)
-        divider.setStyleSheet("color:#3a4250;background:#3a4250;"
+        divider.setStyleSheet(f"color:{THEME['divider']};background:{THEME['divider']};"
                               "min-height:2px;max-height:2px;margin:8px 0;")
         lay.addWidget(divider)
 
@@ -3305,7 +3316,7 @@ class ChannelDetailDock(QWidget):
         lay.addWidget(_h_label("SELECTED CHANNEL"))
         self.title = QLabel("—")
         self.title.setStyleSheet("font:600 15px 'IBM Plex Mono',monospace;"
-                                 "color:#e7eef7;")
+                                 f"color:{THEME['text_strong']};")
         lay.addWidget(self.title)
         # facts line: name, region, events; amp and checks flags; off-band
         self.facts_line = QLabel("")
@@ -3340,7 +3351,7 @@ class ChannelDetailDock(QWidget):
                                       ('z_p95_amp', 'p95 amp'),
                                       ('z_max_p2p', 'max p2p'))):
             name = QLabel(lbl)
-            name.setStyleSheet("color:#9ba6b5;")
+            name.setStyleSheet(f"color:{THEME['text_label']};")
             val = QLabel("—")
             val.setAlignment(Qt.AlignRight)
             val.setStyleSheet("font-family:'IBM Plex Mono',monospace;")
@@ -3404,14 +3415,14 @@ class ChannelDetailDock(QWidget):
             lbl = QPushButton(f"{_hms(t0)}–{_hms(t1)}  ({dtxt})")
             lbl.setFlat(True)
             lbl.setStyleSheet(
-                "text-align:left;color:#d6dee8;"
+                f"text-align:left;color:{THEME['text_value']};"
                 "font-family:'IBM Plex Mono',monospace;font-size:11px;")
             lbl.clicked.connect(
                 lambda _=False, i=mid: self.exclusionClicked.emit(int(i)))
             x = QPushButton("×")
             x.setFixedWidth(32)
             x.setToolTip('Remove exclusion')
-            x.setStyleSheet("color:#f85149;font-weight:600;font-size:15px;"
+            x.setStyleSheet(f"color:{THEME['outlier_text']};font-weight:600;font-size:15px;"
                             "padding:0 6px;")
             x.clicked.connect(
                 lambda _=False, i=mid: self.unmarkArtefactRequested.emit(i))
@@ -3447,8 +3458,8 @@ class ChannelDetailDock(QWidget):
                      f"{'' if int(pending_marks) == 1 else 's'} you added")
         self.mask_caption.setText(text)
         self.mask_caption.setStyleSheet(
-            "color:#d29922;font-size:11px;" if assumed
-            else "color:#6b7585;font-size:11px;")
+            f"color:{THEME['warn_note']};font-size:11px;" if assumed
+            else f"color:{THEME['text_caption']};font-size:11px;")
 
     def set_density_note(self, text=''):
         """The line under the density caption (``''`` hides it)."""
@@ -3627,7 +3638,7 @@ class ChannelDetailDock(QWidget):
         txt = pg.TextItem(
             "No channel coordinates in this recording.\n"
             "Load an EEGLAB .set or montage file to enable topography.",
-            color=(120, 120, 120), anchor=(0.5, 0.5))
+            color=THEME['plot_placeholder'], anchor=(0.5, 0.5))
         self.topo.addItem(txt)
         txt.setPos(0.5, 0.5)
         self.topo.setXRange(0, 1); self.topo.setYRange(0, 1)
@@ -3645,7 +3656,8 @@ class ChannelDetailDock(QWidget):
                     val.setText(f"{z:.2f}")
                     val.setStyleSheet(
                         "font-family:'IBM Plex Mono',monospace;color:" +
-                        ("#f85149" if abs(z) > 2 else "#d6dee8"))
+                        (THEME['outlier_text'] if abs(z) > 2
+                         else THEME['text_value']))
                 except Exception:
                     val.setText("—")
         else:
@@ -3687,7 +3699,7 @@ class ChannelDetailDock(QWidget):
             it = QtWidgets.QListWidgetItem(txt)
             it.setData(Qt.UserRole, idx)
             if impossible:
-                it.setForeground(QtGui.QColor(IMPOSSIBLE_AMP_COLOR))
+                it.setForeground(QtGui.QColor(THEME['outlier_text']))
                 it.setToolTip(_artefact_tooltip(amp))
             self.worst_list.addItem(it)
 
@@ -3717,7 +3729,7 @@ class ChannelDetailDock(QWidget):
             it = QtWidgets.QListWidgetItem(
                 f"No {et} events in this subject. "
                 f"Switch event type or run detection.")
-            it.setForeground(QtGui.QColor('#6b7585'))
+            it.setForeground(QtGui.QColor(THEME['text_caption']))
             it.setFlags(Qt.NoItemFlags)
             self.global_worst_list.addItem(it)
             return
@@ -3730,7 +3742,7 @@ class ChannelDetailDock(QWidget):
             it = QtWidgets.QListWidgetItem(txt)
             it.setData(Qt.UserRole, (ch, float(r['start_time'])))
             if impossible:
-                it.setForeground(QtGui.QColor(IMPOSSIBLE_AMP_COLOR))
+                it.setForeground(QtGui.QColor(THEME['outlier_text']))
                 it.setToolTip(_artefact_tooltip(amp))
             self.global_worst_list.addItem(it)
 
@@ -3833,7 +3845,7 @@ class ChannelDetailDock(QWidget):
         # heavy artefact tail — a handful of impossible-scale channels (e.g.
         # max_p2p up to ~11000 µV) push a raw min/max scale so that the whole
         # physiological population (median ~250 µV) collapses into the bottom
-        # ~1% of the colormap and the scalp renders near-black. Percentile
+        # ~1% of the colormap and the scalp renders in its darkest colour. Percentile
         # limits keep the physiological contrast visible; the >98th-pct
         # artefact channels simply saturate at the top colour. Falls back to
         # raw min/max when the distribution is degenerate (all-equal / <2 pts).
@@ -3868,10 +3880,10 @@ class ChannelDetailDock(QWidget):
         sp = pg.ScatterPlotItem(
             x=(pts[:, 0] - pts[:, 0].min()) / max(np.ptp(pts[:, 0]), 1e-9) * 80,
             y=(pts[:, 1] - pts[:, 1].min()) / max(np.ptp(pts[:, 1]), 1e-9) * 80,
-            size=5, brush=(20, 20, 20),
+            size=5, brush=_rgb_of('topo_dot'),
             data=list(zip(chans, (float(v) for v in vals))),
             hoverable=True, hoverSize=9,
-            hoverPen=pg.mkPen('#e7eef7', width=1.5), tip=_tip)
+            hoverPen=pg.mkPen(THEME['text_strong'], width=1.5), tip=_tip)
         sp.sigClicked.connect(self._on_topo_click)
         self.topo.addItem(sp)
         if hollow:
@@ -4606,9 +4618,6 @@ DEFAULT_BAND = {'slow_wave': (0.5, 2.0), 'k_complex': (0.5, 1.5),
 FILT_YRANGE = {'spindle': 20, 'slow_wave': 80, 'k_complex': 100, 'pac': 80,
                'delta_wave': 80}
 
-# Mode-1 (Compare methods) ribbon colour palette — cycles if >4 methods.
-METHOD_COLORS = ['#5a8fce', '#e0a334', '#69b35d', '#a371f7']
-
 # ± window for cross-method agreement (seconds), per event_type.
 AGREEMENT_THRESH = {'spindle': 0.5, 'slow_wave': 1.0,
                     'k_complex': 0.3, 'pac': 1.0}
@@ -4642,7 +4651,7 @@ def _draw_hypnogram(pw, hypno, trec=None):
     for stage_key in dict.fromkeys(table.stages):
         m = stages == stage_key
         k = int(m.sum())
-        col = STAGE_COLOR.get(stage_key, '#888888')
+        col = STAGE_COLOR.get(stage_key, THEME['text_3'])
         y = HYPNO_RANK.get(stage_key, 2)
         xs = np.column_stack([table.starts[m], table.ends[m],
                               np.full(k, np.nan)]).ravel()
@@ -4822,12 +4831,6 @@ def _compute_epoch_outliers(df_slice, hypno=None, epoch_len=DEFAULT_EPOCH_S,
     return g[cols]
 
 
-#: Band / ticker colour of a reviewed event, by decision. Reject is magenta,
-#: not red, so it never reads as the outlier flag.
-DECISION_COLOR = {'accept': '#69b35d', 'reject': '#c45bb0',
-                  'unsure': '#e0a334'}
-
-
 def _counted_rows(df_slice):
     """Rows that count (``so_overlap`` not 1); unchanged without the
     column (only DeltaZC rows carry the flag)."""
@@ -4938,7 +4941,7 @@ class _Collapsible(QWidget):
         self.head = QPushButton()
         self.head.setFlat(True)
         self.head.setFocusPolicy(Qt.NoFocus)
-        self.head.setStyleSheet("text-align:left;color:#888888;font-size:10px;"
+        self.head.setStyleSheet(f"text-align:left;color:{THEME['text_3']};font-size:10px;"
                                 "font-weight:600;letter-spacing:0.05em;")
         self.head.clicked.connect(lambda: self.set_open(not self._open))
         lay.addWidget(self.head)
@@ -5043,7 +5046,7 @@ class NeighboursGroup(_Collapsible):
         super().__init__('NEIGHBOURS', 'review/neighbours_open', panel)
         self.panel = panel
         self.header = QLabel("")
-        self.header.setStyleSheet("color:#888888;font-size:11px;")
+        self.header.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         self.body_lay.addWidget(self.header)
         self.filter_chk = QCheckBox("Band-filter (run band)")
         self.filter_chk.setFocusPolicy(Qt.NoFocus)
@@ -5064,7 +5067,7 @@ class NeighboursGroup(_Collapsible):
         self.half_range = None              # applied shared half-range, µV
         self.empty = QLabel("Select an event to see it on neighbouring "
                             "channels.")
-        self.empty.setStyleSheet("color:#888888;font-size:11px;")
+        self.empty.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         self.body_lay.addWidget(self.empty)
         self.n_reads = 0
         self._args = None
@@ -5160,7 +5163,7 @@ class PhysioStrip(_Collapsible):
         self.panel = panel
         self.rows = []          # (kind, channel, PlotWidget)
         self.legend = QLabel("")
-        self.legend.setStyleSheet("color:#888888;font-size:11px;")
+        self.legend.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         self.body_lay.addWidget(self.legend)
         self.n_reads = 0
         self._window = None
@@ -5222,7 +5225,8 @@ class PhysioStrip(_Collapsible):
         if span is None:
             return
         c = QtGui.QColor(THEME['accent'])
-        pen = pg.mkPen(c.red(), c.green(), c.blue(), 160, width=1)
+        pen = pg.mkPen(c.red(), c.green(), c.blue(),
+                       ALPHA['physio_selection'], width=1)
         for _k, _c, w in self.rows:
             for x in span:
                 ln = pg.InfiniteLine(pos=float(x), angle=90, movable=False,
@@ -5279,14 +5283,17 @@ class PhysioStrip(_Collapsible):
             w.setYRange(centre - half, centre + half, padding=0)
             scale = _er.physio_scale_label(half, self._unit(ch))
             self.row_scales[ch] = (centre, half, scale)
-            # dark backing so the trace never runs through the text
+            # backing in the plot colour so the trace never runs through
+            # the text
             t = pg.TextItem(title, anchor=(0, 0), color=THEME['text_2'],
-                            fill=pg.mkBrush(10, 10, 10, 200))
+                            fill=pg.mkBrush(*_rgba_of('plot_label_bg',
+                                                   'plot_label_bg')))
             t.setPos(t0, centre + half)
             t.setZValue(20)
             w.addItem(t, ignoreBounds=True)
             r = pg.TextItem(scale, anchor=(1, 0), color=THEME['text_2'],
-                            fill=pg.mkBrush(10, 10, 10, 200))
+                            fill=pg.mkBrush(*_rgba_of('plot_label_bg',
+                                                   'plot_label_bg')))
             r.setPos(t1, centre + half)
             r.setZValue(20)
             w.addItem(r, ignoreBounds=True)
@@ -5422,22 +5429,22 @@ class EpochsPanel(QWidget):
         self.chan_combo.currentTextChanged.connect(self._on_chan_combo)
         top.addWidget(self.chan_combo)
         self.title = QLabel("Drill into a channel from the Channels tab")
-        self.title.setStyleSheet("color:#9ba6b5;")
+        self.title.setStyleSheet(f"color:{THEME['text_label']};")
         top.addWidget(self.title)
         # removable check-filter chip (Channels-tab dock link)
         self.chip = QWidget()
         self.chip.setStyleSheet(
-            "background:#2c4666;border:1px solid #5a8fce;border-radius:9px;")
+            f"background:{THEME['accent_soft']};border:1px solid {THEME['accent']};border-radius:9px;")
         ch_l = QHBoxLayout(self.chip)
         ch_l.setContentsMargins(8, 1, 3, 1)
         self.chip_lbl = QLabel("")
-        self.chip_lbl.setStyleSheet("border:0;color:#e5e5e5;font-size:11px;")
+        self.chip_lbl.setStyleSheet(f"border:0;color:{THEME['text']};font-size:11px;")
         ch_l.addWidget(self.chip_lbl)
         self.chip_x = QPushButton("✕")
         self.chip_x.setFlat(True)
         self.chip_x.setMaximumWidth(18)
         self.chip_x.setFocusPolicy(Qt.NoFocus)
-        self.chip_x.setStyleSheet("border:0;color:#e5e5e5;")
+        self.chip_x.setStyleSheet(f"border:0;color:{THEME['text']};")
         self.chip_x.clicked.connect(lambda: self.clear_check_filter())
         ch_l.addWidget(self.chip_x)
         self.chip.setVisible(False)
@@ -5471,7 +5478,8 @@ class EpochsPanel(QWidget):
         self.hypno.hideButtons()
         self.hypno.hideAxis('left')
         self._hypno_marker = pg.LinearRegionItem(
-            brush=(88, 166, 255, 70), movable=False)
+            brush=_rgba_of('current_epoch', 'current_epoch'),
+            pen=pg.mkPen(THEME['region_edge']), movable=False)
         self._hypno_marker.setZValue(10)
         self.hypno.setVisible(False)
         self.hypno.setMaximumHeight(0)
@@ -5491,15 +5499,16 @@ class EpochsPanel(QWidget):
         self.plot.setYRange(0, 1.15, padding=0)
         # persistent overlays on the strip
         self._ov_marker = pg.LinearRegionItem(
-            brush=(88, 166, 255, 70), movable=False)
+            brush=_rgba_of('current_epoch', 'current_epoch'),
+            pen=pg.mkPen(THEME['region_edge']), movable=False)
         self._ov_marker.setZValue(10)
         self._ep_cursor = pg.InfiniteLine(
-            angle=90, movable=False, pen=pg.mkPen('w', width=1.4))
+            angle=90, movable=False, pen=pg.mkPen(THEME['cursor'], width=1.4))
         self._ep_cursor.setZValue(20)
         self.plot.scene().sigMouseClicked.connect(self._on_overview_click)
         # strip header exposing the active outlier rule + threshold
         self.strip_hdr = QLabel("Outlier rule: —")
-        self.strip_hdr.setStyleSheet("color:#9ba6b5;font-size:11px;")
+        self.strip_hdr.setStyleSheet(f"color:{THEME['text_label']};font-size:11px;")
         lc.addWidget(self.strip_hdr)
         lc.addWidget(self.plot)
         self.strip_legend = QLabel(_er.STRIP_LEGEND)
@@ -5518,7 +5527,7 @@ class EpochsPanel(QWidget):
         self.epoch_lbl = QLabel("Epoch —")
         self.epoch_lbl.setAlignment(Qt.AlignCenter)
         self.epoch_lbl.setStyleSheet(
-            "font-family:'IBM Plex Mono',monospace;color:#d6dee8;")
+            f"font-family:'IBM Plex Mono',monospace;color:{THEME['text_value']};")
         self.next_out_btn = QPushButton("Next outlier ▶▶")
         self.next_out_btn.clicked.connect(self._next_outlier)
         self.next_btn = QPushButton("Next ▶")
@@ -5638,7 +5647,8 @@ class EpochsPanel(QWidget):
         # on the raw trace; its edges can then be dragged. Mirrored on the
         # filtered trace. Hidden while there is no brush.
         acc = QtGui.QColor(THEME['accent'])
-        brush_fill = pg.mkBrush(acc.red(), acc.green(), acc.blue(), 50)
+        brush_fill = pg.mkBrush(acc.red(), acc.green(), acc.blue(),
+                                ALPHA['brush_fill'])
         brush_pen = pg.mkPen(THEME['accent'], width=1)
         self.region = pg.LinearRegionItem(brush=brush_fill, pen=brush_pen)
         self.region.setZValue(10)
@@ -5660,10 +5670,10 @@ class EpochsPanel(QWidget):
         self.trace_note = QLabel(
             "drag the blue brush on the trace to choose a time range to "
             "exclude · load an EEG file to enable the signal trace")
-        self.trace_note.setStyleSheet("color:#6b7585;font-size:11px;")
+        self.trace_note.setStyleSheet(f"color:{THEME['text_caption']};font-size:11px;")
         # header for the filtered trace: passband + its source
         self.filt_hdr = QLabel("filtered —")
-        self.filt_hdr.setStyleSheet("color:#9ba6b5;font-size:11px;")
+        self.filt_hdr.setStyleSheet(f"color:{THEME['text_label']};font-size:11px;")
         lc.addWidget(self.raw_plot, 2)
         # trace header: the filtered band, and Full range (off by default,
         # not saved, reset when the epoch changes)
@@ -5703,7 +5713,7 @@ class EpochsPanel(QWidget):
         # --- trace action row: hint · Clear range · primary (R5.2) -----
         bar = QHBoxLayout()
         self.sel_lbl = QLabel(EXCLUDE_TIME_HINT)
-        self.sel_lbl.setStyleSheet("color:#6b7585;font-size:11px;")
+        self.sel_lbl.setStyleSheet(f"color:{THEME['text_caption']};font-size:11px;")
         bar.addWidget(self.sel_lbl)
         bar.addStretch()
         self.clear_range_btn = QPushButton("Clear range")
@@ -5721,7 +5731,7 @@ class EpochsPanel(QWidget):
         # channel-level actions (preserved)
         crow = QHBoxLayout()
         clbl = QLabel("Channel-level:")
-        clbl.setStyleSheet("color:#6b7585;")
+        clbl.setStyleSheet(f"color:{THEME['text_caption']};")
         crow.addWidget(clbl)
         # the same Exclude channel toggle as the Channels tab's bottom bar
         self.exclude_btn = QPushButton("Exclude channel")
@@ -5821,10 +5831,10 @@ class EpochsPanel(QWidget):
         warn = pg.mkPen(THEME['warn'], width=2)
         for key, plot, x, floor, pen in (
                 ('raw', self.raw_plot, raw, _er.RAW_FLOOR,
-                 pg.mkPen((155, 166, 181), width=1)),
+                 pg.mkPen(THEME['trace_raw'], width=1)),
                 ('filt', self.filt_plot, filt, _er.FILTERED_FLOOR,
-                 pg.mkPen(QtGui.QColor(EVT_COLOR.get(self._event_type,
-                                                     '#5fd3a4')), width=1))):
+                 pg.mkPen(QtGui.QColor(EVT_COLOR.get(
+                     self._event_type, EVT_COLOR['slow_wave'])), width=1))):
             centre, half, largest = _er.trace_range(x, floor)
             if full:
                 half = _er.round_up_125(max(largest, half))
@@ -6073,7 +6083,7 @@ class EpochsPanel(QWidget):
                       dtype=float)
         xs = np.column_stack([tb.starts, tb.ends]).ravel()
         self.hypno.plot(xs, np.repeat(ys, 2),
-                        pen=pg.mkPen((120, 160, 200), width=2),
+                        pen=pg.mkPen(THEME['hypno_line'], width=2),
                         connect='pairs')
         self.hypno.setXLink(self.plot)
 
@@ -6151,11 +6161,12 @@ class EpochsPanel(QWidget):
                 self.shown_ticks.setZValue(12)
                 self.plot.addItem(self.shown_ticks)
         # marked-artefact bands (dashed purple, transparent fill)
-        edge = pg.mkPen('#a371f7', width=1, style=Qt.DashLine)
+        edge = pg.mkPen(THEME['excluded'], width=1, style=Qt.DashLine)
         for m in self._marked:
             self.plot.addItem(pg.LinearRegionItem(
                 values=[float(m['start_time']), float(m['end_time'])],
-                brush=(167, 113, 247, 60), pen=edge, movable=False))
+                brush=_rgba_of('excluded_strip', 'excluded_strip'), pen=edge,
+                movable=False))
 
     def _draw_window_overlays(self):
         """Excluded time in the current window (R5.2): purple diagonal
@@ -6168,7 +6179,7 @@ class EpochsPanel(QWidget):
                 p.removeItem(it)
         self._excl_items = {}
         t0, t1 = self.span(self._epoch)
-        c = QtGui.QColor(EXCLUDED_PURPLE)
+        c = QtGui.QColor(THEME['excluded'])
         for m in self._marked:
             a, b = float(m['start_time']), float(m['end_time'])
             if b <= t0 or a >= t1:
@@ -6178,10 +6189,11 @@ class EpochsPanel(QWidget):
             items = []
             for p in (self.raw_plot, self.filt_plot):
                 fill = QtGui.QBrush(QtGui.QColor(c.red(), c.green(),
-                                                 c.blue(), 90),
+                                                 c.blue(),
+                                                 ALPHA['excluded_hatch']),
                                     Qt.BDiagPattern)
-                pen = (pg.mkPen(EXCLUDED_PURPLE, width=2) if sel else
-                       pg.mkPen(EXCLUDED_PURPLE, width=1,
+                pen = (pg.mkPen(THEME['excluded'], width=2) if sel else
+                       pg.mkPen(THEME['excluded'], width=1,
                                 style=Qt.DashLine))
                 it = pg.LinearRegionItem(values=[max(a, t0), min(b, t1)],
                                          brush=fill, pen=pen, movable=False)
@@ -6189,7 +6201,7 @@ class EpochsPanel(QWidget):
                 it.exclusion_id = mid
                 p.addItem(it, ignoreBounds=True)
                 items.append((p, it))
-            lab = pg.TextItem('excluded', color=EXCLUDED_PURPLE, anchor=(0, 0))
+            lab = pg.TextItem('excluded', color=THEME['excluded'], anchor=(0, 0))
             f = lab.textItem.font()
             f.setPixelSize(10)
             lab.setFont(f)
@@ -6369,26 +6381,26 @@ class EpochsPanel(QWidget):
         c3, bad, ok, warn = (QtGui.QColor(THEME[k]) for k in
                              ('text_3', 'bad', 'ok', 'warn'))
 
-        def rgb(c):
+        def chan3(c):
             return (c.red(), c.green(), c.blue())
         glyph, gcol = None, None
         if dec == 'accept':
-            fill, a = rgb(ok), 40
-            pen, z = pg.mkPen(*rgb(ok), width=1), 4
+            fill, a = chan3(ok), ALPHA['band_accept']
+            pen, z = pg.mkPen(*chan3(ok), width=1), 4
             glyph, gcol = '✓', THEME['ok']
         elif dec == 'reject':
-            fill, a = rgb(c3), 20
-            pen, z = pg.mkPen(*rgb(bad), width=1, style=Qt.DashLine), 4
+            fill, a = chan3(c3), ALPHA['band_reject']
+            pen, z = pg.mkPen(*chan3(bad), width=1, style=Qt.DashLine), 4
             glyph, gcol = '✗', THEME['bad']
         elif dec == 'unsure':
-            fill, a = rgb(warn), 40
-            pen, z = pg.mkPen(*rgb(warn), width=1, style=Qt.DotLine), 4
+            fill, a = chan3(warn), ALPHA['band_unsure']
+            pen, z = pg.mkPen(*chan3(warn), width=1, style=Qt.DotLine), 4
             glyph, gcol = '?', THEME['warn']
         elif is_out:
-            fill, a = rgb(bad), 46
-            pen, z = pg.mkPen(*rgb(bad), 140), 4
+            fill, a = chan3(bad), ALPHA['band_outlier']
+            pen, z = pg.mkPen(*chan3(bad), ALPHA['band_outlier_edge']), 4
         else:
-            fill, a = rgb(c3), 30
+            fill, a = chan3(c3), ALPHA['band_unreviewed']
             pen, z = pg.mkPen(None), 3
         if so:
             # inside a slow oscillation, not counted: dashed outline and a
@@ -7206,63 +7218,32 @@ class EpochsPanel(QWidget):
 # Shared theme / colour constants + global filter dock
 # ============================================================================
 
-EVT_COLOR = {
-    'slow_wave': '#5fd3a4', 'spindle': '#f0b056',
-    'k_complex': '#d680e0', 'pac': '#a78bfa',
-    # delta waves (DeltaZC): checked with the dataviz palette validator
-    # against the swatches above and STAGE_COLOR. Against #5fd3a4, the
-    # closest colour, it scores normal-vision deltaE 12.5 and protan/deutan
-    # 9.2; no candidate clears the 15 floor in a palette this crowded, so the
-    # row always carries its text label.
-    'delta_wave': '#9ad0ec',
-}
-STAGE_COLOR = {
-    'Wake': '#5d6776', 'W': '#5d6776',
-    'N1': '#58a6ff', 'NREM1': '#58a6ff', 'Stage1': '#58a6ff',
-    'N2': '#5fd3a4', 'NREM2': '#5fd3a4', 'Stage2': '#5fd3a4',
-    'N3': '#3fb950', 'NREM3': '#3fb950', 'Stage3': '#3fb950',
-    'REM': '#d680e0',
-}
+# THEME, EVT_COLOR, STAGE_COLOR and ALPHA are review_theme's live dicts
+# (imported at the top): the active palette, light or dark, chosen once at
+# start-up by apply_theme_from_settings(). Plot interiors follow the theme
+# (THEME['plot_bg']).
 
-# Best-effort dark theme (structure+behaviour fidelity; not pixel-exact).
-# ---------------------------------------------------------------------------
-# THEME — single source of truth for chrome + plot colors. Chrome is neutral
-# mid-grey (PyQt5 Fusion-ish); plot interiors are pure black so EEG traces and
-# red outlier overlays read cleanly. Data colors stay unchanged.
-# ---------------------------------------------------------------------------
-THEME = {
-    # chrome
-    'bg_window':     '#3a3a3a',
-    'bg_titlebar':   '#2d2d2d',
-    'bg_menubar':    '#353535',
-    'bg_toolbar':    '#3a3a3a',
-    'bg_panel':      '#424242',   # left + right docks
-    'bg_sub':        '#4a4a4a',   # sub-panels, chips
-    'bg_row':        '#404040',
-    'bg_row_alt':    '#454545',
-    'bg_row_hover':  '#525252',
-    'bg_row_sel':    '#2f4d77',
-    'border':        '#1f1f1f',
-    'border_strong': '#5a5a5a',
-    'text':          '#e5e5e5',
-    'text_2':        '#b8b8b8',
-    'text_3':        '#888888',
-    'accent':        '#5a8fce',
-    'accent_soft':   '#2c4666',
-    # data
-    'ok':            '#69b35d',
-    'warn':          '#e0a334',
-    'bad':           '#e0533f',
-    'dead':          '#888888',
-    # plot interiors — kept black regardless of chrome theme
-    'plot_bg':       '#0a0a0a',
-    'plot_axis':     '#888888',
-    'plot_grid':     '#1f1f1f',
-}
+
+def apply_theme_from_settings():
+    """Make the saved theme (``review/theme``: ``light`` or ``dark``) the
+    active palette and set pyqtgraph's foreground and background once.
+
+    A missing key or any other value means light; the stored value is never
+    rewritten here. Call it before the style sheet and any widget are built
+    (``main()`` does). Returns the theme's name.
+    """
+    raw = _review_settings().value(_er.THEME_SETTING_KEY, None)
+    name = raw if isinstance(raw, str) and raw in review_theme.PALETTES \
+        else _er.THEME_DEFAULT
+    review_theme.use(name)
+    pg.setConfigOptions(foreground=THEME['plot_title'],
+                        background=THEME['plot_bg'])
+    return name
 
 
 def _theme_plot(pw):
-    """Apply plot-interior theme (pure black bg + grey axes) to a PlotWidget.
+    """Apply the plot-interior theme (``plot_bg`` background, ``plot_axis``
+    axes) to a PlotWidget.
     PyQtGraph ignores QSS for its plot scene — this must be called per-widget,
     AFTER the PlotWidget is constructed."""
     pw.setBackground(THEME['plot_bg'])
@@ -7272,8 +7253,7 @@ def _theme_plot(pw):
         ax.setTextPen(THEME['plot_axis'])
 
 
-# QApplication stylesheet — applied at app boot (see app.setStyleSheet near
-# main()). Symbol kept as DARK_QSS so the apply site doesn't move.
+# QApplication stylesheet: app_qss(), applied at app boot in main().
 
 
 def qss_url(path):
@@ -7297,9 +7277,10 @@ def checkbox_mark_qss(folder=None):
     import shutil
     import tempfile
     default = folder is None        # only the default call is cached
-    cached = getattr(checkbox_mark_qss, '_qss', None)
-    if cached is not None and default:
-        return cached
+    theme = review_theme.active()   # one cached pair of images per theme
+    cache = checkbox_mark_qss.__dict__.setdefault('_qss', {})
+    if default and theme in cache:
+        return cache[theme]
     qss = ''
     try:
         if folder is None:
@@ -7314,7 +7295,7 @@ def checkbox_mark_qss(folder=None):
             font.setPixelSize(22)
             font.setBold(True)
             p.setFont(font)
-            p.setPen(QtGui.QColor(THEME['text']))
+            p.setPen(QtGui.QColor(THEME['check_mark']))
             p.drawText(pm.rect(), int(Qt.AlignCenter), mark)
             p.end()
             path = os.path.join(folder, name + '.png')
@@ -7328,10 +7309,12 @@ def checkbox_mark_qss(folder=None):
     except Exception:
         qss = ''
     if default:
-        checkbox_mark_qss._qss = qss
+        cache[theme] = qss
     return qss
 
-DARK_QSS = f"""
+def app_qss():
+    """The application style sheet, from the active palette."""
+    return f"""
 QWidget {{
     background: {THEME['bg_window']};
     color: {THEME['text']};
@@ -7343,7 +7326,7 @@ QMenuBar {{
     background: {THEME['bg_menubar']};
     border-bottom: 1px solid {THEME['border']};
 }}
-QMenuBar::item:selected {{ background: #4a4a4a; }}
+QMenuBar::item:selected {{ background: {THEME['bg_menu_hover']}; }}
 QStatusBar {{
     background: {THEME['bg_titlebar']};
     border-top: 1px solid {THEME['border']};
@@ -7395,7 +7378,7 @@ QHeaderView::section {{
 }}
 QPushButton {{
     background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
-                stop:0 #545454, stop:1 #3e3e3e);
+                stop:0 {THEME['button_top']}, stop:1 {THEME['button_bottom']});
     color: {THEME['text']};
     border: 1px solid {THEME['border_strong']};
     border-radius: 3px;
@@ -7403,17 +7386,17 @@ QPushButton {{
 }}
 QPushButton:hover {{
     background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
-                stop:0 #5e5e5e, stop:1 #484848);
+                stop:0 {THEME['button_hover_top']}, stop:1 {THEME['button_hover_bottom']});
 }}
 QPushButton:disabled {{ color: {THEME['text_3']}; }}
 QPushButton#primary {{
     background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
-                stop:0 #3d6fa8, stop:1 #2a5489);
-    color: white;
-    border-color: #4477b3;
+                stop:0 {THEME['primary_top']}, stop:1 {THEME['primary_bottom']});
+    color: {THEME['primary_text']};
+    border-color: {THEME['primary_border']};
 }}
 QPushButton#danger {{
-    color: #f0a59a;
+    color: {THEME['danger_text']};
     border-color: {THEME['bad']};
 }}
 QPushButton#danger:disabled {{
@@ -7429,14 +7412,14 @@ QPushButton:checked, QToolButton:checked {{
     color: {THEME['text']};
     font-weight: 600;
 }}
-QPushButton:checked:hover, QToolButton:checked:hover {{ background: #36557d; }}
+QPushButton:checked:hover, QToolButton:checked:hover {{ background: {THEME['checked_hover']}; }}
 QPushButton:checked:disabled, QToolButton:checked:disabled {{
     border: 1px solid {THEME['text_3']};
     color: {THEME['text_2']};
     font-weight: 600;
 }}
 QComboBox, QLineEdit, QSpinBox {{
-    background: #2a2a2a;
+    background: {THEME['bg_input']};
     color: {THEME['text']};
     border: 1px solid {THEME['border_strong']};
     border-radius: 2px;
@@ -7451,7 +7434,7 @@ QComboBox QAbstractItemView {{
 QCheckBox {{ color: {THEME['text']}; spacing: 6px; }}
 QCheckBox::indicator {{
     width: 13px; height: 13px;
-    background: #2a2a2a;
+    background: {THEME['bg_input']};
     border: 1px solid {THEME['border_strong']};
     border-radius: 2px;
 }}
@@ -7464,7 +7447,7 @@ QScrollBar:vertical {{
     width: 10px;
 }}
 QScrollBar::handle:vertical {{
-    background: #5a5a5a;
+    background: {THEME['scroll_handle']};
     min-height: 24px;
     border-radius: 3px;
 }}
@@ -7515,7 +7498,7 @@ class FilterDock(QDockWidget):
 
         def _h(text):
             q = QLabel(text)
-            q.setStyleSheet("color:#6b7585;font-size:10px;"
+            q.setStyleSheet(f"color:{THEME['text_caption']};font-size:10px;"
                             "font-weight:600;letter-spacing:0.05em;")
             return q
 
@@ -7534,7 +7517,7 @@ class FilterDock(QDockWidget):
             row.addWidget(_swatch(EVT_COLOR[key]))
             row.addWidget(cb, 1)
             cnt = QLabel("—")
-            cnt.setStyleSheet("color:#6b7585;font-family:monospace;")
+            cnt.setStyleSheet(f"color:{THEME['text_caption']};font-family:monospace;")
             row.addWidget(cnt)
             lay.addLayout(row)
             self.evt_checks[key] = cb
@@ -7560,7 +7543,7 @@ class FilterDock(QDockWidget):
 
         note = QLabel("Filters apply globally to both tabs.")
         note.setWordWrap(True)
-        note.setStyleSheet("color:#6b7585;font-size:10px;")
+        note.setStyleSheet(f"color:{THEME['text_caption']};font-size:10px;")
         lay.addWidget(note)
 
         # --- channels ---------------------------------------------------
@@ -8032,10 +8015,11 @@ class EventReviewGUI(QMainWindow):
         return "—"
 
     def _set_led(self, pill, ok):
-        color = '#3fb950' if ok else '#6b7585'
+        color = THEME['led_on'] if ok else THEME['led_off']
         pill.setStyleSheet(
-            f"QLabel{{padding:2px 8px;border:1px solid #262d39;"
-            f"border-radius:3px;background:#131821;color:#d6dee8;}}")
+            f"QLabel{{padding:2px 8px;border:1px solid "
+            f"{THEME['status_divider']};border-radius:3px;"
+            f"background:{THEME['pill_bg']};color:{THEME['text_value']};}}")
         pill.setText(pill.property('label') +
                      ('  ●' if ok else '  ○'))
         pill._dot = color
@@ -8130,6 +8114,25 @@ class EventReviewGUI(QMainWindow):
         a.triggered.connect(
             lambda v: self.detail_dock.setVisible(v))
         m_view.addAction(a)
+        # Theme (4.8.0 spec 13): saved under review/theme only when picked,
+        # applied the next time the review GUI opens
+        m_view.addSeparator()
+        self._drawn_theme = review_theme.active()
+        saved = _review_settings().value(_er.THEME_SETTING_KEY, None)
+        ticked = saved if isinstance(saved, str) and \
+            saved in review_theme.PALETTES else _er.THEME_DEFAULT
+        self.theme_group = QtWidgets.QActionGroup(self)
+        self.theme_group.setExclusive(True)
+        self.theme_actions = {}
+        for name, text in (('light', _er.THEME_LIGHT_ACTION),
+                           ('dark', _er.THEME_DARK_ACTION)):
+            a = QAction(text, self, checkable=True, checked=name == ticked)
+            a.setStatusTip(_er.THEME_ACTION_TIP)
+            a.triggered.connect(
+                lambda _v=False, n=name: self._on_theme_picked(n))
+            self.theme_group.addAction(a)
+            m_view.addAction(a)
+            self.theme_actions[name] = a
 
         m_an = mb.addMenu('&Analysis')
         a = QAction('Refresh QC dashboard', self)
@@ -8183,11 +8186,11 @@ class EventReviewGUI(QMainWindow):
         tb.addSeparator()
 
         self.lbl_duration = QLabel("rec —  ·  TST —")
-        self.lbl_duration.setStyleSheet("color:#9ba6b5;")
+        self.lbl_duration.setStyleSheet(f"color:{THEME['text_label']};")
         tb.addWidget(self.lbl_duration)
         tb.addSeparator()
         self.lbl_detector = QLabel("detector: —")
-        self.lbl_detector.setStyleSheet("color:#9ba6b5;")
+        self.lbl_detector.setStyleSheet(f"color:{THEME['text_label']};")
         tb.addWidget(self.lbl_detector)
 
         spacer = QWidget()
@@ -10362,6 +10365,15 @@ class EventReviewGUI(QMainWindow):
         self.__dict__['_sample_active_state'] = bool(value)
         self._update_review_menu()
 
+    def _on_theme_picked(self, name):
+        """View ▸ Light / Dark theme: save the choice for the next open and
+        say so; nothing in this window changes."""
+        _review_settings().setValue(_er.THEME_SETTING_KEY, name)
+        self.theme_actions[name].setChecked(True)
+        msg = (_er.THEME_IN_USE_STATUS if name == self._drawn_theme
+               else _er.THEME_NEXT_OPEN_STATUS)
+        self.status_bar.showMessage(msg.format(name=name))
+
     def _update_review_menu(self):
         if getattr(self, 'act_precision_report', None) is None:
             return                       # menus not built yet
@@ -11456,7 +11468,7 @@ class EventReviewGUI(QMainWindow):
 
         def _seg(text, on_bar=True):
             q = QLabel(text)
-            q.setStyleSheet("padding:0 8px;border-left:1px solid #262d39;")
+            q.setStyleSheet(f"padding:0 8px;border-left:1px solid {THEME['status_divider']};")
             if on_bar:
                 self.status_bar.addPermanentWidget(q)
             return q
@@ -12511,7 +12523,8 @@ def main():
         QtCore.QCoreApplication.setOrganizationName("turtlewave")
     if not QtCore.QCoreApplication.applicationName():
         QtCore.QCoreApplication.setApplicationName("eeg_review_gui")
-    app.setStyleSheet(DARK_QSS + checkbox_mark_qss())
+    apply_theme_from_settings()
+    app.setStyleSheet(app_qss() + checkbox_mark_qss())
 
     window = EventReviewGUI()
     window.show()

@@ -222,6 +222,11 @@ jobs:
         run: |
           python tests/test_gui_4_8_0.py
 
+      - name: Run review GUI theme tests (offscreen)
+        if: ${{ !cancelled() }}
+        run: |
+          python tests/test_review_theme.py
+
       - name: Run cycle detection unit tests
         if: ${{ !cancelled() }}
         run: |

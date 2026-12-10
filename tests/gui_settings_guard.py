@@ -14,6 +14,10 @@ the real ones and glyph images are blank. ``QT_QPA_FONTDIR`` points it at
 ``%WINDIR%\\Fonts`` (82 families on windows-latest); it must be set before
 the ``QApplication`` exists, and an explicit value is kept. The native
 ``windows`` platform is unaffected.
+
+``TW_REVIEW_THEME=dark`` (or ``light``) in the environment stores that value
+as ``review/theme`` in the temporary settings, so a test that calls
+``eeg_review_gui.apply_theme_from_settings()`` runs in that theme.
 """
 import os
 import sys
@@ -46,6 +50,13 @@ def isolate():
     QtCore.QSettings.setDefaultFormat(QtCore.QSettings.IniFormat)
     for scope in (QtCore.QSettings.UserScope, QtCore.QSettings.SystemScope):
         QtCore.QSettings.setPath(QtCore.QSettings.IniFormat, scope, tmp)
+    theme = os.environ.get('TW_REVIEW_THEME')
+    if theme:
+        st = QtCore.QSettings(QtCore.QSettings.IniFormat,
+                              QtCore.QSettings.UserScope, 'turtlewave',
+                              'eeg_review_gui')
+        st.setValue('review/theme', theme)
+        st.sync()
     _before = _stamp()
     return tmp
 

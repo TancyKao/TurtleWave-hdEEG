@@ -77,6 +77,9 @@ from turtlewave_hdEEG.utils import event_kind, deltazc_token  # noqa: E402
 import review_population_fixture as fx                        # noqa: E402
 
 app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+# the saved theme (TW_REVIEW_THEME=dark runs these checks in dark)
+THEME_NAME = rg.apply_theme_from_settings()
+print(f"  review theme: {THEME_NAME}", file=sys.__stdout__, flush=True)
 TMP = tempfile.mkdtemp(prefix='tw_delta_gui_')
 
 say("=" * 78)

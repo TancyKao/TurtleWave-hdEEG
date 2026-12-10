@@ -76,7 +76,7 @@ Two tabs, plus two docks:
 | File | Open EEG File…, Open Database…, Open Annotation File…, separator, Export re-run package…, separator, Exit |
 | Edit | Flag selected channel for re-detect (`F`) |
 | Review | Reviewer name…, Show other reviewers (checkable, off at every launch), the review-sample entries (Draw review sample…, Resume review sample, Exit review sample), Precision report… and Precision rule… |
-| View | Outlier threshold…, toggle Filters dock / Topography & detail dock |
+| View | Outlier threshold…, toggle Filters dock / Topography & detail dock, and the theme pair **Light theme** / **Dark theme** (see [Theme](#theme)) |
 | Analysis | Refresh QC dashboard |
 | Export | Export QC report…, Export Re-run Package…, Export Figure… |
 | Help | Keyboard shortcuts…, What the event figures mean, Design notes, About |
@@ -375,7 +375,7 @@ See [Decide whether an event is genuine](../how-to/decide-if-an-event-is-genuine
   here, not artefacts from the scoring file.
 - **Show events** is a row above the raw trace; see below.
 - The strip legend reads `grey bars = events per epoch · red = amplitude outliers
-  · purple = excluded time · white line = current epoch`, with ` · blue ticks = sample events` in sample mode and ` · grey ticks below = epochs with shown events` while Show events filters.
+  · purple = excluded time · blue band = current epoch`, with ` · blue ticks = sample events` added in sample mode and ` · marks along the bottom = epochs with shown events` added while Show events filters. In sample mode the outlier entry is left out: `grey bars = events per epoch · purple = excluded time · blue band = current epoch`.
 
 ## Decision Controls
 
@@ -509,6 +509,28 @@ Selecting an event: click its band on the raw trace, the filtered trace or the
 ticker. A click selects the event containing the time, or the one whose nearest
 edge is within 0.3 s.
 
+## Theme
+
+The **View** menu holds two items, **Light theme** and **Dark theme**, an exclusive pair: exactly one is ticked. The light theme is the default, so a reader who has never chosen opens the review GUI in light, with no notice. The dark theme looks as the review GUI did before 4.8.0.
+
+The choice is saved in the application settings (key `review/theme`) and applies the next time the review GUI is opened; the window that is open does not change. After you pick a theme the status bar says which of two things holds. If you picked the theme the window is not drawn in:
+
+```text
+The {name} theme applies the next time you open the review GUI.
+```
+
+If you picked the theme the window is already drawn in:
+
+```text
+The {name} theme is in use.
+```
+
+`{name}` is `light` or `dark`, so the messages read, for example, `The dark theme applies the next time you open the review GUI.` and `The light theme is in use.` While the pointer is on either item, the status bar shows `Colours of the review GUI. A change applies the next time you open it.`
+
+**Export ▸ Export Figure…** writes what is on screen, so a figure follows the theme in use: on a white background in the light theme (the default) and on a dark one in the dark theme.
+
+Screenshots in this documentation were taken in the dark theme, before the light default. The meaning of colours is the same in both themes; shades differ.
+
 ## Status Bar
 
 Left to right: `Reviewer: TK` (or `not set`); the position (`PPOz · epoch 3 / 40`
@@ -519,8 +541,12 @@ a message when the library has no review store); and the re-detect queue count.
 Decision confirmations appear as temporary messages.
 
 Under the epoch strip a legend reads `grey bars = events per epoch · red =
-amplitude outliers · purple dashes = excluded time · white line = current
-epoch`, with ` · blue ticks = sample events` in sample mode.
+amplitude outliers · purple = excluded time · blue band = current epoch`. In
+sample mode the outlier entry is dropped and ` · blue ticks = sample events` is
+appended: `grey bars = events per epoch · purple = excluded time · blue band =
+current epoch · blue ticks = sample events`. While the **Show events** filter
+hides something, ` · marks along the bottom = epochs with shown events` is
+appended.
 
 ## Neighbours and Physiology
 

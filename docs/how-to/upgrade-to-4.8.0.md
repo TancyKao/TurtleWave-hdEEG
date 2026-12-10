@@ -343,10 +343,11 @@ If the database changed between the check and the run (for example a script wrot
 
 - A channel's interpolated, excluded and queued-for-re-detect marks share one tooltip, one line per mark. The wording of the interpolated line is `Interpolated: its signal was rebuilt from neighbouring channels by the cleaning pipeline, not recorded.` See [Channel Marks and Defaults](../reference/eeg-review-gui.md#channel-marks-and-defaults).
 - The status bar ends with the running version, and **Help ▸ About** names it.
-- **Draw sample…** writes nothing until you press **Draw**, so **Cancel** leaves the database unchanged.
+- The **Draw review sample** dialog (from **Draw sample…** on the Epochs tab, or **Review ▸ Draw review sample…**) writes nothing until you press **Draw**, so **Cancel** leaves the database unchanged.
 - Part of a 256-channel EGI net can be sampled when the recording is open in the GUI. From Python, pass `recording_channels=` to `prepare_population`, `preview_allocation`, `draw_review_sample`, `utils.detect_montage` and `utils.region_map`.
 - When no event of a scope can be sampled, the refusal is a message in words, raised as `review_sampling.NoSampleableEventsError` (a `ValueError`).
 - The warning that the scoring changed between detection runs lists at most 12 channels, then `and N more`.
+- The review GUI opens in a light theme. **View ▸ Dark theme** brings back the dark one from the next start, and **View ▸ Light theme** returns to light. Exported figures are on a white background by default. See [Theme](../reference/eeg-review-gui.md#theme).
 
 ## See also
 

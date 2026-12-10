@@ -111,6 +111,8 @@ To draw it in the GUI:
    newest. If the run has no stored figures, the dialog says the sample is
    stratified by region and stage only.
 
+*Screenshots of the review GUI in this guide predate the light default of 4.8.0 and show the dark theme.*
+
 ![The REVIEW SAMPLE bar and the Draw review sample dialog](../images/gui_review_draw_sample_v4.6.0.png)
 
 *The Draw review sample dialog, opened from the Epochs tab.*
