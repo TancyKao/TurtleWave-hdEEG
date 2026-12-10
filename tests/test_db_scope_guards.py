@@ -494,21 +494,27 @@ def test_reject_set_change_cannot_silently_union_a_scope():
             reject_types=['Arousal', 'Artefact']) == 0
         print("   [ok] the SAME reject set (in any order) is allowed")
 
-        # The 4.4 default adds Move: refused.
-        raised = None
-        try:
-            dbwrite.assert_stage_format_compatible(
-                conn, 'spindle', ['Moelle2011'], 11.0, 16.0,
-                stage_token='NREM2', channels=['Cz'], db_path=db,
-                reject_types=turtlewave_hdEEG.DEFAULT_REJECT_TYPES)
-        except ValueError as e:
-            raised = str(e)
-        assert raised is not None, (
-            "the guard allowed a re-detection under a different reject set, "
-            "which leaves the scope as the union of two searches")
-        assert 'Arousal,Artefact' in raised and 'Move' in raised, raised
-        assert 'replace_channels' in raised, raised
-        print(f"   [ok] guard REFUSES: {raised.split('. ')[0][:96]}...")
+        # The 4.4-4.7 default adds Move, the 4.8 default drops Arousal: both
+        # are refused, and the message names the stored set to pass instead.
+        for other in (['Artefact', 'Arousal', 'Move'],
+                      turtlewave_hdEEG.DEFAULT_REJECT_TYPES):
+            raised = None
+            try:
+                dbwrite.assert_stage_format_compatible(
+                    conn, 'spindle', ['Moelle2011'], 11.0, 16.0,
+                    stage_token='NREM2', channels=['Cz'], db_path=db,
+                    reject_types=other)
+            except ValueError as e:
+                raised = str(e)
+            assert raised is not None, (
+                "the guard allowed a re-detection under a different reject "
+                "set, which leaves the scope as the union of two searches")
+            key = ','.join(sorted(other))
+            assert f"this run rejects '{key}'" in raised, raised
+            assert "reject_types=['Arousal', 'Artefact']" in raised, raised
+            assert 'replace_channels' in raised, raised
+            print(f"   [ok] guard REFUSES {key!r}: "
+                  f"{raised.split('. ')[0][:96]}...")
 
         # replace_channels is the advertised remedy: those rows are deleted in
         # the same transaction, so they cannot survive as a union.
@@ -531,7 +537,181 @@ def test_reject_set_change_cannot_silently_union_a_scope():
             conn, 'spindle', ['Moelle2011'], 11.0, 16.0, stage_token='NREM2',
             channels=['Cz'], db_path=db) == 0
         print("   [ok] reject_types=None keeps checks 1-3 and skips check 4")
+
+        # Check 4 looks only at the channels about to be written: a channel
+        # with no rows yet may take another set (documented limit).
+        assert dbwrite.assert_stage_format_compatible(
+            conn, 'spindle', ['Moelle2011'], 11.0, 16.0, stage_token='NREM2',
+            channels=['C2'], db_path=db,
+            reject_types=turtlewave_hdEEG.DEFAULT_REJECT_TYPES) == 0
+        print("   [ok] (documented limit) a channel with no rows is not "
+              "checked against the scope's other channels")
+
+        # Events with no run link (CSV import): the recorded runs still count.
+        conn.execute("UPDATE events SET run_id = NULL")
+        try:
+            dbwrite.assert_stage_format_compatible(
+                conn, 'spindle', ['Moelle2011'], 11.0, 16.0,
+                stage_token='NREM2', channels=['Cz'], db_path=db,
+                reject_types=turtlewave_hdEEG.DEFAULT_REJECT_TYPES)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                "unlinked events: the recorded run's set was ignored")
+        conn.execute("UPDATE events SET run_id = 'run-4.3'")
+
+        # After a replace that switched the set, the replaced run's row stays
+        # in detection_runs but owns no event: only the live run counts.
+        conn.execute("UPDATE events SET run_id = 'run-4.8'")
+        dbwrite.record_run(
+            conn, 'run-4.8', 'spindle', 'Moelle2011', 'Moelle et al. 2011',
+            json.dumps({'frequency': [11.0, 16.0]}), '[]', 'normal',
+            "['NREM2']", reject_types=['Artefact'], subject='sub-G')
+        assert dbwrite.assert_stage_format_compatible(
+            conn, 'spindle', ['Moelle2011'], 11.0, 16.0, stage_token='NREM2',
+            channels=['Cz'], db_path=db, reject_types=['Artefact']) == 0
+        try:
+            dbwrite.assert_stage_format_compatible(
+                conn, 'spindle', ['Moelle2011'], 11.0, 16.0,
+                stage_token='NREM2', channels=['Cz'], db_path=db,
+                reject_types=['Artefact', 'Arousal'])
+        except ValueError as e:
+            assert "reject_types=['Artefact']" in str(e), str(e)
+        else:
+            raise AssertionError("a run under the replaced set was allowed "
+                                 "over the live run's rows")
+        print("   [ok] after a replace, only runs that still own events "
+              "count; unlinked events fall back to every recorded run")
         conn.close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _two_run_scope(db, blank_y, x_band=(11.0, 16.0)):
+    """Run Y (old 4.4-4.7 set) on C1 and live run X (Artefact only) on C2.
+
+    Parameters
+    ----------
+    db : str
+        Database file to create.
+    blank_y : bool
+        Store Y's events with ``run_id`` NULL, as
+        ``import_parameters_csv_to_database(force=True)`` leaves them.
+    x_band : tuple of float, optional
+        Band of run X. Y is always 11-16 Hz.
+
+    Returns
+    -------
+    sqlite3.Connection
+    """
+    conn = _fresh_db(db)
+    dbwrite.set_db_meta(conn, dbwrite.STAGE_FORMAT_KEY,
+                        dbwrite.STAGE_FORMAT_JOINT)
+    for rid, key, chan, band, blank in (
+            ('rY', ['Artefact', 'Arousal', 'Move'], 'C1', (11.0, 16.0),
+             blank_y),
+            ('rX', ['Artefact'], 'C2', x_band, False)):
+        dbwrite.record_run(
+            conn, rid, 'spindle', 'Moelle2011', 'Moelle et al. 2011',
+            json.dumps({'frequency': list(band)}), '[]', 'normal', 'NREM2',
+            subject='sub-R', reject_types=key)
+        for i in range(3):
+            t = 100.0 + 5 * i
+            conn.execute(
+                "INSERT INTO events (uuid, event_type, channel, start_time, "
+                "end_time, duration, stage, method, freq_lower, freq_upper, "
+                "run_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (dbwrite.event_uuid5('spindle', chan, t, 'Moelle2011',
+                                     band[0], band[1], 'NREM2'),
+                 'spindle', chan, t, t + 1, 1.0, 'NREM2', 'Moelle2011',
+                 band[0], band[1], None if blank else rid))
+    conn.commit()
+    return conn
+
+
+def _verdict(conn, chans):
+    """'REFUSED' or 'ACCEPTED' for an Artefact-only 11-16 Hz write."""
+    try:
+        dbwrite.assert_stage_format_compatible(
+            conn, 'spindle', ['Moelle2011'], 11.0, 16.0, stage_token='NREM2',
+            channels=chans, reject_types=['Artefact'])
+    except ValueError:
+        return 'REFUSED'
+    return 'ACCEPTED'
+
+
+def test_unlinked_rows_cannot_hide_a_reject_set():
+    """(4c) Rows with no run_id keep their run's reject set on record.
+
+    ``import_parameters_csv_to_database(force=True)`` leaves events with
+    ``run_id`` NULL. Before the fix, the "only live runs count" filter then
+    dropped their run (set Y) as soon as any other run of the method owned a
+    row, so a write under another set was accepted over Y's rows; and "live"
+    was computed across every band, so the other run did not even have to be
+    in this band.
+    """
+    print("\n4c. Rows with no run_id cannot hide their run's reject set:")
+    tmp = tempfile.mkdtemp(prefix='tw_reject_hide_')
+    try:
+        # Probe c_hide: the live run X is in the same band.
+        for blank in (False, True):
+            conn = _two_run_scope(os.path.join(tmp, f'same{blank}.db'), blank)
+            got = (_verdict(conn, ['C1']), _verdict(conn, ['C2']))
+            conn.close()
+            assert got == ('REFUSED', 'REFUSED'), (blank, got)
+            print(f"   [ok] same band, Y run_id "
+                  f"{'NULL' if blank else 'set'}: C1 {got[0]}, C2 {got[1]}")
+
+        # Probe c_hide_band: the live run X is in ANOTHER band (12-15 Hz),
+        # so it must not decide which 11-16 Hz runs count.
+        for blank in (False, True):
+            conn = _two_run_scope(os.path.join(tmp, f'band{blank}.db'), blank,
+                                  x_band=(12.0, 15.0))
+            got = (_verdict(conn, ['C1']), _verdict(conn, ['C2']))
+            conn.close()
+            # C2 holds no 11-16 Hz rows, so it has nothing to protect.
+            assert got == ('REFUSED', 'ACCEPTED'), (blank, got)
+            print(f"   [ok] other band, Y run_id "
+                  f"{'NULL' if blank else 'set'}: C1 {got[0]}, C2 {got[1]}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_reject_set_refusal_has_its_own_type():
+    """(4d) Check 4 raises RejectSetChangedError with its details.
+
+    The detection GUI falls back to matching the phrase
+    ``'detected with reject set(s)'`` when the type is not importable, so the
+    phrase is pinned here.
+    """
+    print("\n4d. Check 4 raises RejectSetChangedError:")
+    assert issubclass(dbwrite.RejectSetChangedError, ValueError)
+    assert (turtlewave_hdEEG.RejectSetChangedError
+            is dbwrite.RejectSetChangedError)
+    tmp = tempfile.mkdtemp(prefix='tw_reject_type_')
+    try:
+        db = os.path.join(tmp, 'neural_events.db')
+        conn = _two_run_scope(db, False)
+        raised = None
+        try:
+            dbwrite.assert_stage_format_compatible(
+                conn, 'spindle', ['Moelle2011'], 11.0, 16.0,
+                stage_token='NREM2', channels=['C1', 'C2', 'C3'], db_path=db,
+                reject_types=['Artefact'])
+        except dbwrite.RejectSetChangedError as e:
+            raised = e
+        conn.close()
+        assert raised is not None, "check 4 did not raise its own type"
+        assert 'detected with reject set(s)' in str(raised), str(raised)
+        assert raised.channels == ['C1', 'C2'], raised.channels
+        assert raised.recorded == ['Arousal,Artefact,Move'], raised.recorded
+        assert raised.requested == 'Artefact', raised.requested
+        assert raised.event_type == 'spindle' and raised.method == 'Moelle2011'
+        assert raised.db_path == db
+        print(f"   [ok] channels={raised.channels} recorded={raised.recorded} "
+              f"requested={raised.requested!r}; message keeps the phrase "
+              f"'detected with reject set(s)'")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -604,6 +784,8 @@ if __name__ == "__main__":
     test_failed_channel_still_fails_on_the_csv_path()
     test_method_spelling_cannot_silently_duplicate()
     test_reject_set_change_cannot_silently_union_a_scope()
+    test_unlinked_rows_cannot_hide_a_reject_set()
+    test_reject_set_refusal_has_its_own_type()
     test_open_write_connection_reports_a_non_database()
     test_stage_token_helpers()
 

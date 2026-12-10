@@ -37,6 +37,32 @@ A few of these primitives are worth knowing about even outside a detection call:
   `strict=True` to raise instead, for a caller whose whole job *is* that
   write, such as a back-fill script. Additive; the default is unchanged, so
   the three detectors' own behaviour doesn't change.
+- **`resolve_stored_reject_key` / `stored_reject_keys`** decide which stored
+  reject set a density read uses. Given no `reject_types`, a database that
+  stores one set uses it (logged at INFO) and one that stores more than one
+  raises `ValueError` that names the sets and the `reject_types=` to pass. A
+  database from before 4.4 resolves from its stored `reject_artifacts` and
+  `reject_arousals` flags. `read_analysed_time` and
+  [`event_density`](density.md) follow the same rule.
+- **`ensure_pac_schema(conn, logger=None)`** creates `pac_coupling` and, since
+  4.8.0, migrates a table that lacks the `reject_types` column in one
+  transaction. The column is part of the primary key. Existing rows are kept and
+  labelled `PAC_REJECT_NOT_RECORDED` (`'<not recorded>'`), the same label a row
+  gets from a CSV back-fill that was not told the set, or from an older
+  TurtleWave writing into a migrated database. A re-run under another set adds
+  rows beside the old ones. The migration happens on a write open. It keeps
+  user indexes and triggers (recreated from their stored SQL); skips, and logs
+  with the SQL, any index, trigger or view that names a column the new table
+  lacks; drops and logs a view that no longer reads once recreated; loses the
+  data in user-added columns; and does not shrink the file (no `VACUUM`). See
+  [Upgrade to 4.8.0](../../how-to/upgrade-to-4.8.0.md#the-pac-table-has-a-reject_types-column).
+- **`assert_stage_format_compatible`** also refuses a run whose reject set
+  differs from the set a scope's channels already hold (check 4). The refusal is
+  a `ValueError` that names the stored set and the `reject_types=` that keeps it.
+  Only runs that still own an event row count, so a scope can be re-detected
+  under a new set after a whole-scope `replace_channels` run. The check looks at
+  the channels the run will write, so a run on channels with no rows yet is not
+  checked against the scope's other channels.
 - **`fmt_freq_token(lo, hi)`** is the single source of truth for the
   `{freq_lo}-{freq_hi}Hz` filename/pattern token — use it on both sides of any
   round-trip that names or re-finds a detector's output.
@@ -139,6 +165,19 @@ The functions are `recording_identity`, `stored_recording_identity`,
 `enforce_recording_identity` (the check-then-stamp call detectors make). The
 review GUI and the detection GUI only read the identity; **neither GUI ever
 stamps it.**
+
+### Reject set changed since the events were detected (4.8)
+
+A scope keeps one reject set. When a run would add events to channels that hold
+the scope under another set, it raises
+[`RejectSetChangedError`][turtlewave_hdEEG.dbwrite.RejectSetChangedError] and
+writes nothing. It is a `ValueError` subclass, exported at top level, with the
+attributes `event_type`, `method`, `channels`, `recorded`, `requested` and
+`db_path`. Re-run the listed `channels` with `replace_channels` to move them to
+the new set. One accepted limit: after a forced CSV re-import leaves events with
+no run link in a scope that was later fully replaced, a run under the same set
+can be refused; `replace_channels` gets through. See
+[Upgrade to 4.8.0](../../how-to/upgrade-to-4.8.0.md#move-a-scope-to-another-set).
 
 ### Scoring changed since the events were detected (4.7)
 

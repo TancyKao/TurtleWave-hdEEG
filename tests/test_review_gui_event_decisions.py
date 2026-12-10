@@ -75,6 +75,9 @@ def check(item, label, ok, detail=""):
 
 
 app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+# the saved theme (TW_REVIEW_THEME=dark runs these checks in dark)
+THEME_NAME = rg.apply_theme_from_settings()
+print(f"  review theme: {THEME_NAME}", file=sys.__stdout__, flush=True)
 
 # Cz spindles: five starting in epoch 0 [0, 30), three in epoch 1, one in
 # epoch 3. 'u-out' is a 900 µV outlier; 'u-e' runs past the end of epoch 0.
@@ -203,30 +206,34 @@ check('2.3', "u-e is not drawn in epoch 1 (starts in epoch 0); ticker "
       repr(len(bands(panel.raw_plot))))
 panel._goto_epoch(0)
 c = band_for('u-out', panel.raw_plot)
-check('2.4', "outlier: red fill alpha 46, red edge alpha 140",
-      c.brush.color().getRgb() == (224, 83, 63, 46)
-      and c.lines[0].pen.color().getRgb()[3] == 140,
+check('2.4', "outlier: bad fill at band_outlier alpha, bad edge at "
+      "band_outlier_edge alpha", c.brush.color().getRgb()
+      == rg.review_theme.rgba('bad', 'band_outlier')
+      and c.lines[0].pen.color().getRgb()[3] == rg.ALPHA['band_outlier_edge'],
       repr((c.brush.color().getRgb(), c.lines[0].pen.color().getRgb())))
 c = band_for('u-a', panel.raw_plot)
-check('2.5', "regular: text_3 fill alpha 30, no edge",
-      c.brush.color().getRgb() == (136, 136, 136, 30)
+check('2.5', "regular: text_3 fill at band_unreviewed alpha, no edge",
+      c.brush.color().getRgb()
+      == rg.review_theme.rgba('text_3', 'band_unreviewed')
       and c.lines[0].pen.style() == Qt.NoPen,
       repr((c.brush.color().getRgb(), c.lines[0].pen.style())))
 panel.set_reviews({'u-a': ('accept', None, 'TK'),
                    'u-b': ('reject', 'artefact', 'TK'),
                    'u-out': ('unsure', None, 'TK')})
 a_, r_, u_ = (band_for(u, panel.raw_plot) for u in ('u-a', 'u-b', 'u-out'))
-check('2.6', "[6] accepted: ok fill alpha 40, solid ok edge",
-      a_.brush.color().getRgb() == (105, 179, 93, 40)
+check('2.6', "[6] accepted: ok fill at band_accept alpha, solid ok edge",
+      a_.brush.color().getRgb() == rg.review_theme.rgba('ok', 'band_accept')
       and a_.lines[0].pen.style() == Qt.SolidLine,
       repr(a_.brush.color().getRgb()))
-check('2.7', "[6] rejected: grey fill alpha 20, dashed bad edge (decision "
-      "replaces outlier style)", r_.brush.color().getRgb() == (136, 136, 136, 20)
+check('2.7', "[6] rejected: text_3 fill at band_reject alpha, dashed bad "
+      "edge (decision replaces outlier style)", r_.brush.color().getRgb()
+      == rg.review_theme.rgba('text_3', 'band_reject')
       and r_.lines[0].pen.style() == Qt.DashLine
-      and r_.lines[0].pen.color().name() == '#e0533f',
+      and r_.lines[0].pen.color().name() == rg.THEME['bad'],
       repr((r_.brush.color().getRgb(), r_.lines[0].pen.style())))
-check('2.8', "[6] unsure on an outlier: warn fill alpha 40, dotted edge",
-      u_.brush.color().getRgb() == (224, 163, 52, 40)
+check('2.8', "[6] unsure on an outlier: warn fill at band_unsure alpha, "
+      "dotted edge", u_.brush.color().getRgb()
+      == rg.review_theme.rgba('warn', 'band_unsure')
       and u_.lines[0].pen.style() == Qt.DotLine,
       repr(u_.brush.color().getRgb()))
 texts = [t.toPlainText() for t in panel.glyph_items()]
@@ -1231,7 +1238,8 @@ alpha = {u: next((it.brush.color().alpha() for it in ep.band_items(
     None) for u in ('u-a', 'u-b', 'u-c', 'u-e')}
 check('9.73a', "[73, 169] only unreviewed: TK's decided events at half "
       "fill, JS-only u-e full (another reviewer's decision is 'unreviewed')",
-      alpha['u-a'] == 10 and alpha['u-c'] == 10 and alpha['u-e'] == 30,
+      alpha['u-a'] == alpha['u-c'] == rg.ALPHA['band_reject'] // 2
+      and alpha['u-e'] == rg.ALPHA['band_unreviewed'],
       repr(alpha))
 ep.select_event('u-a')
 QTest.keyClick(ep, Qt.Key_BraceRight)
@@ -1281,7 +1289,7 @@ check('9.163a', "[163] only 'rejected': the chip names what is shown and "
       and ep.shown_ticks.opts['pen'].color().name() == rg.THEME['text']
       and ep.prev_shown_btn.isVisibleTo(ep)
       and ep.next_shown_btn.isEnabled()
-      and 'grey ticks below = epochs with shown events'
+      and 'marks along the bottom = epochs with shown events'
       in ep.strip_legend.text(),
       repr((ep.shown_chip_text(), ep.shown_tick_epochs, want_eps)))
 ep.select_event('u-a')
@@ -1335,7 +1343,7 @@ check('9.164', "[164] ✕ ticks all four and removes the chip, the ticks and "
       and not ep.shown_chip.isVisibleTo(ep) and ep.shown_ticks is None
       and not ep.next_shown_btn.isVisibleTo(ep)
       and ep.shown_chip_x.toolTip() == 'Show all events again.'
-      and 'grey ticks' not in ep.strip_legend.text())
+      and 'marks along the bottom' not in ep.strip_legend.text())
 ep.clear_selection()
 check('9.79c', "[79] no selection: header EVENT", evp.header_lbl.text() ==
       'EVENT', repr(evp.header_lbl.text()))
@@ -1378,7 +1386,7 @@ win.set_reviewer_name('TK')
 check('9.78', "[158] strip legend says 'purple = excluded time'; the cheat "
       "sheet has no Shift+drag", ep.strip_legend.text() ==
       'grey bars = events per epoch · red = amplitude outliers · purple = '
-      'excluded time · white line = current epoch'
+      'excluded time · blue band = current epoch'
       and 'Shift+drag' not in er.cheat_sheet_text('spindle', 'Ctrl+Z'))
 win.tabs.setCurrentIndex(0)
 app.processEvents()
@@ -1634,17 +1642,19 @@ _ti = ep.physio.row_text_items
 
 
 def _backed(item, w):
-    # dark, mostly opaque fill, drawn above every trace in its row
+    # mostly opaque fill in the plot colour, drawn above every trace in
+    # its row
     c = item.fill.color()
     curves = [it for it in w.getPlotItem().items
               if isinstance(it, pg.PlotDataItem)]
     return (item.fill.style() == QtCore.Qt.SolidPattern
-            and c.alpha() >= 150 and max(c.red(), c.green(), c.blue()) <= 40
+            and c.alpha() >= 150 and c.name() == rg.THEME['plot_label_bg']
             and curves and item.zValue() > max(x.zValue() for x in curves))
 
 
 check('10.4b', "[real screen] each physiology row's label and scale text "
-      "sit on a dark semi-opaque backing above the trace, and read the "
+      "sit on a mostly opaque backing in the plot colour above the trace, "
+      "and read the "
       "row title / scale", set(_ti) == set(sc)
       and all(_backed(t, w) and _backed(r, w)
               and t.textItem.toPlainText() == f"{rg.PHYSIO_ROWS[k][0]} · {c}"
@@ -2201,10 +2211,10 @@ check('10.159', "[159, 160] undecided: none checked, and a click on Reject "
       none_checked == [False, False, False]
       and after_click[0] == {'accept': False, 'reject': False,
                              'unsure': False}
-      and after_click[1] == rg.EventDecisionPanel.ARMED_QSS
+      and after_click[1] == rg.EventDecisionPanel.armed_qss()
       and saved_a == {'accept': True, 'reject': False, 'unsure': False}
       and armed[0] == {'accept': True, 'reject': False, 'unsure': False}
-      and armed[1] == rg.EventDecisionPanel.ARMED_QSS and armed[2] == ''
+      and armed[1] == rg.EventDecisionPanel.armed_qss() and armed[2] == ''
       and back[0] == {'accept': True, 'reject': False, 'unsure': False}
       and back[1] == ['', '', ''],
       repr((none_checked, after_click, saved_a, armed, back)))

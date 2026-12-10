@@ -111,6 +111,8 @@ To draw it in the GUI:
    newest. If the run has no stored figures, the dialog says the sample is
    stratified by region and stage only.
 
+*Screenshots of the review GUI in this guide predate the light default of 4.8.0 and show the dark theme.*
+
 ![The REVIEW SAMPLE bar and the Draw review sample dialog](../images/gui_review_draw_sample_v4.6.0.png)
 
 *The Draw review sample dialog, opened from the Epochs tab.*
@@ -148,12 +150,22 @@ To list every stored label on a sample, with the rules that void a stale one,
 call `read_sample_labels(conn, sample_id)`. The valid labels of a reviewer number
 `sample_progress(...)['n_reviewed']`.
 
-`draw_review_sample` raises on an empty scope, when the runs of the scope have different
-parameters (unless `allow_mixed_params=True`), and when `n_total` is under
+`draw_review_sample` raises `NoSampleableEventsError` (a `ValueError`) when no
+event of the scope can be sampled, with a message in words that counts the
+events by reason (outside the five scalp regions, in other stages, on
+excluded channels, inside slow oscillations). It also raises when the runs of
+the scope have different parameters (unless `allow_mixed_params=True`), and when `n_total` is under
 twice the number of non-empty cells.
 
 EGI HydroCel GSN 256 recordings (`E1` to `E256`) are supported through a
-built-in table. A channel takes the region of its 10-10 site when it has a name,
+built-in table. Since 4.8.0 this holds when the run covers only part of the
+net (for example `E85`, `E110` and `E111`) and the recording is open in the
+review GUI: the GUI passes the recording's channel list to the library, which
+then recognises the 256 net. From Python, pass the same list as
+`recording_channels=` to `prepare_population`, `preview_allocation` and
+`draw_review_sample`; without it, the scope's own channels decide the net.
+
+A channel takes the region of its 10-10 site when it has a name,
 and of the nearest named site otherwise. The 83 face, cheek and neck sites below
 the T9/T10/P9/P10 ring are left out as `other`, because they record muscle and
 eye activity, not cortex. That is about a third of the net, so a warning about

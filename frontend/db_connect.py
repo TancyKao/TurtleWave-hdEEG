@@ -24,7 +24,7 @@ except ImportError:
 BUSY_TIMEOUT_SECONDS = 60.0
 
 
-def connect_events_db(db_path, write=False):
+def connect_events_db(db_path, write=False, timeout=None):
     """Open ``neural_events.db`` with a long busy timeout and no journal pragma.
 
     Every GUI in this package connects through here so that three properties
@@ -64,6 +64,12 @@ def connect_events_db(db_path, write=False):
         pipeline opens a database for writing. Read-only callers connect
         directly: there is nothing the library helper adds for a reader, and it
         keeps the read path working where the library is not installed.
+    timeout : float or None, optional
+        Busy timeout in seconds for a read connection (ignored when the
+        connection routes to ``open_write_connection``). Default ``None``
+        keeps :data:`BUSY_TIMEOUT_SECONDS`. A pre-run check passes a few
+        seconds so a database locked by a running job is reported at once
+        rather than freezing the GUI for a minute.
 
     Returns
     -------
@@ -88,4 +94,5 @@ def connect_events_db(db_path, write=False):
     """
     if write and open_write_connection is not None:
         return open_write_connection(db_path)
-    return sqlite3.connect(db_path, timeout=BUSY_TIMEOUT_SECONDS)
+    return sqlite3.connect(
+        db_path, timeout=BUSY_TIMEOUT_SECONDS if timeout is None else timeout)

@@ -147,7 +147,11 @@ test_amplitude = {
 # denominator. One list used by every call below: it is stored in
 # detection_runs.reject_types and keys the analysed_time denominator, so
 # detection and density must not disagree about it.
-reject_types = ['Artefact', 'Arousal', 'Move']
+# 4.8 default: Artefact only. Add 'Arousal' and/or 'Move' to exclude them
+# too (4.4-4.7 excluded both by default). To add rows to a database made
+# by 4.4-4.7 for the same scope, use that run's set: ['Artefact',
+# 'Arousal', 'Move'].
+reject_types = ['Artefact']
 
 print("Running slow wave detection...")
 

@@ -21,6 +21,20 @@ import tempfile
 
 REAL_STDOUT = sys.stdout          # captured BEFORE any TurtleWaveGUI exists
 
+import faulthandler                                          # noqa: E402
+import traceback                                             # noqa: E402
+
+faulthandler.enable(file=sys.__stderr__)
+
+
+def _report_uncaught(etype, value, tb):
+    print(''.join(traceback.format_exception(etype, value, tb)),
+          file=REAL_STDOUT, flush=True)
+    sys.exit(1)
+
+
+sys.excepthook = _report_uncaught
+
 
 def say(*a):
     print(*a, file=REAL_STDOUT, flush=True)
@@ -333,34 +347,57 @@ check('C2', "fallback mismatch message gives both recordings' lengths",
           f"{fmt_recording('rec.set', 1001, 100.0)}. Its events cannot be "
           f"added to that database. Choose the output folder that belongs "
           f"to this recording."), repr(st['message']))
-# C3: the 1a box is at least 560 px wide; a full fmt_recording line fits
+# C3: the 1a box is at least 560 px wide; each full fmt_recording line of a
+# realistic night fits on one line of its informative text, in this font.
+# Measured from the layout and the label's font metrics, never show(): a
+# QMessageBox shown under Qt offscreen on Windows crashed CI (access
+# violation in show), and the layout is what decides the width anyway.
+
+
+def spacer_width(box):
+    """Width the ``_min_width`` spacer reserves in the box's layout."""
+    lay = box.layout()
+    return max((lay.itemAt(i).spacerItem().sizeHint().width()
+                for i in range(lay.count())
+                if lay.itemAt(i).spacerItem() is not None), default=0)
+
+
 box_seen = []
 
 
 def keep_box(box):
     box_seen.append(box)
-    box.show()
-    app.processEvents()
     for bt in box.buttons():
         if bt.text() == 'Close':
             bt.click()
     return 0
 
 
+R1c = os.path.join(TMP, 'R1c')
+make_db(os.path.join(R1c, 'wonambi', 'rec_neural_events.db'),
+        {'recording_file': 'SUBJ07_BL.set',
+         'recording_n_samples': 14155500, 'recording_s_freq': 500.0})
+win.output_dir = R1c
 win._exec_box = keep_box
 win.check_db_identity(context='output')
 mb = box_seen[-1] if box_seen else None
-info_lbl = next((lb for lb in mb.findChildren(QtWidgets.QLabel)
-                 if lb.objectName() == 'qt_msgbox_informativelabel'),
-                None) if mb else None
-line = '  MCI042_BL.set: 14,155,500 samples at 500 Hz (7 h 51 min)'
-fits = info_lbl is not None and \
-    info_lbl.fontMetrics().horizontalAdvance(line) <= info_lbl.width()
-check('C3', "1a dialog is at least 560 px wide and a full fmt_recording "
-      "line fits on one line of its informative text",
-      mb is not None and mb.width() >= 560 and fits,
-      repr((mb.width() if mb else None,
-            info_lbl.width() if info_lbl else None)))
+info_lbl = mb.findChild(QtWidgets.QLabel, 'qt_msgbox_informativelabel') \
+    if mb else None
+rec_lines = [ln for ln in info_lbl.text().split('\n') if 'samples' in ln] \
+    if info_lbl else []
+need = max((info_lbl.fontMetrics().horizontalAdvance(ln)
+            for ln in rec_lines), default=None) if info_lbl else None
+check('C3', "1a dialog is at least 560 px wide and each full fmt_recording "
+      "line, here a 7 h 51 min night, fits on one line of its informative "
+      "text",
+      mb is not None and spacer_width(mb) >= 560 and len(rec_lines) == 2
+      and '  built from SUBJ07_BL.set: 14,155,500 samples at 500 Hz '
+          '(7 h 51 min)' in rec_lines
+      and need is not None and need <= info_lbl.minimumWidth(),
+      repr((spacer_width(mb) if mb else None,
+            info_lbl.minimumWidth() if info_lbl else None, need,
+            info_lbl.font().family() if info_lbl else None)))
+win.output_dir = R1
 win._exec_box = driver(log, 'Close')
 
 # 1c: same length and rate, renamed file
@@ -645,9 +682,8 @@ def scoring_driver(choice):
     base = driver(log, choice)
 
     def run(box):
-        box.show()
-        app.processEvents()
-        box_w.append(box.width())
+        # from the layout, not show(): see C3
+        box_w.append(spacer_width(box))
         return base(box)
     return run
 
@@ -687,7 +723,7 @@ check('R3.2.3', "Cancel: no thread, events unchanged, cancel status and log",
       and any(m.endswith('; run cancelled.') and '(Cz, Fz)' in m
               for m in win._logs), repr((Sync.started,
                                          win.statusBar().currentMessage())))
-check('R3.2.7', "the rendered dialog is at least 560 px wide",
+check('R3.2.7', "the dialog's layout keeps it at least 560 px wide",
       box_w and box_w[-1] >= 560, repr(box_w))
 log.clear()
 win._logs.clear()

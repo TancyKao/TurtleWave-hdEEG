@@ -2,7 +2,7 @@
 turtlewave_hdEEG - Extended Wonambi for large EEG datasets
 """
 
-__version__ = '4.7.0'
+__version__ = '4.8.0'
 
 # Opt-in only: with TURTLEWAVE_QUIET_WONAMBI=1 in the environment, silence the
 # two Wonambi 7.15 DeprecationWarnings BEFORE Wonambi is imported below (the
@@ -29,7 +29,8 @@ from .cycleprocessor import (ParalCycles, detect_cycles,
                              finalize_cycles_and_durations)
 from .extensions import (ImprovedDetectSpindle, ImprovedDetectSlowWave,
                          ImprovedDetectKComplex)
-from .extensions import THRESHOLD_UNITS
+from .extensions import (THRESHOLD_UNITS, detect_deltazc, so_overlap_flags,
+                         deltazc_read_spans, DELTAZC_READ_MARGIN_S)
 from .dbwrite import (ensure_detection_thresholds_schema,
                       store_detection_thresholds, read_detection_thresholds,
                       event_population_summary)
@@ -50,6 +51,7 @@ from .dbwrite import (export_events_to_csv, default_csv_path, fmt_freq_token,
 from .dbwrite import (db_name_for, rename_db_to_recording, existing_db_in,
                       DatabaseFolderConflict, RecordingIdentityError,
                       DatabaseInUseError, ScoringChangedError,
+                      RejectSetChangedError,
                       SCORING_CHANGED_ADVICE, stale_scoring_channels,
                       assert_scoring_unchanged,
                       RECORDING_IDENTITY_KEYS, recording_identity,
@@ -65,11 +67,18 @@ from .dbwrite import (ensure_event_reviews_schema, store_event_review,
 from .density import event_density, format_density_table
 from .utils import (derive_subject, normalize_subject, read_channels_from_csv,
                     region_from_label, region_map, detect_montage,
-                    DEFAULT_REJECT_TYPES, KNOWN_REJECT_TYPES,
+                    DEFAULT_REJECT_TYPES, PRE_4_8_DEFAULT_REJECT_TYPES,
+                    KNOWN_REJECT_TYPES,
                     resolve_reject_types, reject_key,
                     PUBLISHED_BAND_SW_METHODS, DEFAULT_MASSIMINI_SW_BAND,
                     published_sw_band, published_sw_duration,
-                    resolve_sw_frequency)
+                    resolve_sw_frequency,
+                    DELTAZC_METHOD, DELTAZC_BAND, DELTAZC_DURATION,
+                    DELTAZC_FILTER_ORDER, DELTAZC_FILTER_DESCRIPTION,
+                    MAD_SCALE, DELTAZC_P_RULE_WARNING, is_deltazc,
+                    deltazc_token, parse_deltazc_token,
+                    canonical_deltazc_token, fixed_sw_band,
+                    fixed_sw_duration, event_kind, deltazc_density_note)
 from .rerun import (RerunGuardError, verify_rater_match, channel_clean_gate,
                     resolve_rerun_params, resolve_sw_amplitude_thresholds)
 

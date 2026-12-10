@@ -774,6 +774,369 @@ class ImprovedDetectSpindle(OriginalDetectSpindle):
             
 
 
+# ---------------------------------------------------------------------------
+# DeltaZC: delta-wave events, 1.25-4.5 Hz zero-crossing waves of 0.22-0.8 s
+# (docs/explanation/delta-wave-events.md; rules R1-R16 of the Method Spec). An
+# adapted method, not a published one: zero-crossing half-wave detection in
+# the style of Riedner et al. 2007, with the amplitude rule as a setting.
+# ---------------------------------------------------------------------------
+
+def deltazc_sos(s_freq):
+    """Second-order sections of the DeltaZC band-pass.
+
+    Parameters
+    ----------
+    s_freq : float
+        Sampling frequency in Hz.
+
+    Returns
+    -------
+    ndarray
+        ``scipy.signal.butter(3, [1.25, 4.5], btype='bandpass', fs=s_freq,
+        output='sos')``.
+    """
+    from scipy.signal import butter
+    from .utils import DELTAZC_BAND, DELTAZC_FILTER_ORDER
+    return butter(DELTAZC_FILTER_ORDER, list(DELTAZC_BAND), btype='bandpass',
+                  fs=float(s_freq), output='sos')
+
+
+def deltazc_min_part_len(s_freq):
+    """Fewest samples ``sosfiltfilt`` accepts with the DeltaZC filter.
+
+    ``sosfiltfilt``'s default ``padlen`` plus one, the formula
+    :func:`turtlewave_hdEEG.event_metrics._min_filter_len` uses. A part
+    shorter than this is not filtered and gives no events.
+
+    Parameters
+    ----------
+    s_freq : float
+        Sampling frequency in Hz.
+
+    Returns
+    -------
+    int
+        Minimum part length in samples (22 at every sampling rate).
+    """
+    sos = deltazc_sos(s_freq)
+    n = 3 * (2 * len(sos) + 1 - min((sos[:, 2] == 0).sum(),
+                                    (sos[:, 5] == 0).sum()))
+    return int(n) + 1
+
+
+def deltazc_part_bounds(n_samples, s_freq, time=None, cut_samples=()):
+    """Split a channel into the parts DeltaZC filters separately.
+
+    Cuts fall at the start and end of the signal, at every sample index in
+    ``cut_samples`` (the first sample after each EEGLAB ``boundary``), and at
+    every time-axis discontinuity under the split rule of
+    ``event_metrics._Track``: ``diff(t) > 1.5/fs`` (a gap) or
+    ``diff(t) <= 0.5/fs`` (time stepping back). Only the split rule is
+    shared with ``_Track``, not its order-2 filter.
+
+    Parameters
+    ----------
+    n_samples : int
+        Length of the signal.
+    s_freq : float
+        Sampling frequency in Hz.
+    time : array_like or None, optional
+        Sample times in seconds. ``None`` means a continuous read, which has
+        no gaps.
+    cut_samples : iterable of int, optional
+        Extra cut positions (sample indices, the first sample of a new part).
+
+    Returns
+    -------
+    list of tuple of int
+        Half-open ``(i0, i1)`` sample ranges, in order, covering the signal.
+    """
+    n = int(n_samples)
+    cuts = {0, n}
+    if time is not None and n > 1:
+        dt = np.diff(np.asarray(time, dtype='f8'))
+        fs = float(s_freq)
+        cuts.update((np.flatnonzero((dt > 1.5 / fs) | (dt <= 0.5 / fs))
+                     + 1).tolist())
+    for c in cut_samples:
+        c = int(c)
+        if 0 < c < n:
+            cuts.add(c)
+    edges = sorted(cuts)
+    return [(a, b) for a, b in zip(edges[:-1], edges[1:]) if b > a]
+
+
+#: Signal read on each side of every analysed run before filtering (s).
+DELTAZC_READ_MARGIN_S = 10.0
+
+
+def deltazc_read_spans(analysed, s_freq, margin_s=DELTAZC_READ_MARGIN_S):
+    """The sample ranges DeltaZC reads and filters on one channel.
+
+    Every contiguous run of analysed samples, widened by ``margin_s`` on each
+    side (clipped to the recording), with runs merged where the widened
+    ranges touch or overlap. Combined with the boundary cuts these are the
+    parts filtered on their own.
+
+    Results are a function of these spans: the filter's start-up effect at a
+    span edge has decayed to about 1e-12 of its size after the 10 s
+    margin, so DeltaZC on the spans gives the same candidates, events and
+    sample times as a read of the whole recording. Amplitudes and thresholds
+    are not bounded by a fixed number: they differ by a relative amount of
+    about 1e-12 of the largest signal in the stretch just outside the margin
+    (about 1e-9 uV for a 1,000 uV artefact there, about 5e-9 uV for
+    3,000 uV). A change of analysed time far from an event (a re-score) can
+    move that event's amplitude by the same relative amount.
+
+    Parameters
+    ----------
+    analysed : array_like of bool
+        Per-sample analysed-time mask.
+    s_freq : float
+        Sampling frequency in Hz.
+    margin_s : float, optional
+        Margin on each side in seconds. Default
+        :data:`DELTAZC_READ_MARGIN_S` (10 s).
+
+    Returns
+    -------
+    list of tuple of int
+        Half-open ``(i0, i1)`` sample ranges, sorted and disjoint.
+    """
+    a = np.asarray(analysed, dtype=bool).ravel()
+    n = a.size
+    if not a.any():
+        return []
+    d = np.diff(np.concatenate([[0], a.astype(np.int8), [0]]))
+    on, off = np.flatnonzero(d == 1), np.flatnonzero(d == -1)
+    m = int(round(float(margin_s) * float(s_freq)))
+    spans = []
+    for i0, i1 in zip(on, off):
+        i0, i1 = max(0, int(i0) - m), min(n, int(i1) + m)
+        if spans and i0 <= spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], i1)
+        else:
+            spans.append([i0, i1])
+    return [(i0, i1) for i0, i1 in spans]
+
+
+def deltazc_span_parts(spans, cut_samples=()):
+    """Split read spans at boundary cuts into the parts that are filtered.
+
+    Parameters
+    ----------
+    spans : list of tuple of int
+        From :func:`deltazc_read_spans`.
+    cut_samples : iterable of int, optional
+        First sample after each splice (as for :func:`deltazc_part_bounds`).
+
+    Returns
+    -------
+    list of tuple of int
+        Half-open parts, in order; filtering never crosses a cut or a span
+        edge.
+    """
+    cuts = sorted(int(c) for c in cut_samples)
+    parts = []
+    for i0, i1 in spans:
+        edges = [i0] + [c for c in cuts if i0 < c < i1] + [i1]
+        parts.extend((a, b) for a, b in zip(edges[:-1], edges[1:]) if b > a)
+    return parts
+
+
+def deltazc_threshold(ptp, rule, value):
+    """The amplitude threshold of one channel's candidates.
+
+    Parameters
+    ----------
+    ptp : array_like
+        Candidate peak-to-peak amplitudes (uV) of the channel.
+    rule : {'P', 'F', 'M'}
+        Amplitude rule.
+    value : float
+        Percentile q, fixed microvolts v, or MAD factor k.
+
+    Returns
+    -------
+    float
+        The threshold in uV; NaN under P or M when the channel has fewer
+        than :data:`~turtlewave_hdEEG.utils.DELTAZC_MIN_CANDIDATES`
+        candidates (no events then).
+    """
+    from .utils import DELTAZC_MIN_CANDIDATES, MAD_SCALE
+    ptp = np.asarray(ptp, dtype='f8')
+    if rule == 'F':
+        return float(value)
+    if ptp.size < DELTAZC_MIN_CANDIDATES:
+        return float('nan')
+    if rule == 'P':
+        return float(np.percentile(ptp, float(value)))
+    med = float(np.median(ptp))
+    mad = float(np.median(np.abs(ptp - med)))
+    return med + float(value) * MAD_SCALE * mad
+
+
+def detect_deltazc(x, s_freq, time=None, analysed=None, part_bounds=None,
+                   rule='P', value=75, invert=False):
+    """Detect DeltaZC delta waves on one channel.
+
+    Pure function: no I/O, no logging of events. Each part is band-passed on
+    its own with a 3rd-order Butterworth 1.25-4.5 Hz band-pass applied
+    forward and backward; candidates are the zero-crossing waves of 0.22-0.8
+    s lying wholly in analysed time; the amplitude rule (per-channel
+    percentile, fixed microvolts, or median + k x 1.4826 x MAD) sets one
+    threshold over all of
+    the channel's candidates.
+
+    Parameters
+    ----------
+    x : array_like
+        Channel signal in uV, already re-referenced, shape ``(n_samples,)``.
+    s_freq : float
+        Sampling frequency in Hz.
+    time : array_like or None, optional
+        Sample times in seconds, same length as ``x``. ``None`` means sample
+        ``i`` is at ``i / s_freq`` (a continuous read from the recording
+        start).
+    analysed : array_like of bool or None, optional
+        Per-sample analysed-time mask. ``None`` means every sample.
+    part_bounds : list of tuple of int or None, optional
+        Half-open ``(i0, i1)`` parts from :func:`deltazc_part_bounds`.
+        ``None`` splits only at time-axis gaps of ``time``.
+    rule : {'P', 'F', 'M'}, optional
+        Amplitude rule. Default ``'P'``.
+    value : float, optional
+        Rule value (percentile, uV, or k). Default ``75``.
+    invert : bool, optional
+        Negate the signal once before filtering (``polar='opposite'``).
+
+    Returns
+    -------
+    events : list of dict
+        One dict per kept wave, sorted by start, with the fields of Wonambi's
+        ``make_slow_waves``: ``start = time[s]``, ``trough_time``,
+        ``zero_time = time[z]``, ``peak_time``, ``end = time[e - 1]``,
+        ``trough_val`` and ``peak_val`` (filtered uV), ``ptp`` (uV) and
+        ``dur = (e - s) / s_freq``.
+    info : dict
+        ``n_candidates`` (int), ``threshold_uV`` (float, NaN when undefined),
+        ``rule``, ``value``.
+    """
+    from scipy.signal import sosfiltfilt
+    from .utils import DELTAZC_DURATION
+
+    x = np.asarray(x, dtype='f8').ravel()
+    n = x.size
+    fs = float(s_freq)
+    if invert:
+        x = -x
+    if analysed is None:
+        analysed = np.ones(n, dtype=bool)
+    else:
+        analysed = np.asarray(analysed, dtype=bool).ravel()
+        if analysed.size != n:
+            raise ValueError(f"analysed mask has {analysed.size} samples, "
+                             f"signal has {n}")
+    if part_bounds is None:
+        part_bounds = deltazc_part_bounds(n, fs, time)
+    tt = (np.arange(n) / fs) if time is None else np.asarray(time, 'f8')
+
+    # Duration gate in whole samples, both ends inclusive, so a wave of
+    # exactly 0.22 s or 0.80 s is kept however the float division rounds.
+    n_lo = int(np.ceil(DELTAZC_DURATION[0] * fs - 1e-9))
+    n_hi = int(np.floor(DELTAZC_DURATION[1] * fs + 1e-9))
+    bad_cum = np.concatenate([[0], np.cumsum(~analysed)])
+    sos = deltazc_sos(fs)
+    min_len = deltazc_min_part_len(fs)
+
+    cand = {k: [] for k in ('s', 'z', 'e', 'tr', 'pk', 'tv', 'pv')}
+    for i0, i1 in part_bounds:
+        if i1 - i0 < min_len:
+            continue
+        y = sosfiltfilt(sos, x[i0:i1])
+        neg = y < 0
+        # s: first negative sample after a sample at or above zero.
+        s_all = np.flatnonzero(~neg[:-1] & neg[1:]) + 1
+        if s_all.size < 2:
+            continue
+        # z: first sample at or above zero after s.
+        up_all = np.flatnonzero(neg[:-1] & ~neg[1:]) + 1
+        s, e = s_all[:-1], s_all[1:]
+        length = e - s
+        keep = (length >= n_lo) & (length <= n_hi)
+        # Whole wave s..e-1 inside analysed time (removes edge and
+        # join-spanning waves before any threshold).
+        keep &= (bad_cum[i0 + e] - bad_cum[i0 + s]) == 0
+        s, e = s[keep], e[keep]
+        if s.size == 0:
+            continue
+        z = up_all[np.searchsorted(up_all, s, side='right')]
+        for a, b, c in zip(s, z, e):
+            t_idx = a + int(np.argmin(y[a:b]))
+            p_idx = b + int(np.argmax(y[b:c]))
+            cand['s'].append(i0 + a)
+            cand['z'].append(i0 + b)
+            cand['e'].append(i0 + c)
+            cand['tr'].append(i0 + t_idx)
+            cand['pk'].append(i0 + p_idx)
+            cand['tv'].append(float(y[t_idx]))
+            cand['pv'].append(float(y[p_idx]))
+
+    tv = np.asarray(cand['tv'], dtype='f8')
+    pv = np.asarray(cand['pv'], dtype='f8')
+    ptp = pv - tv
+    thr = deltazc_threshold(ptp, rule, value)
+    info = {'n_candidates': int(ptp.size), 'threshold_uV': float(thr),
+            'rule': rule, 'value': float(value)}
+    events = []
+    if ptp.size and np.isfinite(thr):
+        for k in np.flatnonzero(ptp >= thr):
+            s_i, e_i = cand['s'][k], cand['e'][k]
+            events.append({
+                'start': float(tt[s_i]),
+                'trough_time': float(tt[cand['tr'][k]]),
+                'zero_time': float(tt[cand['z'][k]]),
+                'peak_time': float(tt[cand['pk'][k]]),
+                'end': float(tt[e_i - 1]),
+                'trough_val': float(tv[k]),
+                'peak_val': float(pv[k]),
+                'ptp': float(ptp[k]),
+                'dur': (e_i - s_i) / fs,
+            })
+    events.sort(key=lambda ev: ev['start'])
+    return events, info
+
+
+def so_overlap_flags(trough_times, so_events):
+    """DeltaZC ``so_overlap`` flags against slow-oscillation events.
+
+    Parameters
+    ----------
+    trough_times : array_like of float
+        Delta-wave trough times (s).
+    so_events : iterable of dict
+        Reference slow oscillations with ``'start'`` and ``'end'`` (s), as
+        Staresina2015 returns them.
+
+    Returns
+    -------
+    ndarray of int
+        1 where a trough lies within ``[start, end]`` of any SO, ends
+        included, else 0. All zeros when there is no SO.
+    """
+    t = np.asarray(trough_times, dtype='f8').ravel()
+    out = np.zeros(t.size, dtype=int)
+    if t.size == 0:
+        return out
+    iv = np.array([(float(e['start']), float(e['end'])) for e in so_events],
+                  dtype='f8').reshape(-1, 2)
+    if iv.size == 0:
+        return out
+    for a, b in iv:
+        out[(t >= a) & (t <= b)] = 1
+    return out
+
+
 class ImprovedDetectSlowWave(OriginalDetectSlowWave):
     """Slow-wave detector that honours the criteria it is given.
 
@@ -886,6 +1249,16 @@ class ImprovedDetectSlowWave(OriginalDetectSlowWave):
         polar : str
             Signal polarity - 'normal' or 'opposite'.
         """
+        from .utils import is_deltazc
+        if is_deltazc(method):
+            # DeltaZC is not a Wonambi method: the parent constructor raises
+            # 'Unknown method', so it is skipped entirely (as CIRUS does for
+            # spindles) and every attribute is set here.
+            self._init_deltazc(method, frequency, duration, trough_duration,
+                               neg_peak_thresh, p2p_thresh, min_dur, max_dur,
+                               polar)
+            return
+
         # Keep the caller's requests aside: Wonambi's constructor overwrites
         # every criterion with its own per-method defaults, so they can only
         # be applied AFTER super().__init__ (in _set_method_params).
@@ -936,6 +1309,102 @@ class ImprovedDetectSlowWave(OriginalDetectSlowWave):
 
         # Set method-specific parameters
         self._set_method_params()
+
+    def _init_deltazc(self, method, frequency, duration, trough_duration,
+                      neg_peak_thresh, p2p_thresh, min_dur, max_dur, polar):
+        """Configure a DeltaZC detector.
+
+        Every DeltaZC parameter is fixed except the amplitude rule, which the
+        method token carries. Any other criterion a caller passes is refused,
+        never silently ignored.
+
+        Parameters
+        ----------
+        method : str
+            ``'DeltaZC'`` (normalised to ``'DeltaZC-P75'``) or a canonical
+            token such as ``'DeltaZC-F24.5'``.
+        frequency : tuple of float or None
+            Must be ``None`` or numerically ``(1.25, 4.5)``.
+        duration, trough_duration, neg_peak_thresh, p2p_thresh : None
+            Must be ``None``.
+        min_dur, max_dur : None
+            Must be ``None``.
+        polar : {'normal', 'opposite'}
+            ``'opposite'`` negates the signal once before filtering.
+
+        Raises
+        ------
+        ValueError
+            For a non-canonical token, a different band, or any of the fixed
+            criteria passed as something other than ``None``.
+        """
+        from .utils import (DELTAZC_BAND, DELTAZC_DURATION,
+                            DELTAZC_FILTER_ORDER, DELTAZC_METHOD, MAD_SCALE,
+                            canonical_deltazc_token, check_deltazc_arguments,
+                            parse_deltazc_token)
+        token = canonical_deltazc_token(method)
+        check_deltazc_arguments(
+            frequency, duration=duration, trough_duration=trough_duration,
+            neg_peak_thresh=neg_peak_thresh, p2p_thresh=p2p_thresh,
+            min_dur=min_dur, max_dur=max_dur)
+        rule, value = parse_deltazc_token(token)
+        # Stored method name: the full token, exactly as in events.method.
+        self.method = token
+        # 'DeltaZC': tells this path apart from Wonambi's methods.
+        self.base_method = DELTAZC_METHOD
+        self.threshold_rule = rule
+        self.threshold_value = value
+        self.mad_scale = MAD_SCALE
+        self.det_filt = {'order': DELTAZC_FILTER_ORDER,
+                         'freq': tuple(DELTAZC_BAND)}
+        self.min_dur, self.max_dur = DELTAZC_DURATION
+        self.duration = tuple(DELTAZC_DURATION)
+        self.invert = polar == 'opposite'
+
+    def _call_deltazc(self, data):
+        """DeltaZC on a ``ChanTime``: every sample analysed, cut at gaps.
+
+        For synthetic and GUI use. The pipeline path
+        (``ParalSWA.detect_slow_waves``) reads the channel continuously and
+        passes the analysed-time mask and splice cuts to
+        :func:`detect_deltazc` itself.
+
+        Parameters
+        ----------
+        data : wonambi.datatype.ChanTime
+            Data with one trial (trials are concatenated and their time axis
+            is used to find gaps).
+
+        Returns
+        -------
+        wonambi.graphoelement.SlowWaves
+            Events in Wonambi's slow-wave layout; ``det_values`` holds one
+            dict per channel with ``threshold_uV`` and ``n_candidates``.
+        """
+        from wonambi.graphoelement import SlowWaves
+        out = SlowWaves()
+        out.chan_name = data.axis['chan'][0]
+        all_events, det_values = [], []
+        time = np.hstack(data.axis['time'])
+        for chan in data.axis['chan'][0]:
+            x = np.hstack(data(chan=chan))
+            events, info = detect_deltazc(
+                x, data.s_freq, time=time, rule=self.threshold_rule,
+                value=self.threshold_value, invert=self.invert)
+            for ev in events:
+                ev['chan'] = chan
+            all_events.extend(events)
+            det_values.append({'threshold_uV': info['threshold_uV'],
+                               'n_candidates': info['n_candidates']})
+        out.events = sorted(all_events, key=lambda e: e['start'])
+        out.det_values = det_values
+        return out
+
+    def __repr__(self):
+        if getattr(self, 'base_method', None) == 'DeltaZC':
+            return 'detsw_{0}_{1:04.2f}-{2:04.2f}Hz'.format(
+                self.method, *self.det_filt['freq'])
+        return super().__repr__()
 
     def _set_method_params(self):
         """Set parameters specific to each detection method.
@@ -1366,6 +1835,9 @@ class ImprovedDetectSlowWave(OriginalDetectSlowWave):
         # (hstack(data(chan=chan)) then a demean that allocates a new array),
         # so it never mutates the caller's segment in place.
 
+        if getattr(self, 'base_method', None) == 'DeltaZC':
+            return self._call_deltazc(data)
+
         if self.method in self.MASSIMINI_METHODS:
             events = OriginalDetectSlowWave.__call__(
                 self._permissive_search(), data)
@@ -1553,7 +2025,33 @@ class ImprovedDetectKComplex(ImprovedDetectSlowWave):
 #: Ngo2015 and Staresina2015 compute their per-channel cut-offs as local
 #: variables inside Wonambi and do not return them, so only the FACTOR /
 #: PERCENTILE is recorded. CIRUS returns no thresholds at all.
-THRESHOLD_UNITS = {
+class _ThresholdUnits(dict):
+    """``THRESHOLD_UNITS`` with DeltaZC tokens resolved to one entry.
+
+    Every DeltaZC token (``'DeltaZC-P75'``, ``'DeltaZC-F24.5'``, ...) is a
+    stored method name of its own, but all of them share the ``'DeltaZC'``
+    entry. Lookups by token therefore work everywhere a method is looked up
+    (``THRESHOLD_UNITS.get(method)``, ``method in THRESHOLD_UNITS``,
+    ``THRESHOLD_UNITS[method]``) without listing every possible token.
+    """
+
+    @staticmethod
+    def _key(key):
+        if (isinstance(key, str) and key.startswith('DeltaZC-')):
+            return 'DeltaZC'
+        return key
+
+    def __getitem__(self, key):
+        return dict.__getitem__(self, self._key(key))
+
+    def __contains__(self, key):
+        return dict.__contains__(self, self._key(key))
+
+    def get(self, key, default=None):
+        return dict.get(self, self._key(key), default)
+
+
+THRESHOLD_UNITS = _ThresholdUnits({
     'Ferrarelli2007': {
         'units': {'det_value_lo': 'uV', 'sel_value': 'uV'},
         'ratio_allowed': {'det_value_lo': True, 'sel_value': False},
@@ -1616,7 +2114,7 @@ THRESHOLD_UNITS = {
         'det_signal': 'none stored (CIRUS returns no detector values)',
         'scope': 'channel',
     },
-}
+})
 
 _MASSIMINI_THRESHOLDS = {
     'units': {'max_trough_amp': 'uV', 'min_ptp': 'uV',
@@ -1651,6 +2149,21 @@ THRESHOLD_UNITS['Staresina2015'] = {
     'ratio_value': {},
     'det_signal': 'Kaiser FIR low-pass, uV',
     'scope': 'run',
+}
+# DeltaZC (Method Spec 3.1, R6): one threshold per channel in uV on the
+# band-passed signal the event's det_ptp is measured on, so the ratio
+# det_ptp / threshold_uV is a scale ratio (>= 1 by construction). Under F0 the
+# threshold is 0 and threshold_components skips the ratio. n_candidates and
+# so_reference_n are counts, stored for audit (R6, R10).
+THRESHOLD_UNITS['DeltaZC'] = {
+    'units': {'threshold_uV': 'uV', 'n_candidates': 'count',
+              'so_reference_n': 'count'},
+    'ratio_allowed': {'threshold_uV': True, 'n_candidates': False,
+                      'so_reference_n': False},
+    'ratio_value': {'threshold_uV': 'det_ptp'},
+    'det_signal': ('1.25-4.5 Hz zero-phase Butterworth band-pass '
+                   '(butter(3) + sosfiltfilt), uV'),
+    'scope': 'channel',
 }
 
 

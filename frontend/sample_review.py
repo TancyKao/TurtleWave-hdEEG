@@ -8,8 +8,14 @@ and 11) and reads what the GUI needs from ``review_sample_designs`` /
 imports without it.
 """
 
+import inspect
 import json
 import math
+
+try:
+    from frontend import review_theme as _theme
+except ImportError:  # run as a script
+    import review_theme as _theme
 
 #: ``review_samples.flag_components`` token -> words shown after a decision.
 FLAG_WORDS = {'off_band': 'off-band', 'low_prominence': 'low prominence',
@@ -64,7 +70,57 @@ CSV_COLUMNS = ('subject', 'event_type', 'method', 'freq_lower', 'freq_upper',
                'pool_estimate', 'poolable', 'turtlewave_version')
 
 EVENT_PLURAL = {'spindle': 'spindles', 'slow_wave': 'slow waves',
-                'k_complex': 'K-complexes'}
+                'delta_wave': 'delta waves', 'k_complex': 'K-complexes'}
+
+#: Draw dialog heading over the library's refusal when no event of the scope
+#: can be sampled (4.8.0 spec 4d).
+NO_EVENTS_TITLE = 'No events to sample'
+
+
+def is_no_events_error(err):
+    """Whether a draw refusal is the "no event can be sampled" one.
+
+    ``err`` is the exception or its text. By type when the library defines
+    ``review_sampling.NoSampleableEventsError``; otherwise (or for text) by
+    the 4.8.0 wording (``... can be sampled: ...``) or the earlier
+    ``No in-scope events ...``.
+    """
+    if isinstance(err, BaseException):
+        try:
+            cls = getattr(_rs(), 'NoSampleableEventsError', None)
+        except ImportError:
+            cls = None
+        if cls is not None and isinstance(err, cls):
+            return True
+    text = str(err or '')
+    return 'can be sampled:' in text or text.startswith('No in-scope events')
+
+
+#: Draw dialog note of a delta-wave scope: only counted waves are sampled.
+DELTA_DRAW_NOTE = ('Drawn from counted delta waves only; waves inside slow '
+                   'oscillations are not sampled.')
+
+
+def scope_kind(scope):
+    """The kind of a sample scope or design (``delta_wave`` for a DeltaZC
+    method, else its event type), through the library's ``event_kind``."""
+    if not scope:
+        return None
+    et, m = scope.get('event_type'), scope.get('method')
+    try:
+        from turtlewave_hdEEG.utils import event_kind
+    except ImportError:
+        return et
+    return event_kind(et, m)
+
+
+def scope_words(scope):
+    """``delta waves · DeltaZC-P75 1.25–4.5 Hz`` of a sample scope."""
+    k = scope_kind(scope)
+    ev = EVENT_PLURAL.get(k, k)
+    return (f"{ev} · {scope.get('method')} "
+            f"{float(scope.get('freq_lower')):g}–"
+            f"{float(scope.get('freq_upper')):g} Hz")
 
 
 def _rs():
@@ -356,11 +412,14 @@ def reason_counts(labels, reason_label):
 
 
 def report_sentence(name, labels, n_total, reason_label, links=False,
-                    accent='#5a8fce'):
+                    accent=None):
     """``TK reviewed 120 of 120 sampled events: 119 accepted, 1 rejected
     (artefact 1).`` (R5.0); with ``links`` the reasons and ``{u} unsure``
-    are HTML links ``reason:{token}`` / ``unsure``."""
+    are HTML links ``reason:{token}`` / ``unsure``, coloured ``accent``
+    (default: the active theme's ``link`` colour)."""
     import html as _html
+    if accent is None:
+        accent = _theme.THEME['link']
     vals = list(labels.values())
     a = sum(1 for d, _r in vals if d == 'accept')
     r = sum(1 for d, _r in vals if d == 'reject')
@@ -407,7 +466,8 @@ def precision_tip(name):
 
 def report_title(design, reviewer):
     """``Spindles · Moelle2011 11–16 Hz · reviewer TK``."""
-    ev = EVENT_PLURAL.get(design.get('event_type'), design.get('event_type'))
+    kind = scope_kind(design)
+    ev = EVENT_PLURAL.get(kind, kind)
     ev = str(ev)[:1].upper() + str(ev)[1:]
     return (f"{ev} · {design.get('method')} "
             f"{float(design.get('freq_lower')):g}–"
@@ -504,14 +564,37 @@ def csv_rows(design, frames, threshold, estimate):
 # Draw preview
 # ---------------------------------------------------------------------------
 
-def prepare(conn, scope):
+def _accepts(fn, name):
+    """Whether ``fn`` takes the keyword ``name`` (an older library may not)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def channels_kw(fn, recording_channels):
+    """``{'recording_channels': [...]}`` when ``fn`` accepts it and a list is
+    known, else ``{}``: the recording's full channel list decides the montage
+    (4.8.0 spec 4e) on a library that supports it, and an older library is
+    called as before."""
+    if recording_channels is None or not _accepts(fn, 'recording_channels'):
+        return {}
+    return {'recording_channels': list(recording_channels)}
+
+
+def prepare(conn, scope, recording_channels=None):
     """The scope's population read once, when the library offers
     ``review_sampling.prepare_population`` (else ``None``). Raises
-    ``ValueError`` as the draw would."""
+    ``ValueError`` as the draw would.
+
+    ``recording_channels`` (the recording's channel labels) is passed on only
+    when the library accepts it."""
     fn = getattr(_rs(), 'prepare_population', None)
     if fn is None:
         return None
-    return fn(conn, scope=dict(scope))
+    return fn(conn, scope=dict(scope), **channels_kw(fn, recording_channels))
 
 
 def prepared_subject(prepared):
@@ -529,9 +612,12 @@ def prepared_subject(prepared):
     return getattr(prepared, 'subject', None)
 
 
-def preview(conn, scope, n_total, seed, n_shared=30, prepared=None):
+def preview(conn, scope, n_total, seed, n_shared=30, prepared=None,
+            recording_channels=None):
     """What Draw would draw, from the library's ``preview_allocation``
     (reads only). Raises ``ValueError`` as the draw would.
+    ``recording_channels`` is passed on only when the library accepts it and
+    no ``prepared`` population is given (that one already fixed it).
 
     Returns
     -------
@@ -540,8 +626,10 @@ def preview(conn, scope, n_total, seed, n_shared=30, prepared=None):
         stage order; totals; the library's preview dict (``subject``,
         ``flag_available``, ``exists``, ``sample_id`` …).
     """
-    kw = {'prepared': prepared} if prepared is not None else {}
-    pv = _rs().preview_allocation(conn, scope=dict(scope),
+    fn = _rs().preview_allocation
+    kw = ({'prepared': prepared} if prepared is not None
+          else channels_kw(fn, recording_channels))
+    pv = fn(conn, scope=dict(scope),
                                   n_total=int(n_total), seed=int(seed),
                                   n_shared=int(n_shared), **kw)
     flag = bool(pv['flag_available'])

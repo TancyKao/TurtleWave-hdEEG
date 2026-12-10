@@ -25,7 +25,13 @@ cp neural_events.db neural_events.db.bak-pre-4.6.3
   (0.1, 4) Hz. The old default (0.1, 4) ran Ngo2015 and Staresina2015 with a
   4 Hz low-pass. New helpers in `turtlewave_hdEEG.utils`: `published_sw_band`,
   `published_sw_duration`, `resolve_sw_frequency`, `PUBLISHED_BAND_SW_METHODS`,
-  `DEFAULT_MASSIMINI_SW_BAND`.
+  `DEFAULT_MASSIMINI_SW_BAND`. For these two methods the upper bound of
+  `frequency` replaces the published low-pass and the lower bound is not applied;
+  the duration gate stays at the published value. A `Staresina2015` run given
+  `1-4.5Hz` therefore finds 0.8 to 2 s waves, not delta waves, and is not a
+  standard run (its filter and top-25% threshold differ). Do not analyse it as
+  delta activity or pool it with runs at the published band. Delta waves have their own
+  method, see [How to detect and review delta waves](detect-delta-waves.md).
 - **`ParalKC.detect_kcomplexes` criteria default to `None`**, meaning the
   method's own: `AASM/Massimini2004` is unchanged ((0.25, 1.0) s, -40 µV,
   75 µV); `Massimini2004` now uses (0.3, 1.0) s, -80 µV, 140 µV. Before, the AASM

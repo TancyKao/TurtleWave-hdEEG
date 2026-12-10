@@ -137,8 +137,11 @@ More negative/higher values make detection more stringent.
 
 **Method Selection:**
 
-The method dropdown offers `Massimini2004`, `AASM/Massimini2004`, `Ngo2015`
-and `Staresina2015`. `Ngo2015` and `Staresina2015` show different controls —
+The method dropdown offers `Massimini2004`, `AASM/Massimini2004`, `Ngo2015`,
+`Staresina2015` and `DeltaZC`. `DeltaZC` detects delta waves of 1.25 to 4.5 Hz
+and has its own controls; see
+[How to detect and review delta waves](detect-delta-waves.md). `Ngo2015` and
+`Staresina2015` show different controls —
 a **Lowpass Filter** group and a **Slow Wave Duration** group (`min_dur` /
 `max_dur`) instead of trough duration and amplitude thresholds. Two
 limitations to know about on those two methods:
@@ -204,25 +207,44 @@ slow_waves = event_processor.detect_slow_waves(
     # p2p_thresh=75.0 is a deliberately LOOSER floor than the paper (roughly
     # half its peak-to-peak criterion), not the published method.
     stage=['NREM2', 'NREM3'],
-    reject_types=['Artefact', 'Arousal', 'Move'],  # the 4.4 default; pass explicitly to pin it
+    reject_types=['Artefact'],  # the 4.8.0 default; pass explicitly to pin it
     json_dir='wonambi/sw_results',
     subject='sub-001',
 )
 ```
 
-`method` also accepts `'AASM/Massimini2004'`, `'Ngo2015'`, or `'Staresina2015'`.
+!!! warning "`Ngo2015` and `Staresina2015` set their threshold from the whole analysed signal"
+    The slow-wave entries of `turtlewave_hdEEG.utils.WHOLE_SIGNAL_THRESHOLD_METHODS`
+    are `Ngo2015`, `Staresina2015` and `DeltaZC` with the percentile or MAD
+    rule. `Massimini2004` and `AASM/Massimini2004` use fixed microvolt
+    cut-offs and are not affected. With an affected method, `Arousal` not
+    excluded and scored arousals in the analysed stages, the run logs one
+    WARNING that ends `Arousals can raise the threshold and hide slow waves.
+    To exclude them pass reject_types=['Artefact', 'Arousal'].` It counts events
+    named exactly `Arousal` and does not subtract arousal time that `Artefact`
+    already covers. See
+    [When to add Arousal](upgrade-to-4.8.0.md#when-to-add-arousal) for the full
+    text.
+
+`method` also accepts `'AASM/Massimini2004'`, `'Ngo2015'`, or `'Staresina2015'`,
+or a `DeltaZC` token for delta waves (see
+[How to detect and review delta waves](detect-delta-waves.md)).
 `polar='opposite'` is available for inverted-reference recordings.
 
 !!! note "`reject_types` replaces `reject_artifacts`/`reject_arousals`"
     Since 4.4, the annotation event types excluded from detection (and from
     the density denominator) are a single `reject_types` list, not two
-    booleans. The default is `['Artefact', 'Arousal', 'Move']` — `Move` is new
-    in 4.4 and matters here specifically: a movement annotation marks
-    mechanical, non-neural signal, which is exactly the failure mode an
-    amplitude-threshold slow-wave detector is vulnerable to. `Resp` and
-    `Snore` remain opt-in. `reject_artifacts=True` / `reject_arousals=True`
-    still work as deprecated shims but cannot express `Move`; use
-    `reject_types` for anything beyond the default. See
+    booleans. The default is `['Artefact']` since 4.8.0 (4.4 to 4.7:
+    `['Artefact', 'Arousal', 'Move']`). `Move` is worth considering here
+    specifically: a movement annotation marks mechanical, non-neural signal,
+    which is exactly the failure mode an amplitude-threshold slow-wave detector
+    is vulnerable to, so pass `reject_types=['Artefact', 'Move']` if your
+    annotations carry it. `Arousal`, `Resp` and `Snore` are opt-in too.
+    `reject_artifacts=True` / `reject_arousals=True` still work as deprecated
+    shims but cannot express `Move`; use `reject_types` for anything beyond the
+    default. A run that relied on the default now excludes less time, so its
+    counts differ from a 4.4 to 4.7 run: see
+    [Upgrade to 4.8.0](upgrade-to-4.8.0.md). See
     [Which events are rejected by default, and why](../explanation/overview.md#which-annotation-events-are-rejected-by-default).
 
 ### Choosing the detection band
@@ -249,6 +271,20 @@ separately.
     a 4 Hz low-pass and stored `0.1-4Hz`, not their published band. Events
     detected with default arguments differ from a 4.6.3 run. See
     [Upgrade to 4.6.3](upgrade-to-4.6.3.md).
+
+!!! warning "Staresina2015 and Ngo2015 do not detect delta waves, even with a 1 to 4.5 Hz band"
+    The upper bound you pass as `frequency` replaces the published low-pass of
+    `Staresina2015` (1.25 Hz) and `Ngo2015` (3.5 Hz). The lower bound is not
+    applied. The duration gate stays at the published zero-crossing interval,
+    0.8 to 2.0 s for `Staresina2015` and 0.833 to 2.0 s for `Ngo2015`. A
+    `Staresina2015` run labelled `1-4.5Hz` therefore still finds waves of 0.8 to
+    2 s, which are not delta waves. It is also not a standard `Staresina2015`
+    run: the filter differs, so the top-25% amplitude threshold differs too. Do
+    not pool it with runs at the published band. **Results from an
+    earlier run labelled that way must not be analysed as delta activity.** To
+    detect delta waves use `DeltaZC`, see
+    [How to detect and review delta waves](detect-delta-waves.md) and
+    [About delta wave events](../explanation/delta-wave-events.md).
 
 To read the band yourself:
 
@@ -303,7 +339,7 @@ from turtlewave_hdEEG.density import event_density, format_density_table
 density_df = event_density(
     existing_db_in('wonambi'), event_type='slow_wave', method='Massimini2004',
     stage=['NREM2', 'NREM3'], subject='sub-001',
-    reject_types=['Artefact', 'Arousal', 'Move'],  # must match the detection call
+    reject_types=['Artefact'],  # must match the detection call
 )
 print(format_density_table(density_df))
 ```

@@ -66,6 +66,9 @@ def check(item, label, ok, detail=""):
 
 
 app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+# the saved theme (TW_REVIEW_THEME=dark runs these checks in dark)
+THEME_NAME = rg.apply_theme_from_settings()
+print(f"  review theme: {THEME_NAME}", file=sys.__stdout__, flush=True)
 rng = np.random.default_rng(11)
 RUN = 'run-fixture'
 
@@ -616,7 +619,8 @@ check('46b', "[real screen] All stages cells equal the pooled region value, "
 check('47a', "[173] rule 80 % with a group at 53 %: the verdict names it, "
       "in the warn colour", dlg.verdict.text()
       == 'Check frontal · NREM3 (53 %): below 80 %.'
-      and dlg.verdict_level == 'warn' and '#e0a334' in dlg.verdict.styleSheet(),
+      and dlg.verdict_level == 'warn'
+      and rg.THEME['warn'] in dlg.verdict.styleSheet(),
       repr(dlg.verdict.text()))
 # the verdict wording on synthetic frames [173, ruling]
 def frame(groups):
@@ -1211,7 +1215,7 @@ check('161', "[161] sample mode, sample event: after A only Accept is "
       "checked; Esc returns to Accept only",
       saved161 == {'accept': True, 'reject': False, 'unsure': False}
       and armed161[0] == saved161
-      and armed161[1] == rg.EventDecisionPanel.ARMED_QSS
+      and armed161[1] == rg.EventDecisionPanel.armed_qss()
       and back161 == saved161, repr((saved161, armed161, back161)))
 press(win, Qt.Key_Z, Qt.ControlModifier)
 t = panel_text()

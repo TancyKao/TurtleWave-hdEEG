@@ -14,7 +14,8 @@ from turtlewave_hdEEG import event_metrics
 from turtlewave_hdEEG.extensions import detection_threshold_values
 from turtlewave_hdEEG.utils import (derive_subject, resolve_reject_types,
                                     resolve_cat,
-                                    warn_interpolated_channels)
+                                    warn_interpolated_channels,
+                                    warn_arousals_in_whole_signal_threshold)
 from turtlewave_hdEEG.eventprocessor import (_build_epoch_lookup,
                                              assert_scoring_covers_stages)
 
@@ -166,7 +167,9 @@ class ParalKC:
             Annotation event types whose time is excluded from detection AND
             from the density denominator. ``None`` (default) uses
             :data:`turtlewave_hdEEG.utils.DEFAULT_REJECT_TYPES` --
-            ``('Artefact', 'Arousal', 'Move')`` from 4.4.
+            ``('Artefact',)`` from 4.8 (4.4 to 4.7:
+            ``('Artefact', 'Arousal', 'Move')``). ``'Arousal'`` and ``'Move'``
+            are opt-in.
 
             ``'Resp'`` is a legitimate opt-in here and nowhere else by default:
             respiratory events evoke K-complexes at termination, so a study of
@@ -310,12 +313,21 @@ class ParalKC:
         # fetch(), recorded in detection_runs and used to key the analysed_time
         # denominator, so numerator and denominator cannot describe different
         # time.
+        # Whether the caller named no set at all, so the guard can say the
+        # 4.8 default change is why a re-run now differs from a 4.4-4.7 run.
+        reject_types_defaulted = (reject_types is None
+                                  and reject_artifacts is None
+                                  and reject_arousals is None)
         reject_types = list(resolve_reject_types(
             reject_types, reject_artifacts, reject_arousals,
             logger_=self.logger))
         self.logger.info(
             "Excluding %s time from detection and from the density "
             "denominator.", ", ".join(reject_types) or "no event types")
+        # Once per call: arousals left in move a whole-signal threshold.
+        warn_arousals_in_whole_signal_threshold(
+            methods, reject_types, self.annotations, stage, 'K-complexes',
+            logger_=self.logger)
 
         # Two forms of the method, deliberately kept apart:
         #   method_db  - canonical, UNESCAPED ('AASM/Massimini2004'), for
@@ -514,7 +526,8 @@ class ParalKC:
                     db_conn, self.EVENT_TYPE, methods, frequency[0],
                     frequency[1], stage_token=stages_str, channels=chan,
                     replace_channels=replace_channels, db_path=db_path,
-                    logger=self.logger, reject_types=list(reject_types))
+                    logger=self.logger, reject_types=list(reject_types),
+                    reject_types_defaulted=reject_types_defaulted)
 
                 # Refuse channels whose events of this scope were detected
                 # under another scoring (staging or rejection events changed):

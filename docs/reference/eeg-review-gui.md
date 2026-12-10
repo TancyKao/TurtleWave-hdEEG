@@ -44,10 +44,23 @@ Two tabs, plus two docks:
 ## Channel Marks and Defaults
 
 - A channel the file names as interpolated (`header['interp_channels']`) is
-  listed in the Filters dock with a trailing ` ~` and the tooltip
-  "Interpolated channel (reconstructed from neighbours by the cleaning
-  pipeline)". The channel name used for lookups is unchanged.
+  listed in the Filters dock with a trailing ` ~`. The channel name used for
+  lookups is unchanged.
 - An excluded channel shows `× excluded` in the Status column.
+- Since 4.8.0 one tooltip explains every mark a channel carries, one line per
+  mark, in the order interpolated, excluded, queued. It shows on the channel's
+  row in the Filters dock and on the Channel and Status cells of the QC table
+  (the Channel cell only for an interpolated channel). The lines read:
+
+    ```text
+    ~  Interpolated: its signal was rebuilt from neighbouring channels by the cleaning pipeline, not recorded.
+    ⚑  Excluded: left out of review samples, the re-run export, the flag statistics and the topography. Its events and density are not changed.
+    ↻  Queued for re-detection: File ▸ Export re-run package… writes it to the re-run list.
+    ```
+
+- Since 4.8.0 the status bar ends with the running version (`v4.8.0`), with the
+  tooltip `TurtleWave hdEEG version`. **Help ▸ About** names the version and
+  the documentation address. Both are left out when the version cannot be read.
 - The waveform channels open as `E112`, `E118`, `Cz` when all three exist (EGI
   nets). Otherwise they are those of `Cz`, `Fz`, `Pz` that exist, topped up to
   three from the start of the list. Channels the file types as non-EEG are
@@ -63,7 +76,7 @@ Two tabs, plus two docks:
 | File | Open EEG File…, Open Database…, Open Annotation File…, separator, Export re-run package…, separator, Exit |
 | Edit | Flag selected channel for re-detect (`F`) |
 | Review | Reviewer name…, Show other reviewers (checkable, off at every launch), the review-sample entries (Draw review sample…, Resume review sample, Exit review sample), Precision report… and Precision rule… |
-| View | Outlier threshold…, toggle Filters dock / Topography & detail dock |
+| View | Outlier threshold…, toggle Filters dock / Topography & detail dock, and the theme pair **Light theme** / **Dark theme** (see [Theme](#theme)) |
 | Analysis | Refresh QC dashboard |
 | Export | Export QC report…, Export Re-run Package…, Export Figure… |
 | Help | Keyboard shortcuts…, What the event figures mean, Design notes, About |
@@ -362,7 +375,7 @@ See [Decide whether an event is genuine](../how-to/decide-if-an-event-is-genuine
   here, not artefacts from the scoring file.
 - **Show events** is a row above the raw trace; see below.
 - The strip legend reads `grey bars = events per epoch · red = amplitude outliers
-  · purple = excluded time · white line = current epoch`, with ` · blue ticks = sample events` in sample mode and ` · grey ticks below = epochs with shown events` while Show events filters.
+  · purple = excluded time · blue band = current epoch`, with ` · blue ticks = sample events` added in sample mode and ` · marks along the bottom = epochs with shown events` added while Show events filters. In sample mode the outlier entry is left out: `grey bars = events per epoch · purple = excluded time · blue band = current epoch`.
 
 ## Decision Controls
 
@@ -496,6 +509,28 @@ Selecting an event: click its band on the raw trace, the filtered trace or the
 ticker. A click selects the event containing the time, or the one whose nearest
 edge is within 0.3 s.
 
+## Theme
+
+The **View** menu holds two items, **Light theme** and **Dark theme**, an exclusive pair: exactly one is ticked. The light theme is the default, so a reader who has never chosen opens the review GUI in light, with no notice. The dark theme looks as the review GUI did before 4.8.0.
+
+The choice is saved in the application settings (key `review/theme`) and applies the next time the review GUI is opened; the window that is open does not change. After you pick a theme the status bar says which of two things holds. If you picked the theme the window is not drawn in:
+
+```text
+The {name} theme applies the next time you open the review GUI.
+```
+
+If you picked the theme the window is already drawn in:
+
+```text
+The {name} theme is in use.
+```
+
+`{name}` is `light` or `dark`, so the messages read, for example, `The dark theme applies the next time you open the review GUI.` and `The light theme is in use.` While the pointer is on either item, the status bar shows `Colours of the review GUI. A change applies the next time you open it.`
+
+**Export ▸ Export Figure…** writes what is on screen, so a figure follows the theme in use: on a white background in the light theme (the default) and on a dark one in the dark theme.
+
+Screenshots in this documentation were taken in the dark theme, before the light default. The meaning of colours is the same in both themes; shades differ.
+
 ## Status Bar
 
 Left to right: `Reviewer: TK` (or `not set`); the position (`PPOz · epoch 3 / 40`
@@ -506,8 +541,12 @@ a message when the library has no review store); and the re-detect queue count.
 Decision confirmations appear as temporary messages.
 
 Under the epoch strip a legend reads `grey bars = events per epoch · red =
-amplitude outliers · purple dashes = excluded time · white line = current
-epoch`, with ` · blue ticks = sample events` in sample mode.
+amplitude outliers · purple = excluded time · blue band = current epoch`. In
+sample mode the outlier entry is dropped and ` · blue ticks = sample events` is
+appended: `grey bars = events per epoch · purple = excluded time · blue band =
+current epoch · blue ticks = sample events`. While the **Show events** filter
+hides something, ` · marks along the bottom = epochs with shown events` is
+appended.
 
 ## Neighbours and Physiology
 
@@ -559,8 +598,15 @@ anyway** to proceed, or **Cancel** (the default) and change it in the sample
 (**Review ▸ Resume review sample**).
 
 `Draw sample…` opens a dialog with sample size (default 120), seed and a
-preview of events per region and stage. Drawing again keeps the previous sample
-and its decisions. Every reviewer who presses **Resume sample** gets the full
+preview of events per region and stage. Nothing is written until you press
+**Draw**: since 4.8.0 opening the dialog and pressing **Cancel** leave the
+database unchanged. When no event of the scope can be sampled, the dialog shows
+the heading `No events to sample` over a message in words, for example `None of
+the 40 events of spindles · Moelle2011 11–13 Hz can be sampled: 40 on channels
+outside the five scalp regions. The sample needs events on frontal, central,
+parietal, temporal or occipital channels in NREM2 or NREM3.` The entries of the
+**Review** menu that need a sample are enabled only while they apply. Drawing
+again keeps the previous sample and its decisions. Every reviewer who presses **Resume sample** gets the full
 sample; the 30 shared events are a subset used for agreement.
 
 ## Precision Report

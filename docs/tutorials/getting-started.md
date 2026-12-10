@@ -50,7 +50,7 @@ Take a moment to familiarize yourself with the layout:
 
 ![TurtleWave GUI Setup tab with data loaded](../images/gui_setup_tab_v4.6.0.png)
 
-*The Setup tab after a recording has been loaded.*
+*The Setup tab after a recording has been loaded. This screenshot predates 4.8.0: in 4.8.0 and later only Artefact is ticked by default in Excluded event types, and Arousal and Movement are not.*
 
 The numbered markers in the screenshot are:
 
@@ -58,10 +58,11 @@ The numbered markers in the screenshot are:
 2. **Output Directory**: the folder where results are written.
 3. **Annotation File (Optional)**: an existing Wonambi XML file with sleep stages.
    Leave it empty if you are going to generate one in Step 3.
-4. **Excluded event types**: time marked with a ticked type (here Artefact,
-   Arousal and Movement) is not searched for events and is left out of the
-   density denominator. Respiratory and Snoring are unticked. **Restore
-   defaults** returns to the standard selection.
+4. **Excluded event types**: time marked with a ticked type is not searched for
+   events and is left out of the density denominator. Since 4.8.0 only Artefact
+   is ticked by default (this screenshot predates 4.8.0 and also shows Arousal
+   and Movement ticked). **Restore defaults** returns to the standard
+   selection.
 5. **Dataset Information**: what the loader read from the file, including the
    recording start and end, signal duration, sampling rate, channel counts, the
    reference and the interpolated channels.
@@ -135,7 +136,8 @@ stays greyed out until the file exists.
     - **Arousals** - Brief awakenings that fragment sleep
     - **Sleep stages** - Wake, N1, N2, N3, and REM periods
 
-    By default, detection skips time marked Artifact, Arousal, or Movement.
+    By default, detection skips time marked Artifact (4.8.0 and later; earlier
+    versions also skipped Arousal and Movement).
     See
     [Which events are rejected by default, and why](../explanation/overview.md#which-annotation-events-are-rejected-by-default)
     if you want to change that.

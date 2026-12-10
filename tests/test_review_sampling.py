@@ -355,6 +355,174 @@ def test_egi256_draw():
           f"design region_map='egi256': OK")
 
 
+EGI256_LABELS = [f'E{i}' for i in range(1, 257)]
+PART_256 = ['E85', 'E110', 'E111']
+NEEDS = ("The sample needs events on frontal, central, parietal, temporal "
+         "or occipital channels in NREM2 or NREM3.")
+
+
+def _hint(top):
+    # Spec 4e as corrected at sign-off 2026-12-09, character for character.
+    return (f"These channels are numbered E1 to E{top}, so TurtleWave cannot "
+            f"tell which EGI net they come from. If the recording is a "
+            f"HydroCel GSN 256 net and its EEG file is not open, open it so "
+            f"TurtleWave can see the whole net. EGI 64 and 128 nets need "
+            f"their channels mapped to 10-20 names.")
+
+
+def _refusal(fn, *args, **kw):
+    """Message of the ValueError ``fn`` raises (fails if it draws)."""
+    try:
+        fn(*args, **kw)
+    except ValueError as err:
+        return err
+    raise AssertionError(f"{fn.__name__} did not refuse")
+
+
+def _assert_plain(text):
+    assert 'can be sampled:' in text, text
+    bad = [c for c in "{}'" if c in text]
+    assert not bad, (bad, text)
+
+
+def test_partial_egi256_recording_channels():
+    """Part of a 256 net samples when the recording's channels are given
+    (4.8.0 spec 4e); without them the draw refuses as before."""
+    from turtlewave_hdEEG.utils import region_map
+    conn = make_db(tmpdb(), labels=PART_256, per_channel=40)
+    n = 3 * 40
+    # Without the list: refused exactly as before, now in words + new hint
+    err = _refusal(rs.draw_review_sample, conn, run_id='run-B')
+    assert isinstance(err, rs.NoSampleableEventsError)
+    _assert_plain(str(err))
+    want = (f"None of the {n} events of spindles · Moelle2011 11–16 Hz can be "
+            f"sampled: {n} on channels outside the five scalp regions. "
+            f"{NEEDS} {_hint(111)}")
+    assert str(err) == want, str(err)
+    assert err.out_of_scope == {'region:other': n}, err.out_of_scope
+    _refusal(rs.prepare_population, conn, run_id='run-B')
+    _refusal(rs.preview_allocation, conn, run_id='run-B')
+    # 129-channel recording list: still unknown, hint names E129
+    egi129 = [f'E{i}' for i in range(1, 130)]
+    err = _refusal(rs.draw_review_sample, conn, run_id='run-B',
+                   recording_channels=egi129)
+    assert str(err).endswith(_hint(129)), str(err)
+    print("  E85/E110/E111 without the list (and with 129): refused, hint "
+          "E1 to E111 / E129: OK")
+
+    # With the 256 list: E85 central, E110 parietal, E111 out (face ring)
+    reg = region_map(PART_256, recording_channels=EGI256_LABELS)
+    prep = rs.prepare_population(conn, run_id='run-B',
+                                 recording_channels=EGI256_LABELS)
+    assert prep['n_population'] == n and prep['n_in_scope'] == 80, prep[
+        'n_in_scope']
+    pv = rs.preview_allocation(conn, run_id='run-B', n_total=40,
+                               recording_channels=EGI256_LABELS)
+    pv2 = rs.preview_allocation(conn, n_total=40, prepared=prep)
+    assert pv['sample_id'] == pv2['sample_id']
+    by_region = Counter()
+    for c in pv['cells']:
+        by_region[c['region']] += c['N_h']
+    assert dict(by_region) == {'central': 40, 'parietal': 40}, by_region
+    assert all(c['n_h'] > 0 for c in pv['cells'])
+    assert pv['n_out_of_scope'] == {'region:other': 40}
+    assert pv['design']['region_map'] == 'egi256'
+    assert not _cols_exist(conn, 'review_sample_designs')
+    sid = rs.draw_review_sample(conn, run_id='run-B', n_total=40,
+                                recording_channels=EGI256_LABELS)
+    assert sid == pv['sample_id']
+    rows = conn.execute("SELECT channel, region FROM review_samples WHERE "
+                        "sample_id = ?", (sid,)).fetchall()
+    assert rows and all(reg[c] == r for c, r in rows), rows[:5]
+    assert {r for _, r in rows} == {'central', 'parietal'}
+    # top-up re-reads the population with the design's region map
+    added = rs.top_up_region(conn, sid, 'central')
+    assert added > 0, added
+    conn.close()
+    print(f"  E85/E110/E111 with the 256 list: central 40 + parietal 40 "
+          f"previewed, {len(rows)} drawn, top-up {added}: OK")
+
+    # A full-256 scope: the list changes nothing (same design, same id)
+    conn = make_db(tmpdb(), labels=EGI256_LABELS, per_channel=2)
+    a = rs.preview_allocation(conn, run_id='run-B')
+    b = rs.preview_allocation(conn, run_id='run-B',
+                              recording_channels=EGI256_LABELS)
+    assert a['sample_id'] == b['sample_id'] and a['cells'] == b['cells']
+    conn.close()
+    # 10-20 names: the list changes nothing
+    conn = make_db(tmpdb())
+    a = rs.preview_allocation(conn, run_id='run-B')
+    b = rs.preview_allocation(conn, run_id='run-B',
+                              recording_channels=CHANNELS + ['Oz', 'ECG'])
+    assert a['sample_id'] == b['sample_id'] and a['cells'] == b['cells']
+    assert 'region_map' not in b['design']
+    conn.close()
+    print("  full 256 scope and 10-20 scope: same sample id with or without "
+          "the list: OK")
+
+
+def _cols_exist(conn, table):
+    return bool(rs._cols(conn, table))
+
+
+def test_no_events_message():
+    """Draw refusal names its counts in words (4.8.0 spec 4d)."""
+    head = "None of the {n} events of {ev} · {m} 11–16 Hz can be sampled: "
+    # 1. outside the five regions (10-20 names: no EGI hint)
+    conn = make_db(tmpdb(), labels=['Nz', 'M1'], per_channel=10)
+    msg = str(_refusal(rs.draw_review_sample, conn, run_id='run-B'))
+    _assert_plain(msg)
+    assert msg == (head.format(n=20, ev='spindles', m='Moelle2011')
+                   + f"20 on channels outside the five scalp regions. {NEEDS}"
+                   ), msg
+    conn.close()
+    print(f"  outside regions: {msg}")
+    # 2. other stages
+    conn = make_db(tmpdb(), labels=['Cz', 'Pz'], per_channel=10)
+    conn.execute("UPDATE events SET epoch_stage = 'NREM1' WHERE channel='Cz'")
+    conn.execute("UPDATE events SET epoch_stage = 'REM' WHERE channel='Pz'")
+    conn.commit()
+    msg = str(_refusal(rs.draw_review_sample, conn, run_id='run-B'))
+    _assert_plain(msg)
+    assert msg == (head.format(n=20, ev='spindles', m='Moelle2011')
+                   + f"20 in other stages (NREM1, REM). {NEEDS}"), msg
+    print(f"  other stages: {msg}")
+    # 3. excluded channels
+    msg = str(_refusal(rs.draw_review_sample, conn, run_id='run-B',
+                       exclude_channels=['Cz', 'Pz']))
+    _assert_plain(msg)
+    assert msg == (head.format(n=20, ev='spindles', m='Moelle2011')
+                   + f"20 on excluded channels. {NEEDS}"), msg
+    conn.close()
+    print(f"  excluded channels: {msg}")
+    # 4. inside slow oscillations (DeltaZC scope), and all four together
+    conn = make_db(tmpdb(), labels=['Cz', 'Pz', 'Fz', 'Nz', 'O1'],
+                   per_channel=10)
+    conn.execute("ALTER TABLE events ADD COLUMN so_overlap INTEGER")
+    conn.execute("UPDATE events SET event_type = 'slow_wave', "
+                 "method = 'DeltaZC-top25', so_overlap = 1")
+    conn.commit()
+    msg = str(_refusal(rs.draw_review_sample, conn, run_id='run-B'))
+    _assert_plain(msg)
+    assert msg == (head.format(n=50, ev='delta waves', m='DeltaZC-top25')
+                   + f"50 inside slow oscillations. {NEEDS}"), msg
+    print(f"  inside slow oscillations: {msg}")
+    conn.execute("UPDATE events SET so_overlap = 0 WHERE channel != 'O1'")
+    conn.execute("UPDATE events SET epoch_stage = 'Wake' WHERE channel='Cz'")
+    conn.commit()
+    err = _refusal(rs.draw_review_sample, conn, run_id='run-B',
+                   exclude_channels=['Pz', 'Fz'])
+    msg = str(err)
+    _assert_plain(msg)
+    assert msg == (head.format(n=50, ev='delta waves', m='DeltaZC-top25')
+                   + "10 on channels outside the five scalp regions, "
+                   "10 in other stages (Wake), 20 on excluded channels, "
+                   f"10 inside slow oscillations. {NEEDS}"), msg
+    assert isinstance(err, ValueError)
+    conn.close()
+    print(f"  all four parts: {msg}")
+
+
 def _label_all(conn, sid, reviewer, rule, uuids=None):
     rows = rs._sample_rows(conn, sid)
     for r in rows:
@@ -874,6 +1042,8 @@ TESTS = [
     test_draw_scope_idempotent_and_redraw,
     test_refusals_and_legacy,
     test_egi256_draw,
+    test_partial_egi256_recording_channels,
+    test_no_events_message,
     test_precision_from_reviews,
     test_partial_review_and_order,
     test_top_up,

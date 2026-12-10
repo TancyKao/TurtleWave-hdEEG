@@ -118,7 +118,11 @@ test_min_isolation = 1.0                  # seconds between successive KC trough
 # events evoke K-complexes at termination, so a study of SPONTANEOUS KC density
 # in sleep-disordered breathing has reason to mask them -- but an evoked KC is a
 # real cortical response, not an artefact, so state the choice in the methods.
-reject_types = ['Artefact', 'Arousal', 'Move']
+# 4.8 default: Artefact only. Add 'Arousal' and/or 'Move' to exclude them
+# too (4.4-4.7 excluded both by default). To add rows to a database made
+# by 4.4-4.7 for the same scope, use that run's set: ['Artefact',
+# 'Arousal', 'Move'].
+reject_types = ['Artefact']
 
 
 # 5. Run detection -----------------------------------------------------

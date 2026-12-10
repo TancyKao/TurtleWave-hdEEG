@@ -892,7 +892,7 @@ def backfill_analysed_time(conn, db_path, annot_path, dataset_path=None,
     """
     from turtlewave_hdEEG import CustomAnnotations
     from turtlewave_hdEEG.utils import (derive_subject, reject_key,
-                                        DEFAULT_REJECT_TYPES)
+                                        PRE_4_8_DEFAULT_REJECT_TYPES)
 
     annotations = CustomAnnotations(annot_path)
     dataset = None
@@ -936,12 +936,17 @@ def backfill_analysed_time(conn, db_path, annot_path, dataset_path=None,
                 settings.add(reject_key(
                     (['Artefact'] if ra else []) + (['Arousal'] if ro else [])))
     if not settings:
-        default_key = reject_key(DEFAULT_REJECT_TYPES)
+        # Pinned to the 4.4-4.7 default, not the live DEFAULT_REJECT_TYPES:
+        # this script migrates OLD rows, and the 4.8 default change must not
+        # silently change which denominator it back-fills for them.
+        default_key = reject_key(PRE_4_8_DEFAULT_REJECT_TYPES)
         LOG.warning(
             "detection_runs records no reject set, so the denominator is "
-            "computed for the library default (%s). If those runs used a "
-            "different set, density will report the denominator as missing "
-            "rather than give a wrong number.", default_key)
+            "computed for the 4.4 to 4.7 library default (%s). If those runs "
+            "used a different set (4.3 and earlier defaulted to Artefact and "
+            "Arousal), this denominator does not describe them, and an "
+            "unqualified density read will still use it because it is the "
+            "only set stored.", default_key)
         settings = {default_key}
 
     written = {}

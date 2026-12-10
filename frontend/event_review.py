@@ -16,6 +16,84 @@ import re
 import numpy as np
 import pandas as pd
 
+try:
+    from frontend import review_theme as _theme
+except ImportError:  # run as a script
+    import review_theme as _theme
+
+# ---------------------------------------------------------------------------
+# Theme (View menu of the review GUI; 4.8.0 spec, section 13)
+# ---------------------------------------------------------------------------
+
+THEME_LIGHT_ACTION = 'Light theme'
+THEME_DARK_ACTION = 'Dark theme'
+THEME_ACTION_TIP = ('Colours of the review GUI. A change applies the next '
+                    'time you open it.')
+#: status bar after picking the theme the window is not drawn in
+THEME_NEXT_OPEN_STATUS = ('The {name} theme applies the next time you open '
+                          'the review GUI.')
+#: status bar after picking the theme the window is drawn in
+THEME_IN_USE_STATUS = 'The {name} theme is in use.'
+THEME_SETTING_KEY = 'review/theme'
+THEME_DEFAULT = 'light'
+#: WCAG 2 contrast ratio of two colours (review_theme.contrast_ratio)
+contrast_ratio = _theme.contrast_ratio
+
+# ---------------------------------------------------------------------------
+# Version (both GUIs' status bars and About boxes)
+# ---------------------------------------------------------------------------
+
+#: Status-bar tooltip of the version label.
+VERSION_TOOLTIP = 'TurtleWave hdEEG version'
+
+#: Help ▸ About of the review GUI.
+DOCS_URL = 'https://turtlewave-hdeeg.readthedocs.io/en/latest/'
+
+
+def turtlewave_version():
+    """The installed version: ``turtlewave_hdEEG.__version__``, else
+    ``frontend.__version__``, else ``''``."""
+    import importlib
+    for name in ('turtlewave_hdEEG', 'frontend'):
+        try:
+            v = getattr(importlib.import_module(name), '__version__', '')
+        except Exception:
+            continue
+        if v:
+            return str(v)
+    return ''
+
+
+def review_about_text(version):
+    """The review GUI's About text; no ``Version`` line when ``version`` is
+    empty."""
+    head = 'TurtleWave hdEEG · Event Review\n'
+    if version:
+        head += f'Version {version}\n'
+    return f'{head}\nDocumentation: {DOCS_URL}'
+
+
+# ---------------------------------------------------------------------------
+# Channel marks (left dock list and QC table, 4.8.0 spec 3)
+# ---------------------------------------------------------------------------
+
+MARK_INTERP_LINE = ("~  Interpolated: its signal was rebuilt from neighbouring "
+                    "channels by the cleaning pipeline, not recorded.")
+MARK_EXCLUDED_LINE = ("⚑  Excluded: left out of review samples, the re-run "
+                      "export, the flag statistics and the topography. Its "
+                      "events and density are not changed.")
+MARK_QUEUED_LINE = ("↻  Queued for re-detection: File ▸ Export re-run "
+                    "package… writes it to the re-run list.")
+
+
+def channel_marks_tooltip(interpolated, excluded, queued):
+    """One line per mark a channel carries (interpolated, excluded, queued,
+    in that order), joined by newlines; ``''`` with no mark."""
+    return '\n'.join(line for on, line in (
+        (interpolated, MARK_INTERP_LINE), (excluded, MARK_EXCLUDED_LINE),
+        (queued, MARK_QUEUED_LINE)) if on)
+
+
 # ---------------------------------------------------------------------------
 # Reasons
 # ---------------------------------------------------------------------------
@@ -81,9 +159,206 @@ DECISION_TITLE = {'accept': 'Accepted', 'reject': 'Rejected',
                   'unsure': 'Unsure'}
 
 EVENT_PLURAL = {'spindle': 'spindles', 'slow_wave': 'slow waves',
+                'delta_wave': 'delta waves',
                 'k_complex': 'K-complexes', 'pac': 'PAC events'}
 EVENT_SINGULAR = {'spindle': 'spindle', 'slow_wave': 'slow wave',
+                  'delta_wave': 'delta wave',
                   'k_complex': 'K-complex', 'pac': 'PAC event'}
+
+
+# ---------------------------------------------------------------------------
+# Event kinds (DeltaZC, 4.8.0)
+#
+# Delta waves are stored with event type 'slow_wave' and told apart only by
+# their method. The test lives in the library (turtlewave_hdEEG.utils
+# .event_kind); everything here asks it and never looks at a method name.
+# A "kind" is what the review GUI shows and groups by; the stored event type
+# is what channel verdicts, detection_runs and review samples are keyed by.
+# ---------------------------------------------------------------------------
+
+#: Kinds in the order the QC combo lists them and the order "first kind
+#: with rows" is chosen in on open.
+KIND_ORDER = ('slow_wave', 'delta_wave', 'spindle', 'k_complex', 'pac')
+
+#: Kinds stored under another event type. Channel verdicts stay on the
+#: stored type, so excluding a channel for one excludes it for both.
+KIND_STORED_TYPE = {'delta_wave': 'slow_wave'}
+
+_LIB_EVENT_KIND = []
+
+
+def event_kind(event_type, method):
+    """The library's ``event_kind``; the event type unchanged without it.
+
+    Imported on first use so this module stays importable (and cheap to
+    import) without the library.
+    """
+    if not _LIB_EVENT_KIND:
+        try:
+            from turtlewave_hdEEG.utils import event_kind as fn
+        except ImportError:
+            fn = None
+        _LIB_EVENT_KIND.append(fn)
+    fn = _LIB_EVENT_KIND[0]
+    return event_type if fn is None else fn(event_type, method)
+
+
+def stored_event_type(kind):
+    """The ``events.event_type`` a kind is stored under."""
+    return KIND_STORED_TYPE.get(str(kind), str(kind)) if kind else kind
+
+
+def kinds_sharing_verdicts(kind):
+    """Kinds whose channel exclusions are the same rows as ``kind``'s."""
+    stored = stored_event_type(kind)
+    return tuple(k for k in KIND_ORDER if stored_event_type(k) == stored)
+
+
+def kind_counts(pair_counts):
+    """``{kind: n}`` from ``{(event_type, method): n}``."""
+    out = {}
+    for (et, m), n in (pair_counts or {}).items():
+        k = event_kind(et, m)
+        out[k] = out.get(k, 0) + int(n or 0)
+    return out
+
+
+def kind_methods(pairs, kind):
+    """Methods (``None`` included when stored) whose rows are ``kind``."""
+    stored = stored_event_type(kind)
+    return sorted({m for et, m in pairs
+                   if et == stored and event_kind(et, m) == kind},
+                  key=lambda m: (m is None, str(m)))
+
+
+def kind_where(pairs, kind, col=''):
+    """SQL predicate and parameters selecting the rows of ``kind``.
+
+    Parameters
+    ----------
+    pairs : iterable of (str, str)
+        The distinct ``(event_type, method)`` pairs of the database.
+    kind : str
+        A kind from :data:`KIND_ORDER` (or any stored event type).
+    col : str, optional
+        Column prefix, e.g. ``'e.'``. Default ``''``.
+
+    Returns
+    -------
+    (str, list)
+        ``event_type = ?`` when every method of the stored type is this
+        kind; otherwise ``event_type = ? AND method IN (...)`` (with
+        ``OR method IS NULL`` when a NULL method is this kind), or ``0``
+        when no method is.
+    """
+    pairs = list(pairs or [])
+    stored = stored_event_type(kind)
+    all_m = [m for et, m in pairs if et == stored]
+    mine = kind_methods(pairs, kind)
+    if len(mine) == len(set(all_m)) and stored == kind:
+        return f"{col}event_type = ?", [stored]
+    if not mine:
+        return "0", []
+    named = [m for m in mine if m is not None]
+    parts = []
+    params = [stored]
+    if named:
+        parts.append(f"{col}method IN ({','.join('?' * len(named))})")
+        params += named
+    if None in mine:
+        parts.append(f"{col}method IS NULL")
+    return f"{col}event_type = ? AND ({' OR '.join(parts)})", params
+
+
+def first_kind_with_rows(pair_counts, default='slow_wave'):
+    """The first kind of :data:`KIND_ORDER` with rows, else ``default``."""
+    counts = kind_counts(pair_counts)
+    return next((k for k in KIND_ORDER if counts.get(k)), default)
+
+
+#: The library's counted-row predicate, restated only for an older library.
+SO_COUNTED_FALLBACK = 'COALESCE({col}so_overlap, 0) = 0'
+
+
+def so_counted_sql(columns, col=''):
+    """``COALESCE(so_overlap, 0) = 0`` when ``events`` has the column, else
+    ``None`` (an older database holds no flagged row)."""
+    if 'so_overlap' not in set(columns or ()):
+        return None
+    try:
+        from turtlewave_hdEEG.dbwrite import SO_OVERLAP_COUNTED_SQL as sql
+    except ImportError:
+        sql = SO_COUNTED_FALLBACK
+    return sql.format(col=col)
+
+
+#: Background-dependent figures are NULL for delta waves by design: they are
+#: too close together for an event-free background window.
+BG_NA_TEXT = 'not applicable for delta waves'
+BG_NA_CELL = 'n/a'
+BG_NA_TIP = ('Delta waves are too close together for an event-free '
+             'background window, so this figure is not computed for them.')
+#: Event-panel tag of a delta wave whose trough lies in a slow oscillation.
+SO_OVERLAP_TAG = 'inside slow oscillation — not counted in density'
+SO_HIDE_LABEL = 'Hide waves inside slow oscillations'
+#: Channel exclusions are shared by slow waves and delta waves.
+SHARED_VERDICT_NOTE = ('Excluding a channel applies to both slow waves and '
+                       'delta waves on this channel.')
+#: Density warning for a percentile-rule delta scope.
+PERCENTILE_DENSITY_NOTE = ('Percentile rule: counts are a fixed share of '
+                           'candidate waves. Do not compare density between '
+                           'people or groups; amplitudes can be compared.')
+
+
+def background_applicable(kind):
+    """False for delta waves: their background figures are not computed."""
+    return str(kind) != 'delta_wave'
+
+
+def percentile_rule(method):
+    """True for a DeltaZC method stored under the percentile rule.
+
+    The library's own test: ``deltazc_density_note`` returns its warning
+    for exactly these methods (the same source as the ``note`` column of
+    ``event_density``). False without the library.
+    """
+    try:
+        from turtlewave_hdEEG.utils import deltazc_density_note
+    except ImportError:
+        return False
+    return bool(deltazc_density_note(method))
+
+
+def pooled_rules_warning(methods, kind):
+    """The QC header warning when "All Methods" pools several delta rules,
+    else ``''``."""
+    methods = [str(m) for m in (methods or []) if m is not None]
+    if kind != 'delta_wave' or len(methods) < 2:
+        return ''
+    return (f"Pooled over {len(methods)} delta rules ({', '.join(methods)}): "
+            f"choose one under Method for a clean density.")
+
+
+def drill_title(channel, kind, method, band, n_counted, n_overlap=0,
+                density=None):
+    """``<b>Cz</b> · delta waves · DeltaZC-P75 · 1.25–4.5 Hz · n=412 counted
+    (+37 inside slow oscillations)`` (rich text); ``method`` / ``band`` are
+    left out when not one value, the ``+m`` part when ``n_overlap`` is 0."""
+    words = EVENT_PLURAL.get(str(kind), str(kind))
+    parts = [f"<b>{channel}</b>", words]
+    if method:
+        parts.append(str(method))
+    if band:
+        parts.append(f"{float(band[0]):g}–{float(band[1]):g} Hz")
+    n = f"n={int(n_counted)}"
+    if kind == 'delta_wave':
+        n += ' counted'
+    if n_overlap:
+        n += f" (+{int(n_overlap)} inside slow oscillations)"
+    parts.append(n)
+    if density is not None:
+        parts.append(f"density {density:.2f} ev/min")
+    return ' · '.join(parts)
 
 MINUS = '−'
 
@@ -410,7 +685,10 @@ def population_flags(pop, hard_z=3.5, soft_z=2.0, event_type='spindle',
         vals = pd.to_numeric(df[col], errors='coerce').to_numpy(dtype=float) \
             if len(df) else np.array([])
         applicable = not ((col == 'pct_low_prom' and event_type != 'spindle')
-                          or (col == 'med_thresh_ratio' and not ratio_allowed))
+                          or (col == 'med_thresh_ratio' and not ratio_allowed)
+                          # NULL by design for delta waves: never a flag
+                          or (col == 'med_amp_ratio'
+                              and not background_applicable(event_type)))
         if not applicable:
             vals = np.full(len(df), np.nan)
         vals = np.where(n >= CHECK_MIN_N, vals, np.nan)
@@ -908,6 +1186,40 @@ def run_ref_chan(run):
     if not v:
         return []
     return [v] if isinstance(v, str) else list(v)
+
+
+def run_reject_types(run):
+    """The exclusion set one run recorded, or ``None`` when it recorded none.
+
+    In order: the ``reject_types`` column (``''`` is a recorded empty set,
+    "excluded nothing"), ``params_json['reject_types']`` when it is a list
+    (``[]`` likewise), then the pre-4.4.0 booleans ``reject_artifacts`` /
+    ``reject_arousals`` (exact for those runs: they could name nothing
+    else). An empty result is a real answer; only ``None`` means "not
+    recorded".
+
+    Parameters
+    ----------
+    run : dict or None
+        ``get_run_info``-style dict.
+
+    Returns
+    -------
+    list of str or None
+        Stored tokens in stored order.
+    """
+    run = run or {}
+    col = run.get('reject_types')
+    if col is not None:
+        return [t for t in str(col).split(',') if t]
+    params = run.get('params') or {}
+    listed = params.get('reject_types')
+    if isinstance(listed, (list, tuple)):
+        return [str(t) for t in listed]
+    rj_a, rj_r = run.get('reject_artifacts'), run.get('reject_arousals')
+    if rj_a is None and rj_r is None:
+        return None
+    return (['Artefact'] if rj_a else []) + (['Arousal'] if rj_r else [])
 
 
 def rereference(data, labels, target, ref):
@@ -1669,7 +1981,9 @@ def build_event_rows(ev, *, event_type, run, run_id, thresholds=None,
     list of dict
         Four rows: ``key, label, value, number, word, word_first, sub``
         (always empty), ``tooltip``, ``level`` (``'warn'``, ``'bad'``,
-        ``'muted'`` or ``None``).
+        ``'muted'`` or ``None``); a fifth, ``so_overlap``, for a delta wave
+        inside a slow oscillation. For ``event_type='delta_wave'`` the
+        ``signal_bg`` row reads :data:`BG_NA_TEXT`.
     """
     fig = dict(figures or {})
     m = str(ev.get('method') or '')
@@ -1709,7 +2023,12 @@ def build_event_rows(ev, *, event_type, run, run_id, thresholds=None,
     what = (f"How many times bigger the event is than the signal around it, "
             f"in the detection band ({band}). About 1× means it does not "
             f"stand out.")
-    row = compact('signal_bg', label, [what])
+    # delta waves: not computed by design, never "too little background"
+    row = (None if background_applicable(event_type) else
+           _fig_row('signal_bg', label, BG_NA_TEXT, muted=True,
+                    tip=[BG_NA_TIP]))
+    if row is None:
+        row = compact('signal_bg', label, [what])
     r = _finite(fig.get('amp_ratio'))
     if row is None and (bool(_finite(fig.get('bg_insufficient'))) or r is None):
         row = _fig_row('signal_bg', label, 'too little background',
@@ -1878,6 +2197,14 @@ def build_event_rows(ev, *, event_type, run, run_id, thresholds=None,
         # the amplitude shown beside it, it would give the answer away)
         tip=tip + [det[False], shape],
         tip_neutral=[question, det[True], shape]))
+    # A delta wave flagged inside a slow oscillation (so_overlap = 1): a
+    # real detected wave, shown, but never counted in density.
+    if _finite(ev.get('so_overlap')) == 1:
+        rows.append(_fig_row('so_overlap', 'Density', SO_OVERLAP_TAG,
+                             level='warn',
+                             tip=["Its trough lies inside a slow oscillation "
+                                  "on the same channel, so it is left out of "
+                                  "every count and density."]))
     return rows
 
 
@@ -1981,19 +2308,19 @@ def shown_chip_text(what, n, total, channel):
     """``Showing: rejected · 3 of 1,847 on PPOz ✕`` (R5.0)."""
     return (f"Showing: {what} · {int(n):,} of {int(total):,} on {channel} ✕")
 STRIP_LEGEND = ('grey bars = events per epoch · red = amplitude outliers · '
-                'purple = excluded time · white line = current epoch')
+                'purple = excluded time · blue band = current epoch')
 STRIP_LEGEND_SAMPLE = ' · blue ticks = sample events'
 #: the strip legend while a review sample is active: no outlier colour
 STRIP_LEGEND_NO_OUTLIERS = ('grey bars = events per epoch · purple = '
-                            'excluded time · white line = current epoch')
+                            'excluded time · blue band = current epoch')
 #: appended while Show events filters (R5.0)
-STRIP_LEGEND_SHOWN = ' · grey ticks below = epochs with shown events'
+STRIP_LEGEND_SHOWN = ' · marks along the bottom = epochs with shown events'
 SAVE_LINE = 'Decisions save to {db} as you make them.'
 SAVE_LINE_NO_NAME = 'Set a reviewer name to save decisions.'
 SAVE_LINE_NO_STORE = ('Decisions cannot be saved: this TurtleWave library has '
                       'no review store.')
 _GRID_HEAD = {'spindle': 'SPINDLES', 'slow_wave': 'SLOW WAVES',
-              'k_complex': 'K-COMPLEXES'}
+              'delta_wave': 'DELTA WAVES', 'k_complex': 'K-COMPLEXES'}
 
 
 def cheat_sheet_text(event_type='spindle', undo='Ctrl+Z'):
@@ -2080,7 +2407,13 @@ def load_population(db_path, event_type, methods=None, freq_band=None):
         cols = {r[1] for r in con.execute("PRAGMA table_info(events)")}
         if 'run_id' not in cols:
             return out
-        where, params = ["event_type = ?"], [str(event_type)]
+        # a kind (delta_wave) is its stored type narrowed to its methods
+        stored = stored_event_type(event_type)
+        pairs = con.execute(
+            "SELECT DISTINCT event_type, method FROM events WHERE "
+            "event_type = ?", (str(stored),)).fetchall()
+        kw_sql, kw_params = kind_where(pairs, event_type)
+        where, params = [kw_sql], list(kw_params)
         if methods:
             where.append(f"method IN ({','.join('?' * len(methods))})")
             params += [str(m) for m in methods]
@@ -2117,7 +2450,8 @@ def load_population(db_path, event_type, methods=None, freq_band=None):
         if not run_has_figures(out['run']):
             return out
         from turtlewave_hdEEG.dbwrite import event_population_summary
-        summary = event_population_summary(con, run_id, event_type)
+        # one run is one method, so its stored type selects the kind's rows
+        summary = event_population_summary(con, run_id, stored)
         if summary is None or len(summary) == 0:
             return out
         import inspect
@@ -2125,7 +2459,7 @@ def load_population(db_path, event_type, methods=None, freq_band=None):
         if 'stages' in inspect.signature(event_population_summary).parameters:
             st = run_stages(out['run'])
             kw = {'stages': st} if st else {}   # pool only the run's stages
-        pooled = event_population_summary(con, run_id, event_type,
+        pooled = event_population_summary(con, run_id, stored,
                                           pooled=True, **kw)
         present = [x for x in summary['stage'].astype(str).unique()
                    if x != 'unscored']

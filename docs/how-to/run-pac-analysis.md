@@ -22,9 +22,10 @@ instead.
     [Upgrade to 4.0 — Step 3](upgrade-to-4.0.md#step-3-regenerate-pac-preferred-phase)
     before trusting any preferred-phase values from old runs.
 
-!!! warning "PAC on continuous data now rejects artefact/arousal/movement time — pre-4.4 PAC rows did not"
-    `analyze_pac` takes a `reject_types` argument (default
-    `['Artefact', 'Arousal', 'Move']`, same as the event detectors), but
+!!! warning "PAC on continuous data now rejects the reject-set time — pre-4.4 PAC rows did not"
+    `analyze_pac` takes a `reject_types` argument (default `['Artefact']` since
+    4.8.0, `['Artefact', 'Arousal', 'Move']` in 4.4 to 4.7, same as the event
+    detectors), but
     before 4.4 the argument existed and was silently never passed to the
     underlying `fetch` call — every PAC result computed on **continuous**
     data (`use_detected_events=False`, e.g. theta-gamma coupling with no
@@ -48,6 +49,15 @@ instead.
     continuous PAC rather than pooling pre-4.4 `pac_coupling` rows computed
     that way with new ones** — they were computed over a different amount of
     signal.
+
+!!! note "`pac_coupling` records the reject set, since 4.8.0"
+    The table has a `reject_types` column, and it is part of the primary key.
+    A re-run under another set adds rows beside the old ones instead of
+    replacing them, so a query that does not filter on `reject_types` mixes
+    runs. Rows from before 4.8.0 are labelled `<not recorded>`. See
+    [Upgrade to 4.8.0](upgrade-to-4.8.0.md#the-pac-table-has-a-reject_types-column)
+    and
+    [Read the database with pandas and R](read-database-with-pandas-and-r.md#read-pac-results).
 
 ## Use the PAC Analysis tab
 

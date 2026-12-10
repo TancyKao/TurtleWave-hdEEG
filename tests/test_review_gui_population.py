@@ -74,6 +74,9 @@ def check(item, label, ok, detail=""):
 
 
 app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+# the saved theme (TW_REVIEW_THEME=dark runs these checks in dark)
+THEME_NAME = rg.apply_theme_from_settings()
+print(f"  review theme: {THEME_NAME}", file=sys.__stdout__, flush=True)
 rng = np.random.default_rng(7)
 RUN = 'run-fixture'
 
@@ -282,7 +285,8 @@ for it in ep.band_items(ep.raw_plot):
         band_other = it
 check('14c', "events passing the check are drawn at half fill, still "
       "clickable", band_other is not None
-      and band_other.brush.color().alpha() in (15, 23),
+      and band_other.brush.color().alpha() in (
+          rg.ALPHA['band_unreviewed'] // 2, rg.ALPHA['band_outlier'] // 2),
       repr(None if band_other is None else band_other.brush.color().alpha()))
 QTest.keyClick(ep, Qt.Key_Escape)
 app.processEvents()
@@ -509,8 +513,7 @@ def n_checks_included(df):
 
 EXC_TIP = ('Leaves this channel out of review samples, the re-run export, '
            'the flag statistics and the topography. Event density and '
-           'exported events are unchanged in 4.6.0. Click again to include '
-           'it.')
+           'exported events are not changed. Click again to include it.')
 qcw.select_channel('E62')
 check('103a', "[103] an included channel: 'Exclude channel', not checked, "
       "with the tooltip", qcw.btn_exclude.text() == 'Exclude channel'
@@ -617,8 +620,7 @@ check('110b', "[110] Add to re-detect queue: button reads 'Remove from "
       and qcw.btn_redetect.isChecked()
       and col_cell(win, 'E75', 'verdict') == 'kept · ↻ re-detect'
       and col_cell(win, 'E75', 'verdict', Qt.ToolTipRole) ==
-      'Queued for re-detection. Use File ▸ Export re-run package… to re-run '
-      'these channels.'
+      rg._er.MARK_QUEUED_LINE                 # 4.8.0 spec 3
       and '↻ re-detect' in col_cell(win, 'E75', 'verdict',
                                     rg._STATUS_HTML_ROLE)
       and 'Queued for re-detect (1)' in shows,
@@ -1033,7 +1035,7 @@ win.close()
 
 # =================================================================== R4
 say("\n== R4. Checked style, sort guard, exclusion, regions, flag trigger")
-qss = rg.DARK_QSS
+qss = rg.app_qss()
 m = re.search(r'QPushButton:checked, QToolButton:checked \{([^}]*)\}', qss)
 body = m.group(1) if m else ''
 check('100', "[100] the stylesheet has a QPushButton:checked and a "
@@ -1047,8 +1049,8 @@ check('100', "[100] the stylesheet has a QPushButton:checked and a "
                     r'disabled \{[^}]*border: 1px solid '
                     + re.escape(rg.THEME['text_3']) + r'[^}]*font-weight: 600',
                     qss) is not None
-      and 'background' not in rg.EventDecisionPanel.ARMED_QSS
-      and rg.THEME['accent'] in rg.EventDecisionPanel.ARMED_QSS,
+      and 'background' not in rg.EventDecisionPanel.armed_qss()
+      and rg.THEME['accent'] in rg.EventDecisionPanel.armed_qss(),
       repr(body.strip()))
 marks = rg.checkbox_mark_qss()
 check('100b', "[R4.2] checked checkboxes get a tick image and partly "
@@ -1320,7 +1322,7 @@ dbm.conn.close()
 # measured with the application stylesheet, as main() applies it
 src = open(rg.__file__, encoding='utf-8').read()
 app.setStyle('Fusion')
-app.setStyleSheet(rg.DARK_QSS + rg.checkbox_mark_qss())
+app.setStyleSheet(rg.app_qss() + rg.checkbox_mark_qss())
 win = open_window(P1)
 win._ask_reviewer_name = lambda prefill: ('TK', True)
 win.set_reviewer_name('TK')
@@ -1471,7 +1473,7 @@ odd = os.path.join(TMP, 'marks dir (copy) 1')
 os.makedirs(odd, exist_ok=True)
 marks_odd = rg.checkbox_mark_qss(odd)
 box = QtWidgets.QCheckBox('x')
-box.setStyleSheet(rg.DARK_QSS + marks_odd)
+box.setStyleSheet(rg.app_qss() + marks_odd)
 box.setChecked(True)
 box.resize(60, 24)
 box.show()
@@ -1479,7 +1481,7 @@ app.processEvents()
 img = box.grab().toImage()
 light = sum(1 for x in range(0, 16) for y in range(img.height())
             if QtGui.QColor(img.pixel(x, y)).lightness() > 200)
-box.setStyleSheet(rg.DARK_QSS)
+box.setStyleSheet(rg.app_qss())
 app.processEvents()
 img0 = box.grab().toImage()
 light0 = sum(1 for x in range(0, 16) for y in range(img0.height())
@@ -1951,9 +1953,10 @@ leg_on = (fd.interp_legend.isVisibleTo(fd), fd.interp_legend.text(),
 fd.decorate_channels(interp_set=set())
 check('148', "[148] '~ = interpolated' under the channel list with its "
       "tooltip while a listed channel is interpolated; hidden with none",
-      leg_on == (True, '~ = interpolated', 'Interpolated channel: its '
-                 'signal was rebuilt from neighbouring channels, not '
-                 'recorded.') and not fd.interp_legend.isVisibleTo(fd),
+      leg_on == (True, '~ = interpolated', 'Interpolated: its signal was '
+                 'rebuilt from neighbouring channels by the cleaning '
+                 'pipeline, not recorded.')     # 4.8.0 spec 3
+      and not fd.interp_legend.isVisibleTo(fd),
       repr(leg_on))
 row_texts = [w.text() for w in qcw.action_row.findChildren(QtWidgets.QLabel)]
 q0 = set(win._redetect_queue)

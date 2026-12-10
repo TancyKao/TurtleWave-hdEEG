@@ -201,14 +201,16 @@ def main(argv=None):
     cat = resolved['cat']
     recovered = resolved['recovered'] or {}
     orig_params = recovered.get('params', {}) or {}
-    recorded_reject = recovered.get('reject_types') or None
+    # An empty list is a recorded "reject nothing", not a missing record:
+    # only None (no set on record) may fall back to the library default.
+    recorded_reject = recovered.get('reject_types')
 
     # 3. Reject set: the ORIGINAL run's by default.
     requested = (None if args.reject_types is None
                  else [t for t in args.reject_types.split(',') if t.strip()])
     overridden = (requested is not None or args.reject_artifacts is not None
                   or args.reject_arousals is not None)
-    if not overridden and recorded_reject:
+    if not overridden and recorded_reject is not None:
         reject_types = list(resolve_reject_types(recorded_reject, logger_=LOG))
         LOG.info("Reject set recovered from the original run: %s. Pass "
                  "--reject-types to override.",
@@ -221,11 +223,14 @@ def main(argv=None):
             LOG.warning(
                 "The original run recorded no reject set (a pre-4.4 run whose "
                 "booleans were not stored either), so this re-run uses the "
-                "library default: %s. If that run excluded something else, "
+                "library default: %s (Artefact only from 4.8; 4.3 and earlier "
+                "excluded Artefact and Arousal, 4.4 to 4.7 also Move). If that "
+                "run excluded something else, "
                 "the re-detected channels are searched over different time "
                 "from the channels left alone. Pass --reject-types to state "
                 "what it used.", ", ".join(reject_types) or "nothing")
-        elif recorded_reject and set(reject_types) != set(recorded_reject):
+        elif (recorded_reject is not None
+              and set(reject_types) != set(recorded_reject)):
             LOG.warning(
                 "--reject-types OVERRIDES the original run: that run excluded "
                 "%s, this re-run excludes %s. The re-detected channels will "

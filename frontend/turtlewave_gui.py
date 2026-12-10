@@ -13,6 +13,7 @@ Wonambi's two harmless DeprecationWarnings. Export
 """
 
 import os
+import sqlite3
 import sys
 import threading
 import json
@@ -61,21 +62,35 @@ try:
     # never offer a type the library does not know, nor drift from the default
     # set the detectors apply when nothing is passed.
     from turtlewave_hdEEG.utils import (DEFAULT_REJECT_TYPES,
-                                        KNOWN_REJECT_TYPES)
+                                        KNOWN_REJECT_TYPES, reject_key)
     # Published-filter slow-wave methods (Ngo2015, Staresina2015): their band
     # and duration come from Wonambi's defaults, owned by the library so the
     # GUI and the detectors agree on the stored band token.
     from turtlewave_hdEEG.utils import (PUBLISHED_BAND_SW_METHODS,
                                         published_sw_band,
                                         published_sw_duration)
+    # DeltaZC (delta waves): the library builds and reads the method token
+    # and owns the fixed band, duration and filter; the GUI formats none of
+    # them.
+    from turtlewave_hdEEG.utils import (DELTAZC_METHOD, deltazc_token,
+                                        parse_deltazc_token, event_kind,
+                                        fixed_sw_band, fixed_sw_duration,
+                                        DELTAZC_FILTER_ORDER, MAD_SCALE)
 
     #from wonambi.dataset import Dataset as WonambiDataset
 except ImportError as e:
     print(f"Error importing TurtleWave hdEEG package: {e}")
     # Keep the module importable without the library so a missing dependency
     # shows up as one error at startup rather than a NameError per widget.
-    DEFAULT_REJECT_TYPES = ('Artefact', 'Arousal', 'Move')
+    DEFAULT_REJECT_TYPES = ('Artefact',)
     KNOWN_REJECT_TYPES = ('Artefact', 'Arousal', 'Resp', 'Move', 'Snore')
+
+    def reject_key(reject_types):
+        """The library's key: the set sorted and comma-joined."""
+        if isinstance(reject_types, str):
+            reject_types = [reject_types]
+        return ','.join(sorted({str(t).strip() for t in reject_types or ()
+                                if str(t).strip()}))
     PUBLISHED_BAND_SW_METHODS = ('Ngo2015', 'Staresina2015')
 
     def published_sw_band(method):
@@ -85,6 +100,30 @@ except ImportError as e:
     def published_sw_duration(method):
         raise RuntimeError("TurtleWave hdEEG library not available; "
                            f"cannot look up the published duration of {method}")
+
+    DELTAZC_METHOD = 'DeltaZC'
+    DELTAZC_FILTER_ORDER = None
+    MAD_SCALE = 1.4826
+
+    def deltazc_token(rule='P', value=75):
+        raise RuntimeError("TurtleWave hdEEG library not available; "
+                           "cannot build a DeltaZC method name")
+
+    def parse_deltazc_token(token):
+        raise RuntimeError("TurtleWave hdEEG library not available; "
+                           f"cannot read the DeltaZC method name {token}")
+
+    def fixed_sw_band(method):
+        raise RuntimeError("TurtleWave hdEEG library not available; "
+                           f"cannot look up the fixed band of {method}")
+
+    def fixed_sw_duration(method):
+        raise RuntimeError("TurtleWave hdEEG library not available; "
+                           f"cannot look up the fixed duration of {method}")
+
+    def event_kind(event_type, method):
+        """Library absent: no delta waves, every row is its event type."""
+        return event_type
 
 try:
     from frontend.db_connect import connect_events_db
@@ -105,9 +144,11 @@ except ImportError:
     stored_recording_identity = check_recording_identity = None
 
 try:
-    from frontend.event_review import fmt_recording, EVENT_PLURAL
+    from frontend.event_review import (fmt_recording, EVENT_PLURAL,
+                                       turtlewave_version, VERSION_TOOLTIP)
 except ImportError:  # run as a script
-    from event_review import fmt_recording, EVENT_PLURAL
+    from event_review import (fmt_recording, EVENT_PLURAL,
+                              turtlewave_version, VERSION_TOOLTIP)
 
 # Scoring changed since a scope's events were detected (4.7). Optional like
 # the identity helpers above: an older library has no check and no refusal.
@@ -115,24 +156,6 @@ try:
     from turtlewave_hdEEG.dbwrite import stale_scoring_channels
 except ImportError:
     stale_scoring_channels = None
-
-
-def turtlewave_version():
-    """The installed version: ``turtlewave_hdEEG.__version__``, else
-    ``frontend.__version__``, else ``''``."""
-    import importlib
-    for name in ('turtlewave_hdEEG', 'frontend'):
-        try:
-            v = getattr(importlib.import_module(name), '__version__', '')
-        except Exception:
-            continue
-        if v:
-            return str(v)
-    return ''
-
-
-#: Status-bar tooltip of the version label.
-VERSION_TOOLTIP = 'TurtleWave hdEEG version'
 
 #: Database in the output folder belongs to another recording (spec 1a/1b).
 DB_OTHER_TITLE = 'Database belongs to another recording'
@@ -268,10 +291,17 @@ def _native(path):
     return QtCore.QDir.toNativeSeparators(str(path)) if path else ''
 
 
-def _min_width(box, width=None):
+def _min_width(box, width=None, fit=()):
     """Keep a QMessageBox at least ``DIALOG_MIN_WIDTH`` px wide, so the
     lines the user compares do not wrap: a spacer across the last row of its
-    grid layout."""
+    grid layout.
+
+    ``fit`` names lines of the informative text that must stay on one line
+    whatever the font: the informative label gets a minimum width from its
+    own font metrics. That width is capped below the widest box Qt allows
+    on this screen, so a very long file name wraps instead of pushing the
+    dialog off screen.
+    """
     lay = box.layout()
     if lay is None or not hasattr(lay, 'rowCount'):
         return
@@ -279,6 +309,20 @@ def _min_width(box, width=None):
                                       QtWidgets.QSizePolicy.Minimum,
                                       QtWidgets.QSizePolicy.Expanding),
                 lay.rowCount(), 0, 1, lay.columnCount())
+    label = box.findChild(QtWidgets.QLabel, 'qt_msgbox_informativelabel')
+    if not fit or label is None:
+        return
+    label.ensurePolished()     # a style sheet may set the label's font
+    fm = label.fontMetrics()
+    need = max(fm.horizontalAdvance(line) for line in fit) + 4
+    # Qt sizes the box from the screen under the cursor, so cap from that one
+    screen = (QtWidgets.QApplication.screenAt(QtGui.QCursor.pos())
+              or QtWidgets.QApplication.primaryScreen())
+    screen_w = screen.availableGeometry().width() if screen else 1024
+    # QMessageBox never grows past this (Qt's own limit in updateSize);
+    # 120 px leaves room for the icon column and the margins
+    hard = screen_w if screen_w <= 1024 else min(screen_w - 480, 1000)
+    label.setMinimumWidth(min(need, hard - 120))
 
 
 def snapshot_recording_folder(path):
@@ -353,9 +397,11 @@ SPINDLE_FALLBACK_DURATION = (0.5, 3.0)
 
 #: Canonical order for every reject set this GUI builds, logs or displays.
 #:
-#: FIXED, not sorted: it is ``DEFAULT_REJECT_TYPES`` followed by the two opt-in
-#: types, so a set reads the same in the log, in the panel and in the four tab
-#: echoes no matter what order the boxes were ticked in. It is deliberately NOT
+#: FIXED, not sorted, and never derived from ``DEFAULT_REJECT_TYPES`` (4.8
+#: shrank the default to Artefact only, which would have reordered every
+#: panel, echo and log line), so a set reads the same in the log, in the panel
+#: and in the four tab echoes no matter what order the boxes were ticked in,
+#: or what the default is. It is deliberately NOT
 #: the database key order -- the library sorts the key alphabetically, where
 #: 'Arousal' precedes 'Artefact'. The rule, and the reason this GUI offers no
 #: token accessor of its own: every HUMAN-facing string comes from
@@ -363,8 +409,7 @@ SPINDLE_FALLBACK_DURATION = (0.5, 3.0)
 #: comes from :func:`turtlewave_hdEEG.utils.reject_key`, and nothing here
 #: reimplements the key. Two comma-joined spellings of one set is the class of
 #: bug this release exists to remove.
-REJECT_TYPE_ORDER = tuple(DEFAULT_REJECT_TYPES) + tuple(
-    t for t in ('Resp', 'Snore') if t not in DEFAULT_REJECT_TYPES)
+REJECT_TYPE_ORDER = ('Artefact', 'Arousal', 'Move', 'Resp', 'Snore')
 
 #: Any known type the library gained that this GUI's order does not name yet,
 #: appended so a new reject type is still offered rather than silently dropped.
@@ -389,21 +434,21 @@ REJECT_TYPE_TOOLTIPS = {
         "Segments the scorer flagged as bad signal, plus EEGLAB reject flags "
         "and splice (boundary) markers - never searched for events."),
     'Arousal': (
-        "Cortical arousals scored on the EEG - excluded because the fast, "
-        "high-amplitude activity in an arousal is not a spindle or a slow "
-        "oscillation."),
+        "Cortical arousals scored on the EEG. Not excluded by default. Tick "
+        "to leave arousal time out of the search. Methods that set their threshold from the whole "
+        "analysed signal (Moelle2011, Ferrarelli2007 and others) can miss "
+        "events when arousals are left in; the run log warns when this "
+        "applies."),
     'Move': (
-        "Body and limb movement marked in the recording (move / leg / "
-        "biocalibration) - excluded by default because the electrode movement "
-        "it causes produces large low-frequency deflections that "
-        "amplitude-threshold slow-wave and K-complex detectors mistake for "
-        "real events."),
+        "Body movements and leg movements marked in the annotation file. Not "
+        "excluded by default. Electrode movement can cause large slow deflections that "
+        "amplitude-threshold slow-wave and K-complex detectors take for "
+        "events, so consider ticking it for those runs."),
     'Resp': (
         "Apnoeas, hypopnoeas and desaturations, scored on airflow and "
-        "oximetry, not on the EEG - left in by default because the arousal "
-        "that ends a respiratory event is already excluded above, and "
-        "removing all respiratory time would delete sleep in proportion to "
-        "how severe a patient's apnoea is."),
+        "oximetry, not on the EEG. Not excluded by default: removing all "
+        "respiratory time would remove sleep in proportion to how severe a "
+        "patient's apnoea is."),
     'Snore': (
         "Snoring and jaw-clench events from the acoustic/vibration channel - "
         "left in by default because snoring artefact sits around 30 Hz, above "
@@ -415,6 +460,161 @@ REJECT_TYPE_TOOLTIPS = {
 #: booleans and no way to say anything else, so this is what an unrecorded set
 #: WAS - not a guess at today's default.
 PRE_4_4_REJECT_TYPES = ('Artefact', 'Arousal')
+
+#: Tooltip of the group's Restore defaults button (4.8.0 spec 1).
+RESTORE_DEFAULTS_TIP = ("Back to Artefact only, the set every detector "
+                        "applies when nothing is passed.")
+
+#: Pre-run check (4.8.0 spec 1, Amendment B): one scope (event type, method,
+#: band) keeps one exclusion set. Dialog 1: the scope holds one set that
+#: differs from the ticked one. Nothing is ever deleted from here.
+EXCLUSION_DIFFERS_TITLE = "Exclusion set differs from earlier runs"
+EXCLUSION_DIFFERS_TEXT = (
+    "This database holds {events} ({method} {lo:g}–{hi:g} Hz) detected "
+    "with {recorded} excluded. This run would exclude {ticked}.")
+EXCLUSION_DIFFERS_INFO = (
+    "Counts and densities from different exclusion sets cover different "
+    "amounts of sleep, so a database keeps one set for each kind of event, "
+    "method and band.")
+EXCLUSION_KEEP_INFO = (
+    "Use the earlier set: this run excludes {recorded}. Nothing is deleted.")
+EXCLUSION_NEW_FOLDER_INFO = (
+    "To detect with {ticked} excluded instead, cancel and choose a new Output "
+    "Directory: the run then writes a new database.")
+EXCLUSION_DETAILS = "Database: {db_path}"
+EXCLUSION_USE_EARLIER = 'Use the earlier set'
+EXCLUSION_CANCEL = 'Cancel'
+EXCLUSION_USE_LOG = (
+    "Exclusion set changed to the one recorded for earlier runs in this "
+    "database: {recorded}.")
+EXCLUSION_CANCEL_STATUS = (
+    "Detection not run: {method} {events} in this database were detected "
+    "with {recorded} excluded.")
+EXCLUSION_CANCEL_LOG = "Exclusion set check: run cancelled."
+
+#: Dialog 2: the scope already holds two or more sets. Nothing to choose.
+EXCLUSION_MIXED_TITLE = "Exclusion sets are mixed in this database"
+EXCLUSION_MIXED_TEXT = (
+    "This database holds {events} ({method} {lo:g}–{hi:g} Hz) detected under "
+    "{k} different exclusion sets: {sets}. Detection cannot add to them with "
+    "any exclusion set.")
+EXCLUSION_MIXED_INFO = (
+    "Densities for these events cannot be computed until every channel uses "
+    "one set.\n\nTo detect now, choose a new Output Directory: the run then "
+    "writes a new database.\n\nTo bring this database back to one set, "
+    "re-detect every channel holding these events with one set in a single "
+    "scripted run (see Re-run detection on channels in the documentation).")
+EXCLUSION_MIXED_DETAILS = "Database: {db_path}\nSets:\n{sets}"
+EXCLUSION_CLOSE = 'Close'
+EXCLUSION_MIXED_STATUS = (
+    "Detection not run: {method} {events} in this database are under {k} "
+    "exclusion sets. Choose a new Output Directory to detect them.")
+EXCLUSION_MIXED_LOG = (
+    "Exclusion set check: {method} {events} ({lo:g}–{hi:g} Hz) in {db_path} "
+    "are under {k} exclusion sets ({sets}); run not started.")
+
+#: The worker's error path when the library's reject-set check (check 4 of
+#: assert_stage_format_compatible) fires anyway. The library text goes to
+#: Show Details only.
+EXCLUSION_BACKSTOP_TITLE = "Detection stopped"
+EXCLUSION_BACKSTOP = (
+    "Detection stopped: this database holds {method} {events} detected with "
+    "another exclusion set, so TurtleWave did not add to them. Click Run "
+    "again to see the choices.")
+#: How the backstop recognises check 4 when the library has no
+#: RejectSetChangedError: a phrase of its message.
+EXCLUSION_CHECK4_PHRASE = 'detected with reject set(s)'
+
+#: ``pac_coupling.reject_types`` of rows whose set is unknown (written before
+#: 4.8). Restated from ``turtlewave_hdEEG.dbwrite.PAC_REJECT_NOT_RECORDED`` so
+#: this module needs no library import to read a database.
+PAC_REJECT_NOT_RECORDED = '<not recorded>'
+
+#: The scope's runs are recorded but none of its events are left (the runs
+#: found none, or the events table is missing): no dialog, this line.
+EXCLUSION_EMPTY_SCOPE_LOG = (
+    "Earlier runs of {method} {events} ({lo:g}–{hi:g} Hz) in this database "
+    "left no events, so this run is not held to their exclusion set "
+    "({recorded}) and excludes {ticked}.")
+
+#: The pre-run check could not read the database within
+#: GATE_BUSY_TIMEOUT_SECONDS (another process holds it): the run is not
+#: started. DB_BUSY_STATUS in the status bar, DB_BUSY_LOG (native separators)
+#: in the log.
+DB_BUSY_STATUS = ("Detection not run: another program is using the database. "
+                  "Try Run again when it has finished.")
+DB_BUSY_LOG = (
+    "Detection not run: {db_path} is locked by another program (for example "
+    "another detection run or a script writing to it). Nothing was written. "
+    "Try Run again when it has finished; if it stays locked with nothing else "
+    "running, the database may be on a network drive, so copy it to a local "
+    "disk.")
+GATE_BUSY_TIMEOUT_SECONDS = 3.0
+#: SQLite's own messages for SQLITE_BUSY and SQLITE_LOCKED. Matched at the
+#: start of the error text, so a schema error that merely names a table or
+#: column called "locked" or "busy" is not taken for a held database.
+SQLITE_BUSY_MESSAGES = ('database is locked', 'database table is locked',
+                        'database is busy')
+
+
+def is_sqlite_busy(exc):
+    """True when ``exc`` is SQLite reporting a database another connection
+    holds (:data:`SQLITE_BUSY_MESSAGES`), not any other failure."""
+    return (isinstance(exc, sqlite3.OperationalError)
+            and str(exc).strip().lower().startswith(SQLITE_BUSY_MESSAGES))
+
+#: GUI follow-up lines written to the log panel straight after a library
+#: WARNING whose script-user remedy does not apply in this window. Keyed by the
+#: library function that logs it (``LogRecord.funcName``); the library text is
+#: left as it is.
+AROUSAL_THRESHOLD_GUI_HINT = (
+    "In this window: to exclude arousals, tick Arousal under Excluded event "
+    "types on the Setup tab and run again into a new Output Directory (this "
+    "database keeps the exclusion set these events were detected with).")
+MIXED_SETS_GUI_HINT = (
+    "In this window: these densities mix exclusion sets and should not be "
+    "reported. To get comparable densities, detect these events again into a "
+    "new Output Directory with one exclusion set ticked.")
+LIBRARY_LOG_FOLLOW_UPS = {
+    'warn_arousals_in_whole_signal_threshold': AROUSAL_THRESHOLD_GUI_HINT,
+    '_warn_mixed_reject_sets': MIXED_SETS_GUI_HINT,
+}
+
+#: verify_pac_rows, when the run's set is known and the table records sets.
+PAC_CHECK_LOG = (
+    "Database check: {total} pac_coupling row(s) for subject '{subject}' "
+    "with {ticked} excluded in {db_path}, by scope:")
+PAC_OTHER_SETS_LOG = (
+    "Also in this database for subject '{subject}': {n} pac_coupling row(s) "
+    "under other exclusion sets ({sets}). Do not pool them with this run's "
+    "rows.")
+#: How PAC_OTHER_SETS_LOG names rows with no recorded set.
+PAC_SET_NOT_RECORDED_TEXT = "set not recorded, written before 4.8.0"
+
+#: Databases from before 4.4.0 record no set: no dialog, this line once per
+#: scope per session when the set they probably used differs.
+EXCLUSION_UNRECORDED_LOG = (
+    "Earlier runs of {method} {events} in this database recorded no "
+    "exclusion set (made before 4.4.0) and probably excluded {assumed}. This "
+    "run excludes {ticked}. Do not pool their counts or densities.")
+
+
+def is_reject_set_changed_error(err):
+    """Whether ``err`` is the library's reject-set refusal (check 4).
+
+    By type when ``turtlewave_hdEEG.dbwrite.RejectSetChangedError`` exists,
+    otherwise a ``ValueError`` whose message holds
+    :data:`EXCLUSION_CHECK4_PHRASE`.
+    """
+    try:
+        from turtlewave_hdEEG import dbwrite as _dbw
+        cls = getattr(_dbw, 'RejectSetChangedError', None)
+    except ImportError:
+        cls = None
+    if cls is not None and isinstance(err, cls):
+        return True
+    return (isinstance(err, ValueError)
+            and EXCLUSION_CHECK4_PHRASE in str(err))
 
 
 def reject_types_display(reject_types):
@@ -509,6 +709,123 @@ def plan_annotation_actions(process_artifacts, process_arousals, process_stages)
 PUBLISHED_DURATION_TIP = ("Published value; the detector does not take a "
                           "custom duration for this method.")
 
+#: Tooltip on DeltaZC's read-only band and duration (not a published method).
+FIXED_DELTAZC_TIP = ("Fixed for DeltaZC; the detector does not take a custom "
+                     "band or duration for this method.")
+
+#: DeltaZC texts of the slow-wave tab (spec _scratch/delta_events_gui_spec.md
+#: section 1). No citation: the method is adapted, not published.
+DELTAZC_ITEM_TIP = "Delta waves, 1.25–4.5 Hz. Adapted method."
+DELTAZC_DESCRIPTION = (
+    "Delta waves: zero-crossing waves of 0.22–0.8 s in a 1.25–4.5 Hz "
+    "band-pass. This is an adapted method, not a published one. Waves are "
+    "kept by the amplitude rule you choose below. A wave whose trough lies "
+    "inside a slow oscillation on the same channel is flagged and left out "
+    "of density. For slow oscillations (0.5–1.25 Hz), use Staresina2015.")
+DELTAZC_P_TIP = (
+    "Keep candidate waves whose peak-to-peak amplitude is at or above this "
+    "percentile of all candidates on the same channel. 75 keeps the top 25%. "
+    "The cut-off is relative to each channel's own amplitudes, so the count "
+    "is a fixed share of candidates and cannot be compared between people or "
+    "groups. Amplitudes can.")
+DELTAZC_F_TIP = (
+    "Keep waves whose peak-to-peak amplitude is at least this many "
+    "microvolts (µV), on every channel. Counts then rise and fall with wave "
+    "size, which also depends on age, skull, electrode contact and "
+    "reference. Compare only runs with the same montage, reference and "
+    "value.")
+DELTAZC_M_TIP = (
+    "Keep waves above the channel's median peak-to-peak plus k times the MAD "
+    "(median absolute deviation) of peak-to-peak, computed per channel. The "
+    "MAD is scaled by {scale}, so k = 3 is about three standard deviations "
+    "for normally spread amplitudes. Counts follow each night's own "
+    "amplitude spread, so they are less sensitive to overall signal size "
+    "than a fixed value.")
+DELTAZC_P_WARNING = (
+    "Under a percentile rule the count is a fixed share of all candidate "
+    "waves on each channel. Delta counts and densities therefore cannot be "
+    "compared between people or groups. Amplitudes can.")
+#: Run-time messages (titles and texts).
+DELTAZC_NEEDED_TITLE = "Amplitude value needed"
+DELTAZC_NEEDED_TEXT = (
+    "Enter a fixed amplitude for DeltaZC, in microvolts (µV) peak-to-peak, "
+    "between 1 and 300. Or choose the percentile or median + k × MAD rule.")
+DELTAZC_RANGE_TITLE = "Amplitude value out of range"
+DELTAZC_RANGE_TEXT = (
+    "{value} µV is below the 1 µV minimum for a fixed DeltaZC amplitude. "
+    "Enter a value between 1 and 300 µV, with at most two decimals.")
+DELTAZC_REFUSED_TITLE = "Amplitude value not accepted"
+DELTAZC_REFUSED_TEXT = (
+    "{value} cannot be stored in the method name. Use at most two decimals, "
+    "for example 24.5 or 24.25; values are not rounded for you.")
+DELTAZC_ALONE_TITLE = "DeltaZC runs alone"
+DELTAZC_ALONE_TEXT = (
+    "DeltaZC must be the only method in its run. Run DeltaZC on its own, "
+    "then run the other slow-wave methods separately. Nothing was written "
+    "to the database.")
+#: The GUI's floor and ceiling of a fixed DeltaZC amplitude (µV). The
+#: library accepts F0, which keeps every candidate: not offered here.
+DELTAZC_F_MIN, DELTAZC_F_MAX = 1.0, 300.0
+#: The stored-name label while the fixed amplitude is unset or below 1 µV.
+DELTAZC_NO_NAME = "Stored as method: — (enter a fixed amplitude)"
+#: PAC tab: delta-wave phase sources are opt-in.
+SHOW_DELTA_LABEL = "Show delta-wave methods"
+SHOW_DELTA_TIP = ("Delta waves are not slow oscillations. Pick one only if "
+                  "you mean to couple to delta waves.")
+
+
+def is_delta_method(method):
+    """True when the library calls ``method`` a delta-wave method."""
+    return event_kind('slow_wave', method) == 'delta_wave'
+
+
+def deltazc_rule_note(method):
+    """The run-log / export note of a DeltaZC method's amplitude rule
+    (spec section 2), or ``''`` for another method."""
+    if not is_delta_method(method):
+        return ''
+    try:
+        rule, value = parse_deltazc_token(method)
+    except (ValueError, RuntimeError):
+        return ''
+    if rule == 'P':
+        return (f"Note: {method} keeps the top {100 - int(value)}% of "
+                f"candidate waves on each channel, so its counts and "
+                f"densities are a fixed share of candidates. Do not compare "
+                f"them between people or groups; compare amplitudes instead. "
+                f"Waves within 3 s of rejected time are kept but marked "
+                f"near_splice, because filtering can carry artefact energy "
+                f"into them.")
+    if rule == 'F':
+        return (f"Note: {method} counts waves of at least {value:g} µV "
+                f"peak-to-peak. Counts depend on wave size, which also "
+                f"depends on age, skull and reference; compare only runs "
+                f"with the same montage, reference and value.")
+    return (f"Note: {method} keeps waves above each channel's median + "
+            f"{value:g} × MAD of peak-to-peak; counts follow each night's "
+            f"own amplitude spread.")
+
+
+def deltazc_rule_words(method):
+    """``top 25% per channel`` / ``at least 25 µV`` / ``median + 3 × MAD``
+    for the ``Using method:`` log line."""
+    try:
+        rule, value = parse_deltazc_token(method)
+    except (ValueError, RuntimeError):
+        return ''
+    if rule == 'P':
+        return f"top {100 - int(value)}% per channel"
+    if rule == 'F':
+        return f"at least {value:g} µV peak-to-peak"
+    return f"median + {value:g} × MAD per channel"
+
+
+def sw_scope_label(method, lo, hi, stage):
+    """A slow-wave scope as a picker shows it: ``Delta waves · DeltaZC-P75
+    (1.25-4.5Hz), NREM2NREM3`` for a delta method, else as before."""
+    text = f"{method} ({lo}-{hi}Hz), {stage}"
+    return f"Delta waves · {text}" if is_delta_method(method) else text
+
 
 class LoggingOutput(QtCore.QObject):
     """Class to capture and redirect logging to the GUI"""
@@ -543,12 +860,43 @@ class GUILogHandler(logging.Handler):
         self.setFormatter(logging.Formatter('%(message)s'))
 
     def emit(self, record):
-        """Emit a log record to the GUI"""
-        log_message = self.format(record)
-        if record.levelno >= logging.WARNING:
-            log_message = f"{record.levelname}: {log_message}"
-        # Use the signal function to write to the GUI log
-        self.signal_fn(log_message)
+        """Emit a log record to the GUI, then the GUI's own follow-up line
+        when the record is a WARNING or above from a library logger
+        (``turtlewave_hdEEG`` tree) in a function named in
+        :data:`LIBRARY_LOG_FOLLOW_UPS`.
+
+        Any exception (a malformed library log call, or ``signal_fn`` failing
+        because the log widget is gone) goes to ``handleError`` as in
+        Python's own handlers, so it never propagates into the library code
+        that logged and stops a detection run.
+        """
+        try:
+            log_message = self.format(record)
+            if record.levelno >= logging.WARNING:
+                log_message = f"{record.levelname}: {log_message}"
+            # Use the signal function to write to the GUI log
+            self.signal_fn(log_message)
+            follow_up = (LIBRARY_LOG_FOLLOW_UPS.get(record.funcName)
+                         if (record.levelno >= logging.WARNING
+                             and (record.name == 'turtlewave_hdEEG'
+                                  or record.name.startswith(
+                                      'turtlewave_hdEEG.')))
+                         else None)
+            if follow_up:
+                self.signal_fn(follow_up)
+        except Exception:
+            self.handleError(record)
+
+    def handleError(self, record):
+        """Report a failed emit as ``logging.Handler`` does (one traceback on
+        stderr while ``logging.raiseExceptions`` is True), but never raise:
+        the stdlib version only swallows ``OSError``, so a closed or replaced
+        stderr (``ValueError``) would otherwise escape into the library call
+        that logged."""
+        try:
+            super().handleError(record)
+        except Exception:
+            pass
 
 class TurtleWaveGUI(QMainWindow):
 
@@ -909,10 +1257,7 @@ class TurtleWaveGUI(QMainWindow):
         summary_row.addWidget(self.reject_summary_label, 1)
 
         self.restore_reject_defaults_btn = QPushButton("Restore defaults")
-        self.restore_reject_defaults_btn.setToolTip(
-            "Back to "
-            + reject_types_display(DEFAULT_REJECT_TYPES)
-            + " - the set every detector applies when nothing is passed.")
+        self.restore_reject_defaults_btn.setToolTip(RESTORE_DEFAULTS_TIP)
         self.restore_reject_defaults_btn.clicked.connect(
             self.restore_reject_defaults)
         summary_row.addWidget(self.restore_reject_defaults_btn)
@@ -1007,6 +1352,262 @@ class TurtleWaveGUI(QMainWindow):
         self.write_log(
             "Restored the default excluded event types: "
             + reject_types_display(DEFAULT_REJECT_TYPES))
+
+    def _set_reject_types(self, reject_types):
+        """Tick exactly ``reject_types`` and refresh every echo."""
+        wanted = set(reject_types or ())
+        checks = getattr(self, 'reject_type_checks', None) or {}
+        for token, check in checks.items():
+            check.setChecked(token in wanted)
+        self.refresh_reject_echoes()
+
+    def _log_excluding(self, reject_types):
+        """A run's ``Excluding: ...`` line."""
+        self.write_log("Excluding: " + reject_types_display(reject_types))
+
+    def _report_db_busy(self, db_path):
+        """A pre-run check found the database held by another process:
+        :data:`DB_BUSY_STATUS` in the status bar, :data:`DB_BUSY_LOG` in the
+        log."""
+        self.statusBar().showMessage(DB_BUSY_STATUS)
+        self.write_log(DB_BUSY_LOG.format(
+            db_path=QtCore.QDir.toNativeSeparators(db_path)))
+
+    def _log_reject_sets_unreadable(self, db_path, exc):
+        """The log line of a recorded-exclusion-set read that failed."""
+        self.write_log(
+            f"Could not read the recorded exclusion sets from {db_path}: "
+            f"{type(exc).__name__}: {exc}")
+
+    def _exclusion_gate(self, event_type, method, frequency):
+        """Pre-run check (4.8.0 spec 1, Amendment B): one scope (event type,
+        method, band) keeps one exclusion set.
+
+        Reads the sets of the runs that still own events of the scope
+        (``live_only``). One set equal to the ticked one, or none: no dialog
+        (a pre-4.4.0 scope gets :data:`EXCLUSION_UNRECORDED_LOG` once per
+        session). Otherwise, when the scope holds no events (its runs found
+        none, or there is no events table): no dialog, one
+        :data:`EXCLUSION_EMPTY_SCOPE_LOG` line. One differing set: dialog 1,
+        ``Use the earlier set`` or ``Cancel``. Two or more sets: dialog 2,
+        ``Close`` only. Nothing here deletes anything. Every read shares one
+        connection with a :data:`GATE_BUSY_TIMEOUT_SECONDS` busy timeout; a
+        database another process holds gives :meth:`_report_db_busy` and no
+        run. A database that cannot be opened or read for any other reason
+        is logged as the reject-set read logs it, and the ticked set runs.
+
+        Returns
+        -------
+        list of str or None
+            The set to run with: the ticked one, or the recorded one after
+            ``Use the earlier set`` (then also ticked); ``None`` when the run
+            must not start.
+        """
+        ticked = self.selected_reject_types()
+        db_path = self._events_db_path()
+        if not db_path or not os.path.isfile(db_path) or not frequency:
+            return ticked
+        lo, hi = float(frequency[0]), float(frequency[1])
+        # one read connection with a short busy timeout for every read here;
+        # a database held by another process stops the run at once instead
+        # of freezing the GUI for the 60 s default
+        conn = None
+        try:
+            conn = connect_events_db(db_path,
+                                     timeout=GATE_BUSY_TIMEOUT_SECONDS)
+            conn.execute("PRAGMA query_only = ON")
+            # BEGIN + a first read takes the shared lock for the reads
+            conn.execute("BEGIN")
+            conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+        except Exception as e:
+            if conn is not None:
+                conn.close()
+            if is_sqlite_busy(e):
+                self._report_db_busy(db_path)
+                return None
+            # unreadable (no permission, not a database, a share that
+            # refuses the file): the reject-set read's own path, which logs
+            # and lets the run go on with the ticked set
+            self._log_reject_sets_unreadable(db_path, e)
+            return ticked
+        try:
+            sets = self.db_run_reject_sets(
+                db_path, event_type, method=str(method), frequency=(lo, hi),
+                recorded_only=True, live_only=True, conn=conn)
+            if not sets:
+                self._log_unrecorded_scope(db_path, event_type, method, lo,
+                                           hi, ticked, conn=conn)
+                return ticked
+            if len(sets) == 1 and reject_key(sets[0]) == reject_key(ticked):
+                return ticked
+            n_events = self._scope_event_count(db_path, event_type, method,
+                                               lo, hi, conn=conn)
+        finally:
+            conn.close()
+        events = EVENT_PLURAL.get(event_kind(event_type, method), event_type)
+        # Runs recorded, but no event of the scope left (they found none, or
+        # the events table is missing): nothing to keep consistent with, and
+        # the dialogs' "This database holds ... events" would be false. An
+        # unreadable count (None) keeps the dialog.
+        if n_events == 0:
+            self.write_log(EXCLUSION_EMPTY_SCOPE_LOG.format(
+                method=method, events=events, lo=lo, hi=hi,
+                recorded='; '.join(reject_types_display(s) for s in sets),
+                ticked=reject_types_display(ticked)))
+            return ticked
+        native = QtCore.QDir.toNativeSeparators(db_path)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        if len(sets) > 1:
+            return self._exclusion_mixed(box, sets, events, method, lo, hi,
+                                         db_path, native)
+        recorded = sets[0]
+        rec_txt = reject_types_display(recorded)
+        tick_txt = reject_types_display(ticked)
+        box.setWindowTitle(EXCLUSION_DIFFERS_TITLE)
+        box.setText(EXCLUSION_DIFFERS_TEXT.format(
+            events=events, method=method, lo=lo, hi=hi, recorded=rec_txt,
+            ticked=tick_txt))
+        box.setInformativeText("\n\n".join([
+            EXCLUSION_DIFFERS_INFO,
+            EXCLUSION_KEEP_INFO.format(recorded=rec_txt),
+            EXCLUSION_NEW_FOLDER_INFO.format(ticked=tick_txt)]))
+        box.setDetailedText(EXCLUSION_DETAILS.format(db_path=native))
+        use = box.addButton(EXCLUSION_USE_EARLIER, QMessageBox.AcceptRole)
+        cancel = box.addButton(EXCLUSION_CANCEL, QMessageBox.RejectRole)
+        box.setDefaultButton(use)
+        box.setEscapeButton(cancel)
+        _min_width(box)
+        self._exec_box(box)
+        if box.clickedButton() is use:
+            self._set_reject_types(recorded)
+            self.write_log(EXCLUSION_USE_LOG.format(recorded=rec_txt))
+            return self.selected_reject_types()
+        self.statusBar().showMessage(EXCLUSION_CANCEL_STATUS.format(
+            method=method, events=events, recorded=rec_txt))
+        self.write_log(EXCLUSION_CANCEL_LOG)
+        return None
+
+    def _exclusion_mixed(self, box, sets, events, method, lo, hi, db_path,
+                         native):
+        """Dialog 2 of :meth:`_exclusion_gate`: the scope already holds
+        ``len(sets)`` sets, so no run may add to it. Always ``None``."""
+        shown = [reject_types_display(s) for s in sets]
+        k = len(sets)
+        box.setWindowTitle(EXCLUSION_MIXED_TITLE)
+        box.setText(EXCLUSION_MIXED_TEXT.format(
+            events=events, method=method, lo=lo, hi=hi, k=k,
+            sets='; '.join(shown)))
+        box.setInformativeText(EXCLUSION_MIXED_INFO)
+        box.setDetailedText(EXCLUSION_MIXED_DETAILS.format(
+            db_path=native, sets="\n".join(shown)))
+        close = box.addButton(EXCLUSION_CLOSE, QMessageBox.RejectRole)
+        box.setDefaultButton(close)
+        box.setEscapeButton(close)
+        _min_width(box)
+        self._exec_box(box)
+        self.statusBar().showMessage(EXCLUSION_MIXED_STATUS.format(
+            method=method, events=events, k=k))
+        self.write_log(EXCLUSION_MIXED_LOG.format(
+            method=method, events=events, lo=lo, hi=hi, db_path=db_path, k=k,
+            sets='; '.join(shown)))
+        return None
+
+    def _log_unrecorded_scope(self, db_path, event_type, method, lo, hi,
+                              ticked, conn=None):
+        """:data:`EXCLUSION_UNRECORDED_LOG`, once per scope per session, when
+        the scope holds events whose runs recorded no set (before 4.4.0) and
+        the set they probably used differs from the ticked one."""
+        scope = (os.path.abspath(db_path), str(event_type), str(method),
+                 lo, hi)
+        logged = getattr(self, '_unrecorded_logged', None)
+        if logged is None:
+            logged = self._unrecorded_logged = set()
+        if scope in logged:
+            return
+        if not self._scope_event_count(db_path, event_type, method, lo, hi,
+                                       conn=conn):
+            return
+        old = self.db_run_reject_sets(db_path, event_type, method=str(method),
+                                      frequency=(lo, hi), recorded_only=False,
+                                      conn=conn)
+        assumed = old[0] if old else list(PRE_4_4_REJECT_TYPES)
+        if reject_key(assumed) == reject_key(ticked):
+            return
+        logged.add(scope)
+        self.write_log(EXCLUSION_UNRECORDED_LOG.format(
+            method=method,
+            events=EVENT_PLURAL.get(event_kind(event_type, method),
+                                    event_type),
+            assumed=reject_types_display(assumed),
+            ticked=reject_types_display(ticked)))
+
+    def _scope_event_count(self, db_path, event_type, method, lo, hi,
+                           conn=None):
+        """Events of one scope (event type, method, band), read on ``conn``
+        when given (left open) or on a connection of its own.
+
+        Returns
+        -------
+        int or None
+            The count; ``0`` when there is no ``events`` table; ``None`` when
+            the database cannot be read (locked, corrupt), which callers must
+            not take for an empty scope.
+        """
+        own = conn is None
+        try:
+            if own:
+                conn = connect_events_db(db_path)
+            if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND "
+                    "name = 'events'").fetchone() is None:
+                return 0
+            return int(conn.execute(
+                "SELECT COUNT(*) FROM events WHERE event_type = ? AND "
+                "method = ? AND ABS(freq_lower - ?) < 1e-6 AND "
+                "ABS(freq_upper - ?) < 1e-6",
+                (str(event_type), str(method), float(lo), float(hi))
+            ).fetchone()[0] or 0)
+        except Exception:
+            return None
+        finally:
+            if own and conn is not None:
+                conn.close()
+
+    def _exclusion_backstop(self, err, event_type, method):
+        """Worker-thread error path for the library's reject-set refusal.
+
+        When ``err`` is check 4 (:func:`is_reject_set_changed_error`), log
+        :data:`EXCLUSION_BACKSTOP` (never the library text) and queue the
+        warning box with the library message under Show Details. Returns
+        ``True`` when handled, ``False`` for any other error, which then
+        keeps its own path.
+        """
+        if not is_reject_set_changed_error(err):
+            return False
+        text = EXCLUSION_BACKSTOP.format(
+            method=method,
+            events=EVENT_PLURAL.get(event_kind(event_type, method),
+                                    event_type))
+        self.write_log(text)
+        QtCore.QMetaObject.invokeMethod(
+            self, "show_exclusion_backstop", QtCore.Qt.QueuedConnection,
+            QtCore.Q_ARG(str, text), QtCore.Q_ARG(str, str(err)))
+        return True
+
+    @QtCore.pyqtSlot(str, str)
+    def show_exclusion_backstop(self, text, details):
+        """The backstop box: :data:`EXCLUSION_BACKSTOP_TITLE`, ``text``, and
+        the library message only in Show Details."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle(EXCLUSION_BACKSTOP_TITLE)
+        box.setText(text)
+        box.setDetailedText(details)
+        box.addButton(QMessageBox.Ok)
+        _min_width(box)
+        self.statusBar().showMessage(EXCLUSION_BACKSTOP_TITLE)
+        self._exec_box(box)
 
     def show_reject_types_group(self):
         """Switch to the Setup tab and focus the excluded-event-types group.
@@ -1263,7 +1864,17 @@ class TurtleWaveGUI(QMainWindow):
         method_layout = QHBoxLayout()
         method_layout.addWidget(QLabel("Detection Method:"))
         self.sw_method_combo = QComboBox()
-        self.sw_method_combo.addItems(["Massimini2004", "AASM/Massimini2004", "Ngo2015", "Staresina2015"])
+        self.sw_method_combo.addItems(["Massimini2004", "AASM/Massimini2004",
+                                       "Ngo2015", "Staresina2015",
+                                       DELTAZC_METHOD])
+        # The combo text is not the stored name for DeltaZC: the stored name
+        # is built from the amplitude rule at Run (deltazc_token).
+        self.sw_method_combo.setItemData(
+            self.sw_method_combo.findText(DELTAZC_METHOD), DELTAZC_ITEM_TIP,
+            QtCore.Qt.ToolTipRole)
+        # DeltaZC's rule and its three values, kept across method switches
+        # for the session (not saved across restarts)
+        self._deltazc_rule = {'rule': 'P', 'p': 75, 'uv': 0.0, 'k': 3.0}
         method_layout.addWidget(self.sw_method_combo)
         params_form.addLayout(method_layout)
         
@@ -1409,6 +2020,9 @@ class TurtleWaveGUI(QMainWindow):
         # Import the detector class to access parameters
         try:
             
+            if method_name == DELTAZC_METHOD:
+                self._build_deltazc_panel()
+                return
             # Create a temporary detector with the selected method to access its parameters
             detector = ImprovedDetectSlowWave(method=method_name)
             
@@ -1764,6 +2378,219 @@ class TurtleWaveGUI(QMainWindow):
             # Log the change
             self.write_log(f"Updated parameters for {method_name} slow wave detection method")
 
+    # ------------------------------------------------------------------
+    # DeltaZC (delta waves): fixed band and duration, a chosen amplitude rule
+    # ------------------------------------------------------------------
+    def _build_deltazc_panel(self):
+        """The DeltaZC branch of :meth:`update_sw_params_for_method`:
+        description, read-only duration and band, the amplitude rule, the
+        stored-name label and Invert Signal. Band and duration come from the
+        library; the token from :func:`deltazc_token`."""
+        lay = self.method_params_layout
+        self.sw_param_widgets = {}
+        desc = QLabel(DELTAZC_DESCRIPTION)
+        desc.setWordWrap(True)
+        desc.setStyleSheet("color: #333; font-style: italic; "
+                           "background-color: #f0f4f7; padding: 8px; "
+                           "border-radius: 4px;")
+        lay.addWidget(desc)
+        lay.addSpacing(10)
+        head = QLabel(f"<b>Parameters for {DELTAZC_METHOD}:</b>")
+        head.setAlignment(QtCore.Qt.AlignCenter)
+        lay.addWidget(head)
+
+        # --- Wave Duration (read-only, from the library) ---------------
+        d_lo, d_hi = fixed_sw_duration(DELTAZC_METHOD)
+        dur_group = QGroupBox("Wave Duration")
+        dur_lay = QHBoxLayout()
+        boxes = {}
+        for key, label, val in (('min', "Min (s):", d_lo),
+                                ('max', "Max (s):", d_hi)):
+            dur_lay.addWidget(QLabel(label))
+            spin = QDoubleSpinBox()
+            spin.setDecimals(3)          # before setValue: it rounds
+            spin.setRange(0.01, 10.0)
+            spin.setValue(float(val))
+            spin.setEnabled(False)
+            spin.setToolTip(FIXED_DELTAZC_TIP)
+            dur_lay.addWidget(spin)
+            boxes[key] = spin
+        dur_group.setToolTip(FIXED_DELTAZC_TIP)
+        dur_group.setLayout(dur_lay)
+        lay.addWidget(dur_group)
+        self.sw_param_widgets["duration"] = boxes
+
+        # --- Frequency Band (fixed) -----------------------------------
+        b_lo, b_hi = fixed_sw_band(DELTAZC_METHOD)
+        band_group = QGroupBox("Frequency Band (fixed)")
+        band_lay = QVBoxLayout()
+        self.sw_band_label = QLabel(
+            f"{b_lo:g}–{b_hi:g} Hz band-pass · fixed for this method")
+        self.sw_band_label.setAlignment(QtCore.Qt.AlignCenter)
+        self.sw_band_label.setWordWrap(True)
+        self.sw_band_label.setToolTip(FIXED_DELTAZC_TIP)
+        band_lay.addWidget(self.sw_band_label)
+        if DELTAZC_FILTER_ORDER:
+            order_lbl = QLabel(
+                f"{self._ordinal(DELTAZC_FILTER_ORDER)}-order Butterworth, "
+                f"zero phase")
+            order_lbl.setAlignment(QtCore.Qt.AlignCenter)
+            order_lbl.setStyleSheet("color: #888888;")
+            order_lbl.setToolTip(FIXED_DELTAZC_TIP)
+            band_lay.addWidget(order_lbl)
+            self.sw_param_widgets["filter_order_label"] = order_lbl
+        band_group.setToolTip(FIXED_DELTAZC_TIP)
+        band_group.setLayout(band_lay)
+        lay.addWidget(band_group)
+
+        # --- Amplitude Rule -------------------------------------------
+        st = self._deltazc_rule
+        rule_group = QGroupBox("Amplitude Rule")
+        grid = QtWidgets.QGridLayout()
+        self.deltazc_group = QtWidgets.QButtonGroup(rule_group)
+        self.deltazc_group.setExclusive(True)
+        r_p = QtWidgets.QRadioButton("Top share per channel")
+        r_f = QtWidgets.QRadioButton("Fixed amplitude")
+        r_m = QtWidgets.QRadioButton("Median + k × MAD")
+        p_spin = QSpinBox()
+        p_spin.setRange(1, 99)
+        p_spin.setSingleStep(1)
+        p_spin.setSuffix("th")
+        p_spin.setValue(int(st['p']))
+        f_spin = QDoubleSpinBox()
+        f_spin.setDecimals(2)            # the method name holds two decimals
+        f_spin.setRange(0.0, DELTAZC_F_MAX)
+        f_spin.setSingleStep(0.5)
+        f_spin.setSuffix(" µV")
+        f_spin.setSpecialValueText("not set")   # 0 = not set
+        f_spin.setValue(float(st['uv']))
+        k_spin = QDoubleSpinBox()
+        k_spin.setDecimals(2)
+        k_spin.setRange(0.25, 10.0)
+        k_spin.setSingleStep(0.5)
+        k_spin.setValue(float(st['k']))
+        for radio, tip in ((r_p, DELTAZC_P_TIP), (r_f, DELTAZC_F_TIP),
+                           (r_m, DELTAZC_M_TIP.format(scale=MAD_SCALE))):
+            radio.setToolTip(tip)
+        p_spin.setToolTip(DELTAZC_P_TIP)
+        f_spin.setToolTip(DELTAZC_F_TIP)
+        k_spin.setToolTip(DELTAZC_M_TIP.format(scale=MAD_SCALE))
+        for i, r in enumerate((r_p, r_f, r_m)):
+            self.deltazc_group.addButton(r, i)
+        grid.addWidget(r_p, 0, 0)
+        grid.addWidget(QLabel("percentile"), 0, 1)
+        grid.addWidget(p_spin, 0, 2)
+        hint = QLabel("")
+        hint.setStyleSheet("color: #888888;")
+        grid.addWidget(hint, 1, 0, 1, 3)
+        grid.addWidget(r_f, 2, 0)
+        grid.addWidget(QLabel("at least"), 2, 1)
+        grid.addWidget(f_spin, 2, 2)
+        grid.addWidget(r_m, 3, 0)
+        grid.addWidget(QLabel("k ="), 3, 1)
+        grid.addWidget(k_spin, 3, 2)
+        stored = QLabel("")
+        stored.setStyleSheet("font-family: monospace;")
+        grid.addWidget(stored, 4, 0, 1, 3)
+        warn = QLabel(DELTAZC_P_WARNING)
+        warn.setWordWrap(True)
+        warn.setStyleSheet("color: #888888;")    # the tab's muted warning
+        grid.addWidget(warn, 5, 0, 1, 3)
+        rule_group.setLayout(grid)
+        lay.addWidget(rule_group)
+        {'P': r_p, 'F': r_f, 'M': r_m}[st['rule']].setChecked(True)
+        self.sw_param_widgets["deltazc"] = {
+            'radios': {'P': r_p, 'F': r_f, 'M': r_m},
+            'boxes': {'P': p_spin, 'F': f_spin, 'M': k_spin},
+            'hint': hint, 'stored': stored, 'warning': warn}
+        self.deltazc_group.buttonToggled.connect(
+            lambda *_: self._deltazc_changed())
+        for box in (p_spin, f_spin, k_spin):
+            box.valueChanged.connect(lambda *_: self._deltazc_changed())
+        self._deltazc_changed()
+
+        # --- Signal Processing Options (as for every method) -------------
+        options_group = QGroupBox("Signal Processing Options")
+        options_layout = QHBoxLayout()
+        invert_check = QCheckBox("Invert Signal")
+        invert_check.setChecked(False)
+        options_layout.addWidget(invert_check)
+        options_group.setLayout(options_layout)
+        lay.addWidget(options_group)
+        self.sw_param_widgets["invert"] = invert_check
+        lay.addStretch(1)
+
+    @staticmethod
+    def _ordinal(n):
+        n = int(n)
+        suffix = 'th' if 10 <= n % 100 <= 20 else \
+            {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')
+        return f"{n}{suffix}"
+
+    def _deltazc_rule_choice(self):
+        """``(rule, value)`` of the DeltaZC panel as it stands."""
+        w = self.sw_param_widgets["deltazc"]
+        rule = next(r for r, b in w['radios'].items() if b.isChecked())
+        box = w['boxes'][rule]
+        value = int(box.value()) if rule == 'P' else float(box.value())
+        return rule, value
+
+    def _deltazc_changed(self):
+        """A radio or value changed: enable only the chosen row's box,
+        remember the rule, refresh the hint, the stored name and the
+        percentile warning."""
+        w = (getattr(self, 'sw_param_widgets', None) or {}).get("deltazc")
+        if not w:
+            return
+        rule, value = self._deltazc_rule_choice()
+        for r, box in w['boxes'].items():
+            box.setEnabled(r == rule)
+        self._deltazc_rule = {'rule': rule,
+                              'p': int(w['boxes']['P'].value()),
+                              'uv': float(w['boxes']['F'].value()),
+                              'k': float(w['boxes']['M'].value())}
+        p = int(w['boxes']['P'].value())
+        w['hint'].setText(
+            f"keeps the top {100 - p}% of candidate waves on each channel")
+        w['warning'].setVisible(rule == 'P')
+        # A fixed value under the 1 µV floor (or not set) is a name Run
+        # refuses, so no name is shown for it. k needs no guard: every value
+        # the box allows (0.25-10, two decimals) is accepted.
+        if rule == 'F' and value < DELTAZC_F_MIN:
+            w['stored'].setText(DELTAZC_NO_NAME)
+            return
+        try:
+            name = deltazc_token(rule, value)
+        except (ValueError, RuntimeError):
+            name = "—"
+        w['stored'].setText(f"Stored as method: {name}")
+
+    def _deltazc_method_or_warn(self):
+        """The stored DeltaZC name for the panel's rule, or ``None`` after
+        telling the user why there is none (the run does not start)."""
+        w = self.sw_param_widgets["deltazc"]
+        rule, value = self._deltazc_rule_choice()
+        f_box = w['boxes']['F']
+        if rule == 'F' and value <= 0:
+            QMessageBox.warning(self, DELTAZC_NEEDED_TITLE,
+                                DELTAZC_NEEDED_TEXT)
+            f_box.setFocus()
+            return None
+        if rule == 'F' and value < DELTAZC_F_MIN:
+            QMessageBox.warning(self, DELTAZC_RANGE_TITLE,
+                                DELTAZC_RANGE_TEXT.format(value=f"{value:g}"))
+            f_box.setFocus()
+            return None
+        try:
+            return deltazc_token(rule, value)
+        except ValueError:
+            QMessageBox.warning(self, DELTAZC_REFUSED_TITLE,
+                                DELTAZC_REFUSED_TEXT.format(
+                                    value=f"{value:g}"))
+            if rule == 'F':
+                f_box.setFocus()
+            return None
+
     def detect_sw_thread(self):
         """Start slow wave detection in a separate thread"""
         if not self.dataset:
@@ -1802,6 +2629,15 @@ class TurtleWaveGUI(QMainWindow):
         if not self.selected_stages:
             QMessageBox.critical(self, "Error", "No sleep stages selected. Please select at least one stage.")
             return
+
+        # DeltaZC: the stored name is built here, once, from the amplitude
+        # rule (deltazc_token); every later use takes it, never the combo text
+        delta = self.sw_method == DELTAZC_METHOD
+        if delta:
+            token = self._deltazc_method_or_warn()
+            if token is None:
+                return
+            self.sw_method = token
         
 
 
@@ -1811,7 +2647,17 @@ class TurtleWaveGUI(QMainWindow):
             polar = 'opposite' if self.sw_param_widgets.get("invert", QCheckBox()).isChecked() else 'normal'
             
             # ===  Method-specific parameters ===
-            if self.sw_method in ["Massimini2004", "AASM/Massimini2004"]:
+            if delta:
+                # Fixed band and duration, and an amplitude rule carried by
+                # the method name alone: nothing else is sent. The band is
+                # kept here for the scoring gate, counts and density; the
+                # detector call sends frequency=None (detect_sw).
+                frequency = fixed_sw_band(self.sw_method)
+                trough_duration = None
+                min_dur = max_dur = None
+                neg_peak_thresh = p2p_thresh = None
+                peak_thresh_sigma = ptp_thresh_sigma = None
+            elif self.sw_method in ["Massimini2004", "AASM/Massimini2004"]:
                 # Get filter parameters
                 filter_widgets = self.sw_param_widgets["filter"]
                 frequency = (filter_widgets["min_freq"].value(), filter_widgets["max_freq"].value())
@@ -1888,11 +2734,20 @@ class TurtleWaveGUI(QMainWindow):
                 p2p_thresh = 140.0
                 
             # Log the processed parameters
-            self.write_log(f"Using method: {self.sw_method}")
+            if delta:
+                self.write_log(
+                    f"Using method: {self.sw_method} (delta waves, adapted "
+                    f"method; {deltazc_rule_words(self.sw_method)})")
+            else:
+                self.write_log(f"Using method: {self.sw_method}")
             self.write_log(f"Frequency range: {frequency} Hz")
             
             #  Log the appropriate duration parameter based on method 
-            if self.sw_method in ["Massimini2004", "AASM/Massimini2004"]:
+            if delta:
+                d_lo, d_hi = fixed_sw_duration(self.sw_method)
+                self.write_log(f"Duration range: {d_lo:g}-{d_hi:g} s "
+                               f"(fixed for DeltaZC)")
+            elif self.sw_method in ["Massimini2004", "AASM/Massimini2004"]:
                 self.write_log(f"Trough duration: {trough_duration[0]:.2f}-{trough_duration[1]:.2f} s")
             elif self.sw_method in PUBLISHED_BAND_SW_METHODS:
                 d_lo, d_hi = published_sw_duration(self.sw_method)
@@ -1905,7 +2760,11 @@ class TurtleWaveGUI(QMainWindow):
             # from this tab. Ngo2015 and Staresina2015 run on their published
             # criteria with no absolute μV floor, so logging a μV number for
             # them would put a false record in the log tab.
-            if self.sw_method in ["Massimini2004", "AASM/Massimini2004"]:
+            if delta:
+                self.write_log(
+                    "Amplitude criteria: the rule in the method name only "
+                    "(no band, duration or amplitude argument is sent).")
+            elif self.sw_method in ["Massimini2004", "AASM/Massimini2004"]:
                 self.write_log(f"Negative peak threshold: {neg_peak_thresh} μV")
                 self.write_log(f"Peak-to-peak threshold: {p2p_thresh} μV")
             elif self.sw_method == "Staresina2015":
@@ -1969,6 +2828,14 @@ class TurtleWaveGUI(QMainWindow):
                 self.sw_detection_params['ptp_thresh_sigma'] = ptp_thresh_sigma
     
         
+        # runs of this scope under another exclusion set: ask first
+        reject_types = self._exclusion_gate(
+            'slow_wave', self.sw_detection_params['method'],
+            self.sw_detection_params['frequency'])
+        if reject_types is None:
+            return
+        self.sw_detection_params['reject_types'] = reject_types
+
         # the scoring as it is on disk now, read once here and used by both
         # the scoring-changed check and the run
         annot = self._fresh_annotations()
@@ -1990,7 +2857,9 @@ class TurtleWaveGUI(QMainWindow):
         # Start detection
         self.statusBar().showMessage(
             self._replace_status('slow_wave', self.sw_detection_params['method'],
-                                 replace) or "Detecting slow waves...")
+                                 replace)
+            or (f"Detecting delta waves ({self.sw_method})..." if delta
+                else "Detecting slow waves..."))
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)  # Indeterminate progress
         
@@ -1998,10 +2867,9 @@ class TurtleWaveGUI(QMainWindow):
         self.detect_sw_btn.setEnabled(False)
         
         # Log
-        self.write_log("Starting slow wave detection...")
-        self.write_log(
-            "Excluding: "
-            + reject_types_display(self.sw_detection_params['reject_types']))
+        self.write_log("Starting delta wave detection..." if delta
+                       else "Starting slow wave detection...")
+        self._log_excluding(self.sw_detection_params['reject_types'])
         
         # Start thread
         self.sw_thread = threading.Thread(target=self.detect_sw)
@@ -2043,8 +2911,15 @@ class TurtleWaveGUI(QMainWindow):
             detect_kwargs = {k: v for k, v in params.items() if k not in ['min_dur', 'max_dur', 
                                                                           'trough_duration', 'peak_thresh_sigma', 
                                                                           'ptp_thresh_sigma']}
+            delta = is_delta_method(params['method'])
+            label = "Delta wave" if delta else "Slow wave"
             # Method-specific parameters
-            if params['method'] in ["Massimini2004", "AASM/Massimini2004"]:
+            if delta:
+                # the method name carries the rule; band, duration and
+                # amplitude arguments stay None
+                for k in ('frequency', 'neg_peak_thresh', 'p2p_thresh'):
+                    detect_kwargs[k] = None
+            elif params['method'] in ["Massimini2004", "AASM/Massimini2004"]:
                 # For Massimini methods, use trough_duration
                 self.write_log(f"Using trough_duration: {params['trough_duration']}")
                 detect_kwargs['trough_duration'] = params['trough_duration']
@@ -2080,10 +2955,20 @@ class TurtleWaveGUI(QMainWindow):
             # this run writes can be told apart from rows an earlier run left.
             runs_before = self.db_run_ids(db_path, 'slow_wave', params['method'])
 
-            slow_waves = event_processor.detect_slow_waves(**detect_kwargs)
+            try:
+                slow_waves = event_processor.detect_slow_waves(**detect_kwargs)
+            except ValueError as e:
+                if delta and "only method of its run" in str(e):
+                    # DeltaZC refused alongside another method: raised before anything is
+                    # written; say so, reset nothing on the tab
+                    self.write_log(f"{DELTAZC_ALONE_TITLE}: {e}")
+                    QtCore.QMetaObject.invokeMethod(
+                        self, "show_deltazc_alone", QtCore.Qt.QueuedConnection)
+                    return
+                raise
             self.log_review_carryover(event_processor,
                                       params.get('replace_channels'))
-            sw_count = self.log_event_count("Slow wave", slow_waves)
+            sw_count = self.log_event_count(label, slow_waves)
 
             # The method is kept UNESCAPED for every database query: that is how
             # the detector stores it, so 'AASM/Massimini2004' must not be
@@ -2101,14 +2986,14 @@ class TurtleWaveGUI(QMainWindow):
                 params['stage'], run_ids=new_runs)
 
             sw_coverage = self.verify_db_channels(
-                "Slow wave", db_path, 'slow_wave', params['method'],
+                label, db_path, 'slow_wave', params['method'],
                 params['chan'], params['frequency'], params['stage'])
 
             # Density from the database, not from JSON. The denominator is the
             # searched time this run stored in analysed_time, selected by the
             # run's own exclusion set.
             self.report_db_density(
-                "Slow wave", db_path, 'slow_wave', params['method'],
+                label, db_path, 'slow_wave', params['method'],
                 params['frequency'], params['stage'], subject,
                 params['reject_types'])
 
@@ -2144,6 +3029,9 @@ class TurtleWaveGUI(QMainWindow):
                         # name the duration the detector actually used
                         parameters_summary['duration'] = list(
                             published_sw_duration(params['method']))
+                    elif delta:
+                        parameters_summary['duration'] = list(
+                            fixed_sw_duration(params['method']))
                     if params['method'] == "Ngo2015":
                         parameters_summary['peak_thresh_sigma'] = params.get('peak_thresh_sigma')
                         parameters_summary['ptp_thresh_sigma'] = params.get('ptp_thresh_sigma')
@@ -2179,14 +3067,18 @@ class TurtleWaveGUI(QMainWindow):
             )
             
         except Exception as e:
-            self.write_log(f"Error detecting slow waves: {str(e)}")
-            import traceback
-            traceback.print_exc()
-            QtCore.QMetaObject.invokeMethod(
-                self, "show_error", 
-                QtCore.Qt.QueuedConnection,
-                QtCore.Q_ARG(str, f"Failed to detect slow waves: {str(e)}")
-            )
+            # the library's reject-set refusal gets the plain-words box;
+            # anything else keeps the generic error path
+            if not self._exclusion_backstop(
+                    e, 'slow_wave', self.sw_detection_params.get('method')):
+                self.write_log(f"Error detecting slow waves: {str(e)}")
+                import traceback
+                traceback.print_exc()
+                QtCore.QMetaObject.invokeMethod(
+                    self, "show_error",
+                    QtCore.Qt.QueuedConnection,
+                    QtCore.Q_ARG(str, f"Failed to detect slow waves: {str(e)}")
+                )
             
             # Re-enable button in main thread
             QtCore.QMetaObject.invokeMethod(
@@ -2634,6 +3526,13 @@ class TurtleWaveGUI(QMainWindow):
             'stage': self.kc_selected_stages,
         }
 
+        reject_types = self._exclusion_gate(
+            'k_complex', self.kc_detection_params['method'],
+            self.kc_detection_params['frequency'])
+        if reject_types is None:
+            return
+        self.kc_detection_params['reject_types'] = reject_types
+
         annot = self._fresh_annotations()
         if annot is None:
             return
@@ -2656,9 +3555,7 @@ class TurtleWaveGUI(QMainWindow):
         self.progress.setRange(0, 0)
         self.detect_kc_btn.setEnabled(False)
         self.write_log("Starting K-complex detection...")
-        self.write_log(
-            "Excluding: "
-            + reject_types_display(self.kc_detection_params['reject_types']))
+        self._log_excluding(self.kc_detection_params['reject_types'])
 
         self.kc_thread = threading.Thread(target=self.detect_kc)
         self.kc_thread.daemon = True
@@ -2773,12 +3670,14 @@ class TurtleWaveGUI(QMainWindow):
                 self, "finish_kc_detection",
                 QtCore.Qt.QueuedConnection)
         except Exception as e:
-            self.write_log(f"Error detecting K-complexes: {e}")
-            import traceback
-            traceback.print_exc()
-            QtCore.QMetaObject.invokeMethod(
-                self, "show_error", QtCore.Qt.QueuedConnection,
-                QtCore.Q_ARG(str, f"Failed to detect K-complexes: {e}"))
+            if not self._exclusion_backstop(
+                    e, 'k_complex', self.kc_detection_params.get('method')):
+                self.write_log(f"Error detecting K-complexes: {e}")
+                import traceback
+                traceback.print_exc()
+                QtCore.QMetaObject.invokeMethod(
+                    self, "show_error", QtCore.Qt.QueuedConnection,
+                    QtCore.Q_ARG(str, f"Failed to detect K-complexes: {e}"))
             if self.KC_DETECTION_ENABLED:
                 QtCore.QMetaObject.invokeMethod(
                     self.detect_kc_btn, "setEnabled",
@@ -3578,6 +4477,14 @@ class TurtleWaveGUI(QMainWindow):
         # Will be populated from database with method, freq range, and stage
         sw_method_layout.addWidget(self.sw_method_pac_combo)
         event_layout.addLayout(sw_method_layout)
+        # Delta waves are not slow oscillations: a DeltaZC scope is a phase
+        # source only when the user asks for one
+        self.pac_show_delta_check = QCheckBox(SHOW_DELTA_LABEL)
+        self.pac_show_delta_check.setChecked(False)
+        self.pac_show_delta_check.setToolTip(SHOW_DELTA_TIP)
+        self.pac_show_delta_check.toggled.connect(
+            lambda *_: self.populate_detection_methods())
+        event_layout.addWidget(self.pac_show_delta_check)
         
         # Spindle method selection (for SW-Spindle coupling)
         spindle_method_layout = QHBoxLayout()
@@ -4102,6 +5009,15 @@ class TurtleWaveGUI(QMainWindow):
          
 
     
+    @QtCore.pyqtSlot()
+    def show_deltazc_alone(self):
+        """DeltaZC was asked to run with another method. Nothing was
+        written; the tab keeps every setting."""
+        QMessageBox.warning(self, DELTAZC_ALONE_TITLE, DELTAZC_ALONE_TEXT)
+        self.statusBar().showMessage(DELTAZC_ALONE_TITLE)
+        self.detect_sw_btn.setEnabled(True)
+        self.progress.setVisible(False)
+
     @QtCore.pyqtSlot(str)
     def show_error(self, message):
         """Show error message"""
@@ -4767,10 +5683,17 @@ class TurtleWaveGUI(QMainWindow):
             
             # Create display names that include method and frequency range
             sw_display_names = []
+            prev_sw = (getattr(self, 'sw_methods_info', None) or {}).get(
+                self.sw_method_pac_combo.currentText())
             self.sw_methods_info = {}  # Store complete info for each display name
+            show_delta = bool(getattr(self, 'pac_show_delta_check', None)
+                              and self.pac_show_delta_check.isChecked())
             
             for method, freq_lower, freq_upper, stage, count in sw_results:
-                display_name = f"{method} ({freq_lower}-{freq_upper}Hz), {stage}"
+                if is_delta_method(method) and not show_delta:
+                    continue        # opt-in only: "Show delta-wave methods"
+                display_name = sw_scope_label(method, freq_lower, freq_upper,
+                                              stage)
                 sw_display_names.append(display_name)
                 self.sw_methods_info[display_name] = {
                     'method': method,
@@ -4807,6 +5730,27 @@ class TurtleWaveGUI(QMainWindow):
                     combo.addItems(names)
                 finally:
                     combo.blockSignals(blocked)
+            # keep the slow-wave source across a rebuild; a delta source
+            # hidden by the opt-in falls back to the first non-delta scope
+            if prev_sw:
+                keep = next((n for n, i in self.sw_methods_info.items()
+                             if (i['method'], i['freq_range'], i['stage'])
+                             == (prev_sw['method'], prev_sw['freq_range'],
+                                 prev_sw['stage'])), None)
+                blocked = self.sw_method_pac_combo.blockSignals(True)
+                try:
+                    if keep is not None:
+                        self.sw_method_pac_combo.setCurrentText(keep)
+                    elif is_delta_method(prev_sw['method']):
+                        self.sw_method_pac_combo.setCurrentIndex(
+                            0 if self.sw_method_pac_combo.count() else -1)
+                        self.write_log(
+                            f"PAC: delta-wave methods hidden, so the "
+                            f"slow-wave phase source changed from "
+                            f"{prev_sw['method']} to "
+                            f"{self.sw_method_pac_combo.currentText() or 'none'}.")
+                finally:
+                    self.sw_method_pac_combo.blockSignals(blocked)
 
             # Connect selection changes to update channels - exactly once per
             # session. This method is re-run after every detection and on every
@@ -5057,9 +6001,7 @@ class TurtleWaveGUI(QMainWindow):
         self.write_log(f"Amplitude Frequency: {amp_freq[0]}-{amp_freq[1]} Hz")
         self.write_log(f"Channels: {len(selected_channels)} channels")
         self.write_log(f"IDPAC: {self.pac_analysis_params['idpac']}")
-        self.write_log(
-            "Excluding: "
-            + reject_types_display(self.pac_analysis_params['reject_types']))
+        self._log_excluding(self.pac_analysis_params['reject_types'])
         
         # Start thread
         self.pac_thread = threading.Thread(target=self.run_pac_analysis)
@@ -5235,7 +6177,8 @@ class TurtleWaveGUI(QMainWindow):
             expect_scope = (None if params['method'] == "SW-Spindle"
                             else ('continuous', continuous_method))
             self.verify_pac_rows(params['db_path'], subject,
-                                 expect_scope=expect_scope)
+                                 expect_scope=expect_scope,
+                                 reject_types=params['reject_types'])
 
             # Store results for later use
             self.pac_results = {
@@ -5598,7 +6541,12 @@ class TurtleWaveGUI(QMainWindow):
         if not selected_stages:
             QMessageBox.critical(self, "Error", "No sleep stages selected. Please select at least one stage.")
             return
-        
+
+        # runs of this scope under another exclusion set: ask first
+        if self._exclusion_gate('spindle', self.spindle_method,
+                                (self.min_freq, self.max_freq)) is None:
+            return
+
         annot = self._fresh_annotations()
         if annot is None:
             return
@@ -5641,8 +6589,7 @@ class TurtleWaveGUI(QMainWindow):
         # worker: the same reading then drives detection, the density
         # denominator, the stored scope and the summary.
         spindle_reject_types = self.selected_reject_types()
-        self.write_log(
-            "Excluding: " + reject_types_display(spindle_reject_types))
+        self._log_excluding(spindle_reject_types)
 
         # Start thread
         self.spindle_thread = threading.Thread(target=self.detect_spindles, 
@@ -5883,12 +6830,14 @@ class TurtleWaveGUI(QMainWindow):
             )
         
         except Exception as e:
-            self.write_log(f"Error detecting spindles: {str(e)}")
-            QtCore.QMetaObject.invokeMethod(
-                self, "show_error", 
-                QtCore.Qt.QueuedConnection,
-                QtCore.Q_ARG(str, f"Failed to detect spindles: {str(e)}")
-            )
+            if not self._exclusion_backstop(e, 'spindle',
+                                            self.spindle_method):
+                self.write_log(f"Error detecting spindles: {str(e)}")
+                QtCore.QMetaObject.invokeMethod(
+                    self, "show_error",
+                    QtCore.Qt.QueuedConnection,
+                    QtCore.Q_ARG(str, f"Failed to detect spindles: {str(e)}")
+                )
             
             # Re-enable button in main thread
             QtCore.QMetaObject.invokeMethod(
@@ -6366,18 +7315,23 @@ class TurtleWaveGUI(QMainWindow):
         path = state.get('path')
         set_path = self._loaded_path() or ''
         set_base = os.path.basename(set_path) or 'unknown file'
+        fit = ()
         if kind == 'mismatch':
             stored, cur = state['stored'], state['current']
             box.setWindowTitle(DB_OTHER_TITLE)
             box.setText(DB_MISMATCH_TEXT)
-            box.setInformativeText(DB_MISMATCH_INFO.format(
+            recs = (fmt_recording(stored.get('recording_file'),
+                                  stored.get('recording_n_samples'),
+                                  stored.get('recording_s_freq')),
+                    fmt_recording(set_base, cur.get('recording_n_samples'),
+                                  cur.get('recording_s_freq')))
+            info = DB_MISMATCH_INFO.format(
                 db_basename=os.path.basename(path),
-                stored=fmt_recording(stored.get('recording_file'),
-                                     stored.get('recording_n_samples'),
-                                     stored.get('recording_s_freq')),
-                current=fmt_recording(set_base,
-                                      cur.get('recording_n_samples'),
-                                      cur.get('recording_s_freq'))))
+                stored=recs[0], current=recs[1])
+            box.setInformativeText(info)
+            # the two recording lines are compared: never wrap them
+            fit = [ln for ln in info.split('\n')
+                   if any(r in ln for r in recs)]
             box.setDetailedText(f"Database: {_native(path)}\n"
                                 f"Recording: {_native(set_path)}")
         else:
@@ -6396,7 +7350,7 @@ class TurtleWaveGUI(QMainWindow):
         close = box.addButton(DB_CLOSE, QMessageBox.RejectRole)
         box.setDefaultButton(choose)
         box.setEscapeButton(close)
-        _min_width(box)
+        _min_width(box, fit=fit)
         self._exec_box(box)
         if box.clickedButton() is not choose:
             return
@@ -6458,7 +7412,9 @@ class TurtleWaveGUI(QMainWindow):
                         channels, reject_types, annotations=None):
         """``(db_path, stale in this run, stale anywhere)`` for the scope, read
         on a read-only connection; ``(None, [], [])`` when there is nothing
-        to compare (no database, no scoring file, an older library)."""
+        to compare (no database, no scoring file, an older library);
+        ``(db_path, None, None)`` when another process holds the database
+        (:meth:`_report_db_busy`, the run must not start)."""
         if stale_scoring_channels is None:
             return None, [], []
         annot = getattr(self, 'annot_file_path', None)
@@ -6469,7 +7425,10 @@ class TurtleWaveGUI(QMainWindow):
             return None, [], []
         lo, hi = (frequency or (None, None))[:2]
         try:
-            conn = connect_events_db(db_path)
+            # short busy timeout, as in _exclusion_gate: a held database
+            # stops the run instead of freezing the GUI for 60 s per read
+            conn = connect_events_db(db_path,
+                                     timeout=GATE_BUSY_TIMEOUT_SECONDS)
             try:
                 # the same scoring object the run will get (its active
                 # rater), so both hash one rater; the file only when the
@@ -6487,6 +7446,13 @@ class TurtleWaveGUI(QMainWindow):
                                                     **kw)
             finally:
                 conn.close()
+        except sqlite3.OperationalError as e:
+            if not is_sqlite_busy(e):
+                self.write_log(f"Could not check whether the scoring changed "
+                               f"since earlier runs ({e}).")
+                return None, [], []
+            self._report_db_busy(db_path)
+            return db_path, None, None
         except Exception as e:
             # the library refuses the run itself if this check cannot run
             self.write_log(f"Could not check whether the scoring changed "
@@ -6509,6 +7475,8 @@ class TurtleWaveGUI(QMainWindow):
         db_path, stale, everywhere = self._stale_channels(
             event_type, method, frequency, stages, channels, reject_types,
             annotations=annotations)
+        if stale is None:               # database busy: already reported
+            return False, None
         if not stale:
             return True, None
         n = len(stale)
@@ -6641,7 +7609,7 @@ class TurtleWaveGUI(QMainWindow):
                 conn.close()
 
     def count_db_events(self, db_path, event_type, method, frequency,
-                        stage_list, run_ids=None):
+                        stage_list, run_ids=None, so_overlap_only=False):
         """Count the rows a detection run left in ``events``.
 
         Parameters
@@ -6703,6 +7671,13 @@ class TurtleWaveGUI(QMainWindow):
                 run_ids = sorted(run_ids)
                 where.append("run_id IN (%s)" % ",".join("?" * len(run_ids)))
                 params += run_ids
+            if so_overlap_only:
+                # DeltaZC waves inside a slow oscillation; a database without
+                # the column holds none
+                if 'so_overlap' not in {r[1] for r in conn.execute(
+                        "PRAGMA table_info(events)")}:
+                    return (0, 0)
+                where.append("so_overlap = 1")
             cur = conn.cursor()
             cur.execute(
                 "SELECT COUNT(*), COUNT(DISTINCT channel) FROM events "
@@ -6881,9 +7856,19 @@ class TurtleWaveGUI(QMainWindow):
                 f"run's scope.")
             return df
 
-        self.write_log(
-            f"{label} density (events per minute of searched time, excluding "
-            f"{mask_text}, from {db_path}):")
+        delta = is_delta_method(method)
+        if delta:
+            n_so, _ = self.count_db_events(db_path, event_type, method,
+                                           frequency, stage_list,
+                                           so_overlap_only=True)
+            self.write_log(
+                f"{label} density (events per minute of searched time, "
+                f"excluding {mask_text}, and excluding {n_so or 0} waves "
+                f"inside slow oscillations, from {db_path}):")
+        else:
+            self.write_log(
+                f"{label} density (events per minute of searched time, "
+                f"excluding {mask_text}, from {db_path}):")
         for stage_name, grp in df.groupby('stage', dropna=False):
             dens = grp['density_per_min'].dropna()
             minutes = grp['analysed_minutes'].dropna()
@@ -6902,6 +7887,9 @@ class TurtleWaveGUI(QMainWindow):
                 f"{minutes.iloc[0]:.1f} searched min, "
                 f"median {dens.median():.2f}/min "
                 f"(range {dens.min():.2f}-{dens.max():.2f})")
+        if delta:
+            # the rule's own note; the library logs its P-rule line itself
+            self.write_log(deltazc_rule_note(method))
         return df
 
     def remember_run_scope(self, label, **scope):
@@ -6995,7 +7983,8 @@ class TurtleWaveGUI(QMainWindow):
         return scopes
 
     def db_run_reject_sets(self, db_path, event_type, method=None,
-                           frequency=None):
+                           frequency=None, recorded_only=False,
+                           live_only=False, conn=None):
         """The exclusion set(s) ``detection_runs`` recorded for a scope.
 
         The reject set is part of a run's identity: a density computed under
@@ -7016,6 +8005,20 @@ class TurtleWaveGUI(QMainWindow):
             matched against the band in ``params_json``. Runs whose params do
             not record a band are kept, since excluding them would lose the
             only record there is. Default ``None`` (no band filter).
+        recorded_only : bool, optional
+            Read only the ``reject_types`` column, the set the library's
+            reject-set check compares (pre-4.4.0 booleans and a set kept only
+            in ``params_json`` are skipped). Default ``False``.
+        live_only : bool, optional
+            Keep only runs whose ``run_id`` still appears on at least one
+            event of the scope (``events`` matched on event type, method and,
+            when given, band), so a run whose events were all replaced since
+            no longer counts. Falls back to every run (the ``False``
+            behaviour) when ``events`` has no ``run_id`` column or no event of
+            the scope links to a run that yields a set. Default ``False``.
+        conn : sqlite3.Connection or None, optional
+            Read on this connection and leave it open. Default ``None`` opens
+            and closes one.
 
         Returns
         -------
@@ -7027,9 +8030,10 @@ class TurtleWaveGUI(QMainWindow):
         """
         if not db_path or not os.path.exists(db_path):
             return []
-        conn = None
+        own = conn is None
         try:
-            conn = connect_events_db(db_path)
+            if own:
+                conn = connect_events_db(db_path)
             cur = conn.cursor()
             cur.execute("PRAGMA table_info(detection_runs)")
             columns = {r[1] for r in cur.fetchall()}
@@ -7041,23 +8045,24 @@ class TurtleWaveGUI(QMainWindow):
             if method is not None:
                 where.append("method = ?")
                 params.append(str(method))
+            id_col = 'run_id' if 'run_id' in columns else 'NULL'
             cur.execute(
                 f"SELECT {rt_col}, reject_artifacts, reject_arousals, "
-                f"       params_json "
+                f"       params_json, {id_col} "
                 f"FROM detection_runs WHERE {' AND '.join(where)} "
                 f"ORDER BY timestamp DESC", params)
             rows = cur.fetchall()
+            live = (self._live_run_ids(cur, event_type, method, frequency)
+                    if live_only else None)
         except Exception as e:
-            self.write_log(
-                f"Could not read the recorded exclusion sets from {db_path}: "
-                f"{type(e).__name__}: {e}")
+            self._log_reject_sets_unreadable(db_path, e)
             return []
         finally:
-            if conn is not None:
+            if own and conn is not None:
                 conn.close()
 
-        found = []
-        for rj_types, rj_a, rj_r, params_json in rows:
+        found, found_live = [], []
+        for rj_types, rj_a, rj_r, params_json, run_id in rows:
             params = {}
             if params_json:
                 try:
@@ -7073,8 +8078,10 @@ class TurtleWaveGUI(QMainWindow):
                             continue
                     except (TypeError, ValueError):
                         pass
-            if rj_types:
+            if rj_types is not None and (rj_types or recorded_only):
                 types = [t for t in str(rj_types).split(',') if t]
+            elif recorded_only:
+                continue
             elif isinstance(params.get('reject_types'), (list, tuple)):
                 types = [str(t) for t in params['reject_types']]
             elif rj_a is not None or rj_r is not None:
@@ -7087,7 +8094,29 @@ class TurtleWaveGUI(QMainWindow):
             types = order_reject_types(types)
             if types not in found:
                 found.append(types)
-        return found
+            if live and run_id in live and types not in found_live:
+                found_live.append(types)
+        return found_live or found
+
+    @staticmethod
+    def _live_run_ids(cur, event_type, method=None, frequency=None):
+        """``run_id`` values still carried by events of the scope, or
+        ``None`` when ``events`` has no ``run_id`` column."""
+        cur.execute("PRAGMA table_info(events)")
+        if 'run_id' not in {r[1] for r in cur.fetchall()}:
+            return None
+        where = ["event_type = ?", "run_id IS NOT NULL"]
+        params = [str(event_type)]
+        if method is not None:
+            where.append("method = ?")
+            params.append(str(method))
+        if frequency is not None:
+            where.append("ABS(freq_lower - ?) < 1e-6 AND "
+                         "ABS(freq_upper - ?) < 1e-6")
+            params += [float(frequency[0]), float(frequency[1])]
+        cur.execute(f"SELECT DISTINCT run_id FROM events "
+                    f"WHERE {' AND '.join(where)}", params)
+        return {r[0] for r in cur.fetchall()}
 
     def export_scope_csv(self, label, event_type):
         """Write the events and density of one stored scope out as CSV.
@@ -7218,6 +8247,7 @@ class TurtleWaveGUI(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
 
+        rule_note = deltazc_rule_note(scope['method'])
         if written:
             QMessageBox.information(
                 self, "Export complete",
@@ -7225,7 +8255,8 @@ class TurtleWaveGUI(QMainWindow):
                 + "\n".join(written)
                 + "\n\nThe database remains the store of record; these files "
                   "are a snapshot of it."
-                + (f"\n\n{mismatch_note}" if mismatch_note else ""))
+                + (f"\n\n{mismatch_note}" if mismatch_note else "")
+                + (f"\n\n{rule_note}" if rule_note else ""))
         else:
             QMessageBox.warning(
                 self, "Nothing exported",
@@ -7277,7 +8308,8 @@ class TurtleWaveGUI(QMainWindow):
         entries = []
         for scope, types, recorded in choices:
             entries.append(
-                f"{scope['method']}  ·  "
+                ("Delta waves · " if is_delta_method(scope['method']) else "")
+                + f"{scope['method']}  ·  "
                 f"{fmt_freq_token(scope['frequency'][0], scope['frequency'][1])}"
                 f"  ·  "
                 f"{'+'.join(scope['stage']) if scope['stage'] else 'all stages'}"
@@ -7334,7 +8366,8 @@ class TurtleWaveGUI(QMainWindow):
         """Export the K-complex results from the database as CSV."""
         self.export_scope_csv("K-complex", 'k_complex')
 
-    def verify_pac_rows(self, db_path, subject, expect_scope=None):
+    def verify_pac_rows(self, db_path, subject, expect_scope=None,
+                        reject_types=None):
         """Report the PAC rows the run left in the database, per scope.
 
         Read-only. A PAC run that writes CSV files but no database rows is
@@ -7343,6 +8376,13 @@ class TurtleWaveGUI(QMainWindow):
         for success. The breakdown is per ``(event_type, method)`` rather than
         a single count for the subject, because a bare count cannot tell a
         correctly labelled row from one filed under the wrong scope.
+
+        From 4.8 ``pac_coupling.reject_types`` is part of a row's key, so rows
+        of the same scope can sit under several exclusion sets. When
+        ``reject_types`` is given and the column exists, only rows of that set
+        are counted as landed (header :data:`PAC_CHECK_LOG`), and one
+        :data:`PAC_OTHER_SETS_LOG` line says how many rows of other sets are
+        also present.
 
         Parameters
         ----------
@@ -7353,12 +8393,16 @@ class TurtleWaveGUI(QMainWindow):
         expect_scope : tuple of (str, str) or None
             The ``(event_type, method)`` this run should have written. When
             given, that scope is required to be present and non-empty.
+        reject_types : iterable of str or None
+            The exclusion set this run used. ``None``, or a database without
+            the ``reject_types`` column (before 4.8), counts every set.
 
         Returns
         -------
         int or None
-            Rows for `subject` in `expect_scope`, or across all scopes when no
-            scope is given. None when the database could not be read.
+            Rows for `subject` in `expect_scope` (under `reject_types` when
+            it applies), or across all scopes when no scope is given. None
+            when the database could not be read.
         """
         conn = None
         try:
@@ -7374,11 +8418,34 @@ class TurtleWaveGUI(QMainWindow):
                     f"files under the results directory were written.")
                 self.write_log("!" * 60)
                 return 0
-            cur.execute(
-                "SELECT event_type, method, COUNT(*) FROM pac_coupling "
-                "WHERE subject = ? GROUP BY event_type, method "
-                "ORDER BY event_type, method", (subject,))
-            scopes = cur.fetchall()
+            cur.execute("PRAGMA table_info(pac_coupling)")
+            by_set = (reject_types is not None
+                      and 'reject_types' in {r[1] for r in cur.fetchall()})
+            run_key = reject_key(reject_types) if by_set else None
+            if by_set:
+                cur.execute(
+                    "SELECT event_type, method, "
+                    "       SUM(CASE WHEN reject_types = ? THEN 1 ELSE 0 END), "
+                    "       SUM(CASE WHEN reject_types = ? THEN 0 ELSE 1 END) "
+                    "FROM pac_coupling WHERE subject = ? "
+                    "GROUP BY event_type, method ORDER BY event_type, method",
+                    (run_key, run_key, subject))
+                rows = cur.fetchall()
+                scopes = [(e, m, int(n or 0)) for e, m, n, _ in rows]
+                other = {(e, m): int(o or 0) for e, m, _, o in rows}
+                cur.execute(
+                    "SELECT DISTINCT reject_types FROM pac_coupling "
+                    "WHERE subject = ? AND (reject_types IS NULL OR "
+                    "reject_types != ?) ORDER BY reject_types",
+                    (subject, run_key))
+                other_sets = [r[0] for r in cur.fetchall()]
+            else:
+                cur.execute(
+                    "SELECT event_type, method, COUNT(*) FROM pac_coupling "
+                    "WHERE subject = ? GROUP BY event_type, method "
+                    "ORDER BY event_type, method", (subject,))
+                scopes = cur.fetchall()
+                other, other_sets = {}, []
         except Exception as e:
             self.write_log(
                 f"Could not verify PAC rows in {db_path}: "
@@ -7388,37 +8455,73 @@ class TurtleWaveGUI(QMainWindow):
             if conn is not None:
                 conn.close()
 
+        def _set_name(key):
+            # '' is a real set (nothing excluded); the library's sentinel and
+            # NULL are rows whose set is unknown
+            if key is None or key == PAC_REJECT_NOT_RECORDED:
+                return PAC_SET_NOT_RECORDED_TEXT
+            return reject_types_display(key.split(',') if key else [])
+
+        ticked = _set_name(run_key) if by_set else None
+        with_set = f" with {ticked} excluded" if by_set else ""
+        # recorded sets first, in reject_key order; the unknown set last
+        # (SQLite sorts NULL first), named once even when both NULL and the
+        # sentinel are present
+        names = []
+        for k in sorted(other_sets, key=lambda k: (
+                k is None or k == PAC_REJECT_NOT_RECORDED, k or '')):
+            if _set_name(k) not in names:
+                names.append(_set_name(k))
+        also = (PAC_OTHER_SETS_LOG.format(
+            subject=subject, n=sum(other.values()), sets="; ".join(names))
+            if other_sets else None)
+        if by_set:
+            scopes = [s for s in scopes if s[2]]
         total = sum(count for _, _, count in scopes)
+        n_rows = (None if expect_scope is None else
+                  next((count for event_type, method, count in scopes
+                        if (event_type, method) == tuple(expect_scope)), 0))
         if scopes:
             self.write_log(
+                PAC_CHECK_LOG.format(total=total, subject=subject,
+                                     ticked=ticked, db_path=db_path)
+                if by_set else
                 f"Database check: {total} pac_coupling row(s) for subject "
                 f"'{subject}' in {db_path}, by scope:")
             for event_type, method, count in scopes:
                 self.write_log(
                     f"    event_type={event_type!r}, method={method!r}: "
                     f"{count} row(s)")
+            # once per check: when the expected-scope warning follows, the
+            # line goes inside its banner instead
+            if also and n_rows != 0:
+                self.write_log(also)
 
         if expect_scope is None:
             if not scopes:
                 self.write_log("!" * 60)
                 self.write_log(
                     f"!!! Database check: 0 pac_coupling rows for subject "
-                    f"'{subject}' in {db_path}. The PAC results did NOT reach "
-                    f"the database; only the CSV files were written.")
+                    f"'{subject}'{with_set} in {db_path}. The PAC results "
+                    f"did NOT reach the database; only the CSV files were "
+                    f"written.")
+                if also:
+                    self.write_log("!!! " + also)
                 self.write_log("!" * 60)
             return total
 
-        n_rows = next((count for event_type, method, count in scopes
-                       if (event_type, method) == tuple(expect_scope)), 0)
         if not n_rows:
             self.write_log("!" * 60)
             self.write_log(
                 f"!!! Database check: 0 pac_coupling rows for subject "
-                f"'{subject}' under the scope this run should have written, "
-                f"event_type={expect_scope[0]!r}, method={expect_scope[1]!r}.")
+                f"'{subject}'{with_set} under the scope this run should have "
+                f"written, event_type={expect_scope[0]!r}, "
+                f"method={expect_scope[1]!r}.")
             self.write_log(
                 "!!! The results did not reach the database under the "
                 "expected labels; only the CSV files were written.")
+            if also:
+                self.write_log("!!! " + also)
             self.write_log("!" * 60)
         return n_rows
 

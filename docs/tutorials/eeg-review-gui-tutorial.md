@@ -57,6 +57,8 @@ example the share of events whose peak lies outside the band) are listed under
 the topography; the `n checks flagged` link above the table takes you there. The
 **Stage**, **Show** and **Sort** controls above the table change what you see.
 
+*Screenshots of the review GUI in this guide predate the light default of 4.8.0 and show the dark theme.*
+
 ![Channels (QC) tab of the review GUI](../images/gui_review_channels_v4.6.0.png)
 
 *The Channels (QC) tab with a spindle run loaded.*

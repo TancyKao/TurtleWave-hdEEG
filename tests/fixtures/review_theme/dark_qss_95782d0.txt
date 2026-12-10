@@ -1,0 +1,149 @@
+
+QWidget {
+    background: #3a3a3a;
+    color: #e5e5e5;
+    font-family: 'IBM Plex Sans', sans-serif;
+    font-size: 12px;
+}
+QMainWindow { background: #3a3a3a; }
+QMenuBar {
+    background: #353535;
+    border-bottom: 1px solid #1f1f1f;
+}
+QMenuBar::item:selected { background: #4a4a4a; }
+QStatusBar {
+    background: #2d2d2d;
+    border-top: 1px solid #1f1f1f;
+    color: #b8b8b8;
+}
+QDockWidget {
+    background: #424242;
+    color: #e5e5e5;
+}
+QDockWidget::title {
+    background: #2d2d2d;
+    padding: 6px 10px;
+    font-size: 10.5px;
+    text-transform: uppercase;
+    color: #888888;
+    border-bottom: 1px solid #1f1f1f;
+}
+QTabWidget::pane {
+    background: #3a3a3a;
+    border: 1px solid #1f1f1f;
+}
+QTabBar::tab {
+    background: #2d2d2d;
+    color: #b8b8b8;
+    padding: 6px 14px;
+    border: 1px solid transparent;
+}
+QTabBar::tab:selected {
+    background: #3a3a3a;
+    color: #e5e5e5;
+    border-color: #1f1f1f;
+}
+QTableView, QListWidget {
+    background: #3a3a3a;
+    alternate-background-color: #454545;
+    color: #e5e5e5;
+    gridline-color: #1f1f1f;
+    selection-background-color: #2f4d77;
+    selection-color: #e5e5e5;
+}
+QHeaderView::section {
+    background: #2d2d2d;
+    color: #b8b8b8;
+    padding: 6px 8px;
+    border: 0;
+    border-right: 1px solid #1f1f1f;
+    border-bottom: 1px solid #1f1f1f;
+    font-weight: 500;
+}
+QPushButton {
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
+                stop:0 #545454, stop:1 #3e3e3e);
+    color: #e5e5e5;
+    border: 1px solid #5a5a5a;
+    border-radius: 3px;
+    padding: 4px 10px;
+}
+QPushButton:hover {
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
+                stop:0 #5e5e5e, stop:1 #484848);
+}
+QPushButton:disabled { color: #888888; }
+QPushButton#primary {
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
+                stop:0 #3d6fa8, stop:1 #2a5489);
+    color: white;
+    border-color: #4477b3;
+}
+QPushButton#danger {
+    color: #f0a59a;
+    border-color: #e0533f;
+}
+QPushButton#danger:disabled {
+    color: #888888;
+    border-color: #5a5a5a;
+}
+/* Every checkable button (spec R4.2): checked = soft accent fill, 1 px
+   accent border, weight 600, so the state reads without colour. Placed
+   after #primary / #danger so the checked look wins. */
+QPushButton:checked, QToolButton:checked {
+    background: #2c4666;
+    border: 1px solid #5a8fce;
+    color: #e5e5e5;
+    font-weight: 600;
+}
+QPushButton:checked:hover, QToolButton:checked:hover { background: #36557d; }
+QPushButton:checked:disabled, QToolButton:checked:disabled {
+    border: 1px solid #888888;
+    color: #b8b8b8;
+    font-weight: 600;
+}
+QComboBox, QLineEdit, QSpinBox {
+    background: #2a2a2a;
+    color: #e5e5e5;
+    border: 1px solid #5a5a5a;
+    border-radius: 2px;
+    padding: 2px 8px;
+    min-height: 18px;
+}
+QComboBox QAbstractItemView {
+    background: #4a4a4a;
+    selection-background-color: #2f4d77;
+    border: 1px solid #1f1f1f;
+}
+QCheckBox { color: #e5e5e5; spacing: 6px; }
+QCheckBox::indicator {
+    width: 13px; height: 13px;
+    background: #2a2a2a;
+    border: 1px solid #5a5a5a;
+    border-radius: 2px;
+}
+QCheckBox::indicator:checked, QCheckBox::indicator:indeterminate {
+    background: #5a8fce;
+    border-color: #5a8fce;
+}
+QScrollBar:vertical {
+    background: #424242;
+    width: 10px;
+}
+QScrollBar::handle:vertical {
+    background: #5a5a5a;
+    min-height: 24px;
+    border-radius: 3px;
+}
+QGroupBox {
+    background: #424242;
+    border: 1px solid #1f1f1f;
+    margin-top: 8px;
+    padding-top: 8px;
+}
+QGroupBox::title {
+    color: #888888;
+    subcontrol-origin: margin;
+    left: 8px;
+    padding: 0 4px;
+}

@@ -12,7 +12,8 @@ from turtlewave_hdEEG import event_metrics
 from turtlewave_hdEEG.extensions import detection_threshold_values
 from turtlewave_hdEEG.utils import (derive_subject, resolve_reject_types,
                                     resolve_cat,
-                                    warn_interpolated_channels)
+                                    warn_interpolated_channels,
+                                    warn_arousals_in_whole_signal_threshold)
 import json
 import datetime
 import logging
@@ -512,8 +513,10 @@ class ParalEvents:
             Annotation event types whose time is excluded from detection AND
             from the density denominator. ``None`` (default) uses
             :data:`turtlewave_hdEEG.utils.DEFAULT_REJECT_TYPES` --
-            ``('Artefact', 'Arousal', 'Move')`` from 4.4. ``'Resp'`` and
-            ``'Snore'`` are opt-in: pass them explicitly for a sensitivity
+            ``('Artefact',)`` from 4.8 (4.4 to 4.7:
+            ``('Artefact', 'Arousal', 'Move')``). ``'Arousal'`` and ``'Move'``
+            are opt-in. ``'Resp'`` and
+            ``'Snore'`` are opt-in too: pass them explicitly for a sensitivity
             analysis, remembering that in a sleep-disordered-breathing cohort
             their masked time scales with severity, so the surviving sleep is a
             severity-dependent subsample. An empty list rejects nothing.
@@ -651,6 +654,11 @@ class ParalEvents:
         # tuple is handed to fetch(), recorded in detection_runs and used to key
         # the analysed_time denominator, so numerator and denominator cannot
         # describe different time.
+        # Whether the caller named no set at all, so the guard can say the
+        # 4.8 default change is why a re-run now differs from a 4.4-4.7 run.
+        reject_types_defaulted = (reject_types is None
+                                  and reject_artifacts is None
+                                  and reject_arousals is None)
         reject_types = list(resolve_reject_types(
             reject_types, reject_artifacts, reject_arousals,
             logger_=self.logger))
@@ -688,6 +696,11 @@ class ParalEvents:
         # Make sure stage is a list
         if isinstance(stage, str):
             stage = [stage]
+
+        # Once per call: arousals left in move a whole-signal threshold.
+        warn_arousals_in_whole_signal_threshold(
+            method, reject_types, self.annotations, stage, 'spindles',
+            logger_=self.logger, detector_params=detector_params)
         
         # write_db=None means AUTO: the database is the store of record.
         # write_db=False is the legacy escape hatch and is the ONLY mode that
@@ -872,7 +885,8 @@ class ParalEvents:
                     stage_token=stages_key, channels=chan,
                     replace_channels=replace_channels,
                     db_path=db_path, logger=self.logger,
-                    reject_types=list(reject_types))
+                    reject_types=list(reject_types),
+                    reject_types_defaulted=reject_types_defaulted)
 
                 # Refuse channels whose events of this scope were detected
                 # under another scoring (staging or rejection events changed):

@@ -76,6 +76,19 @@ try:
     from frontend import event_review as _er
 except ImportError:  # run as a script
     import event_review as _er
+# Every colour the review GUI draws: light and dark palettes. Qt-free.
+try:
+    from frontend import review_theme
+except ImportError:  # run as a script
+    import review_theme
+THEME = review_theme.THEME
+EVT_COLOR = review_theme.EVT_COLOR
+STAGE_COLOR = review_theme.STAGE_COLOR
+ALPHA = review_theme.ALPHA
+_rgb_of = review_theme.rgb
+_rgba_of = review_theme.rgba
+#: module-level so a test can patch the version the window shows
+turtlewave_version = _er.turtlewave_version
 CHECK_COLUMNS = _er.CHECK_COLUMNS
 CHECK_N = _er.CHECK_N
 CHECK_MIN_N = _er.CHECK_MIN_N
@@ -114,6 +127,13 @@ try:
     from turtlewave_hdEEG.utils import detect_montage, region_map
 except ImportError:  # library absent or older than the EGI 256 table
     detect_montage = region_map = None
+
+# The DeltaZC display band, read from the library (never typed here); an
+# older library has no delta waves, so the fallback is never used to draw.
+try:
+    from turtlewave_hdEEG.utils import DELTAZC_BAND
+except ImportError:
+    DELTAZC_BAND = (1.25, 4.5)
 
 logger = logging.getLogger('frontend.eeg_review_gui')
 
@@ -200,21 +220,18 @@ def review_vocabulary():
 # the number it defines.
 # ============================================================================
 
-#: The detector defaults, used only as the stated fallback when the database
-#: cannot say what a run excluded. Taken from the library when it is importable
-#: so this file cannot claim a default the detectors do not apply.
+#: Fixed order for every set this GUI shows or returns, never derived from the
+#: default (4.8 shrank it to Artefact only). NOT alphabetical - a set must read
+#: the same here as it does in the detection GUI, and comparisons are made on
+#: sets, never on this order. Any type the library knows beyond these five
+#: follows them.
+REJECT_TYPE_ORDER = ('Artefact', 'Arousal', 'Move', 'Resp', 'Snore')
 try:
-    from turtlewave_hdEEG.utils import DEFAULT_REJECT_TYPES as _DEFAULT_REJECTS
-    DEFAULT_REJECT_TYPES = tuple(_DEFAULT_REJECTS)
+    from turtlewave_hdEEG.utils import KNOWN_REJECT_TYPES as _KNOWN_REJECTS
+    REJECT_TYPE_ORDER += tuple(t for t in _KNOWN_REJECTS
+                               if t not in REJECT_TYPE_ORDER)
 except ImportError:
-    DEFAULT_REJECT_TYPES = ('Artefact', 'Arousal', 'Move')
-
-#: Fixed order for every set this GUI shows or returns: the defaults, then the
-#: opt-in types. NOT alphabetical - a set must read the same here as it does in
-#: the detection GUI, and comparisons are made on sets, never on this order.
-REJECT_TYPE_ORDER = tuple(DEFAULT_REJECT_TYPES) + tuple(
-    t for t in ('Artefact', 'Arousal', 'Move', 'Resp', 'Snore')
-    if t not in DEFAULT_REJECT_TYPES)
+    pass
 
 #: What every run before 4.4.0 excluded. Those runs had two booleans and no way
 #: to name anything else, so a file that records no set ANYWHERE is by
@@ -422,6 +439,63 @@ class EventDatabase:
     def _table_columns(self, table):
         """Column names of ``table``; empty when it does not exist."""
         return _sqlite_columns(self.conn, table)
+
+    # ------------------------------------------------------------------
+    # Event kinds (DeltaZC): delta waves are stored as 'slow_wave' and told
+    # apart by method through the library's event_kind. One GROUP BY per
+    # database change (PRAGMA data_version), never a per-row loop.
+    # ------------------------------------------------------------------
+    def pair_counts(self):
+        """``{(event_type, method): n}`` of ``events``, cached until another
+        connection commits."""
+        try:
+            stamp = self.conn.execute("PRAGMA data_version").fetchone()[0]
+        except sqlite3.Error:
+            stamp = None
+        cache = getattr(self, '_pair_cache', None)
+        if cache is not None and cache[0] == stamp:
+            return cache[1]
+        try:
+            rows = self.conn.execute(
+                "SELECT event_type, method, COUNT(*) FROM events "
+                "GROUP BY event_type, method").fetchall()
+        except sqlite3.Error:
+            rows = []
+        out = {(et, m): int(n) for et, m, n in rows}
+        self._pair_cache = (stamp, out)
+        return out
+
+    def kind_counts(self):
+        """``{kind: n}`` over every row (``delta_wave`` split out)."""
+        return _er.kind_counts(self.pair_counts())
+
+    def kind_methods(self, kind):
+        """Stored methods whose rows are ``kind``."""
+        return [m for m in _er.kind_methods(self.pair_counts(), kind)
+                if m is not None]
+
+    def first_kind(self, default='slow_wave'):
+        """The first kind of ``event_review.KIND_ORDER`` with rows."""
+        return _er.first_kind_with_rows(self.pair_counts(), default)
+
+    def has_kind(self, kind):
+        return bool(self.kind_counts().get(kind))
+
+    def _type_clause(self, event_type, col=''):
+        """SQL selecting one kind or a list of kinds."""
+        kinds = event_type if isinstance(event_type, (list, tuple)) \
+            else [event_type]
+        pairs = list(self.pair_counts())
+        parts, params = [], []
+        for k in kinds:
+            sql, p = _er.kind_where(pairs, k, col=col)
+            parts.append(f"({sql})")
+            params += p
+        return ' OR '.join(parts) if parts else '0', params
+
+    def so_counted_clause(self, col=''):
+        """``COALESCE(so_overlap, 0) = 0`` when the column exists."""
+        return _er.so_counted_sql(self._table_columns('events'), col=col)
 
     # ------------------------------------------------------------------
     # QC-by-outlier-triage state (GUI-side only; the detection-output
@@ -694,8 +768,15 @@ class EventDatabase:
             where.append("reject_arousals IS NOT NULL")
         params = []
         if event_type is not None:
+            stored = _er.stored_event_type(event_type)
             where.append("event_type = ?")
-            params.append(str(event_type))
+            params.append(str(stored))
+            shared = [k for k in _er.kinds_sharing_verdicts(event_type)
+                      if k != event_type and self.has_kind(k)]
+            if not methods and (stored != event_type or shared):
+                # a kind sharing its stored type (delta waves and slow
+                # oscillations): the runs of its own methods only
+                methods = self.kind_methods(event_type) or ['']
         if methods:
             where.append("method IN (%s)" % ",".join("?" * len(methods)))
             params += [str(m) for m in methods]
@@ -763,7 +844,8 @@ class EventDatabase:
 
     def get_events(self, event_type=None, channels=None, stages=None,
                    reviewed_only=False, unreviewed_only=False, confidence_threshold=0.0,
-                   methods=None, freq_band=None, columns=None):
+                   methods=None, freq_band=None, columns=None,
+                   counted_only=False):
         """Get events with comprehensive filtering including method and freq_band.
 
         ``columns`` (list of column names) emits a lean ``SELECT col, ...``
@@ -777,6 +859,12 @@ class EventDatabase:
         ``reviewed_only`` / ``unreviewed_only`` test for any row in
         ``event_reviews`` (any reviewer). Without that table nothing is
         reviewed.
+
+        ``event_type`` is a kind: ``'delta_wave'`` selects the DeltaZC rows
+        stored as ``'slow_wave'``, and ``'slow_wave'`` then leaves them out
+        (``event_review.kind_where``). ``counted_only`` drops delta waves
+        flagged inside a slow oscillation (``so_overlap = 1``), as every
+        count and density does.
         """
         if columns:
             have = set(self._table_columns('events'))
@@ -785,15 +873,15 @@ class EventDatabase:
         query = f"SELECT {sel} FROM events WHERE 1=1"
         params = []
         
-        # Filter by event type
+        # Filter by event type (a kind: delta waves split out by method)
         if event_type:
-            if isinstance(event_type, list):
-                placeholders = ','.join(['?' for _ in event_type])
-                query += f" AND event_type IN ({placeholders})"
-                params.extend(event_type)
-            else:
-                query += " AND event_type = ?"
-                params.append(event_type)
+            sql_t, p_t = self._type_clause(event_type)
+            query += f" AND ({sql_t})"
+            params.extend(p_t)
+        if counted_only:
+            counted = self.so_counted_clause()
+            if counted:
+                query += f" AND {counted}"
         
         # Filter by channels
         if channels:
@@ -1053,12 +1141,12 @@ class EventDatabase:
         ``channels`` overlapping ``[t0, t1]``."""
         if not channels:
             return pd.DataFrame(columns=['channel', 'start_time', 'end_time'])
+        sql_t, p_t = self._type_clause(str(event_type))
         q = (f"SELECT channel, start_time, end_time FROM events "
-             f"WHERE event_type = ? AND channel IN "
+             f"WHERE ({sql_t}) AND channel IN "
              f"({','.join('?' * len(channels))}) "
              f"AND start_time < ? AND end_time > ?")
-        p = [str(event_type)] + [str(c) for c in channels] + [float(t1),
-                                                             float(t0)]
+        p = list(p_t) + [str(c) for c in channels] + [float(t1), float(t0)]
         if methods:
             q += f" AND method IN ({','.join('?' * len(methods))})"
             p += list(methods)
@@ -1102,31 +1190,30 @@ class EventDatabase:
         return stats
     
     def get_unique_methods(self, event_type=None):
-        """Get unique detection methods from database"""
-        cursor = self.conn.cursor()
+        """Get unique detection methods from database. ``event_type`` is a
+        kind or a list of kinds (``delta_wave`` lists DeltaZC methods only,
+        ``slow_wave`` leaves them out)."""
         if event_type:
-            if isinstance(event_type, list):
-                placeholders = ','.join(['?' for _ in event_type])
-                query = f"SELECT DISTINCT method FROM events WHERE event_type IN ({placeholders}) AND method IS NOT NULL ORDER BY method"
-                cursor.execute(query, event_type)
-            else:
-                cursor.execute("SELECT DISTINCT method FROM events WHERE event_type = ? AND method IS NOT NULL ORDER BY method", (event_type,))
-        else:
-            cursor.execute("SELECT DISTINCT method FROM events WHERE method IS NOT NULL ORDER BY method")
+            kinds = event_type if isinstance(event_type, (list, tuple)) \
+                else [event_type]
+            return sorted({m for k in kinds for m in self.kind_methods(k)})
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT DISTINCT method FROM events WHERE method IS "
+                       "NOT NULL ORDER BY method")
         return [row[0] for row in cursor.fetchall()]
-    
+
     def get_unique_freq_bands(self, event_type=None):
-        """Get unique frequency bands from database as (lower, upper) tuples"""
-        cursor = self.conn.cursor()
+        """Get unique frequency bands from database as (lower, upper) tuples;
+        ``event_type`` is a kind or a list of kinds."""
+        where, params = "", []
         if event_type:
-            if isinstance(event_type, list):
-                placeholders = ','.join(['?' for _ in event_type])
-                query = f"SELECT DISTINCT freq_lower, freq_upper FROM events WHERE event_type IN ({placeholders}) AND freq_lower IS NOT NULL AND freq_upper IS NOT NULL ORDER BY freq_lower, freq_upper"
-                cursor.execute(query, event_type)
-            else:
-                cursor.execute("SELECT DISTINCT freq_lower, freq_upper FROM events WHERE event_type = ? AND freq_lower IS NOT NULL AND freq_upper IS NOT NULL ORDER BY freq_lower, freq_upper", (event_type,))
-        else:
-            cursor.execute("SELECT DISTINCT freq_lower, freq_upper FROM events WHERE freq_lower IS NOT NULL AND freq_upper IS NOT NULL ORDER BY freq_lower, freq_upper")
+            sql_t, params = self._type_clause(event_type)
+            where = f"({sql_t}) AND "
+        cursor = self.conn.cursor()
+        cursor.execute(
+            f"SELECT DISTINCT freq_lower, freq_upper FROM events WHERE "
+            f"{where}freq_lower IS NOT NULL AND freq_upper IS NOT NULL "
+            f"ORDER BY freq_lower, freq_upper", params)
         return [(row[0], row[1]) for row in cursor.fetchall()]
     
     def export_reviewed_events(self, output_path):
@@ -1664,8 +1751,8 @@ class TimelineWidget(PlotWidget):
     scored epoch (its true [start, end] width) by stage via STAGE_COLOR (gray/magenta/blue/teal/green for
     Wake/REM/N1/N2/N3). Click anywhere to emit the row index of the event in
     current_events whose start_time is closest to the click. The currently-
-    selected event is shown as a white vertical line with an accent-blue
-    ▼ arrow above it (set_current_event_marker)."""
+    selected event is shown as a vertical line in the ``cursor`` colour
+    with an accent-blue ▼ arrow above it (set_current_event_marker)."""
 
     event_clicked = pyqtSignal(int)
 
@@ -1680,7 +1767,8 @@ class TimelineWidget(PlotWidget):
         self._trec = 0.0
         # persistent marker overlays — re-added after every clear()
         self._cursor = pg.InfiniteLine(angle=90, movable=False,
-                                       pen=pg.mkPen('w', width=1.4))
+                                       pen=pg.mkPen(THEME['cursor'],
+                                                    width=1.4))
         self._cursor.setZValue(20); self._cursor.hide(); self.addItem(self._cursor)
         self._arrow = pg.ArrowItem(angle=-90, headLen=10, tipAngle=30,
                                    pen=pg.mkPen(THEME['accent'], width=1),
@@ -1723,7 +1811,7 @@ class TimelineWidget(PlotWidget):
                 pass
 
     def set_current_event_marker(self, t):
-        """Place / move the white cursor + ▼ arrow at recording time t.
+        """Place / move the cursor line + ▼ arrow at recording time t.
         Pass None to hide both."""
         if t is None or not np.isfinite(t):
             self._cursor.hide(); self._arrow.hide(); return
@@ -1803,7 +1891,8 @@ class EEGDetailWidget(PlotWidget):
         self.event_items = []
         
         if waveform_data is None:
-            text = pg.TextItem('No waveform data available', anchor=(0.5, 0.5))
+            text = pg.TextItem('No waveform data available', anchor=(0.5, 0.5),
+                               color=THEME['text_2'])
             self.addItem(text)
             return
         
@@ -1848,7 +1937,7 @@ class EEGDetailWidget(PlotWidget):
                     
                     # Highlight target channel with better visual distinction
                     is_target = ch == target_channel
-                    color = (211, 47, 47) if is_target else (66, 66, 66)  # Red for target, dark gray for others
+                    color = _rgb_of('bad' if is_target else 'trace_raw')
                     linewidth = 2.5 if is_target else 1.2
                     alpha = 255 if is_target else 153  # 1.0 vs 0.6
                     
@@ -1860,14 +1949,13 @@ class EEGDetailWidget(PlotWidget):
                     # Channel label with background for better readability
                     # Position label at the baseline (y_offset) where the trace is centered
                     label_x = start_time - (end_time - start_time) * 0.02
-                    bg_color = (255, 255, 255) if not is_target else (255, 235, 238)
                     border_color = color
                     
                     label = pg.TextItem(
                         ch,
                         anchor=(1, 0.5),  # Right-aligned, vertically centered
                         color=border_color,
-                        fill=mkBrush(*bg_color, 230),
+                        fill=mkBrush(*_rgba_of('plot_label_bg', 230)),
                         border=mkPen(*border_color, width=1.5 if is_target else 1)
                     )
                     # Position label at the same y_offset as the trace baseline
@@ -1879,7 +1967,7 @@ class EEGDetailWidget(PlotWidget):
                     baseline = pg.InfiniteLine(
                         pos=y_offset,
                         angle=0,
-                        pen=mkPen((128, 128, 128), width=0.3, style=QtCore.Qt.DashLine)
+                        pen=mkPen(THEME['plot_axis'], width=0.3, style=QtCore.Qt.DashLine)
                     )
                     self.addItem(baseline)
                     self.event_items.append(baseline)
@@ -1896,7 +1984,7 @@ class EEGDetailWidget(PlotWidget):
                 vline = pg.InfiniteLine(
                     pos=current_mark,
                     angle=90,
-                    pen=mkPen((128, 128, 128), width=1, style=QtCore.Qt.DashLine)
+                    pen=mkPen(THEME['plot_axis'], width=1, style=QtCore.Qt.DashLine)
                 )
                 self.addItem(vline)
                 self.event_items.append(vline)
@@ -1909,7 +1997,7 @@ class EEGDetailWidget(PlotWidget):
             event_region = pg.LinearRegionItem(
                 values=[event_row['start_time'], event_row['end_time']],
                 orientation='vertical',
-                brush=mkBrush(255, 205, 210, 64),  # #FFCDD2 with alpha
+                brush=mkBrush(*_rgba_of('bad', 40)),
                 movable=False
             )
             # Remove default lines from LinearRegionItem
@@ -1922,12 +2010,12 @@ class EEGDetailWidget(PlotWidget):
             start_line = pg.InfiniteLine(
                 pos=event_row['start_time'],
                 angle=90,
-                pen=mkPen((211, 47, 47), width=2.5)
+                pen=mkPen(THEME['bad'], width=2.5)
             )
             end_line = pg.InfiniteLine(
                 pos=event_row['end_time'],
                 angle=90,
-                pen=mkPen((211, 47, 47), width=2.5)
+                pen=mkPen(THEME['bad'], width=2.5)
             )
             self.addItem(start_line)
             self.addItem(end_line)
@@ -1938,9 +2026,9 @@ class EEGDetailWidget(PlotWidget):
             duration_label = pg.TextItem(
                 f"{event_row['duration']:.2f}s",
                 anchor=(0.5, 1),
-                color=(211, 47, 47),
-                fill=mkBrush(255, 255, 255, 230),
-                border=mkPen((211, 47, 47), width=1)
+                color=THEME['bad'],
+                fill=mkBrush(*_rgba_of('plot_label_bg', 230)),
+                border=mkPen(THEME['bad'], width=1)
             )
             duration_label.setPos(mid_time, event_height - y_spacing/4)
             self.addItem(duration_label)
@@ -2069,11 +2157,9 @@ class EEGDetailWidget(PlotWidget):
 # QC-by-outlier-triage widgets (Channels / Epochs surfaces)
 # ============================================================================
 
-_FLAG_BG = {
-    'hard': QtGui.QColor(74, 35, 38),
-    'soft': QtGui.QColor(72, 57, 28),
-    'dead': QtGui.QColor(40, 44, 52),
-}
+#: Amp flag -> ``THEME`` role of its cell background (read at use time)
+_FLAG_BG_ROLE = {'hard': 'flag_hard_bg', 'soft': 'flag_soft_bg',
+                 'dead': 'flag_dead_bg'}
 _QC_COLS = [   # UX spec revision 5, R5.0: eight columns, amplitude QC only
     ('channel', 'Channel'), ('region', 'Region'), ('n', 'Events'),
     ('density', 'Density /min'), ('mean_amp', 'Mean amp µV'),
@@ -2085,12 +2171,9 @@ SAMPLE_HIDDEN_TIP = 'Hidden while you review the sample.'
 #: ``channel_qc.verdict`` values that mean "excluded" ('drop' is what the
 #: Exclude channel toggle writes; 'channel_artefact' is from older versions)
 EXCLUDED_VERDICTS = ('drop', 'channel_artefact')
-QUEUED_TIP = ('Queued for re-detection. Use File ▸ Export re-run package… '
-              'to re-run these channels.')
 EXCLUDE_TIP = ('Leaves this channel out of review samples, the re-run export, '
                'the flag statistics and the topography. Event density and '
-               'exported events are unchanged in 4.6.0. Click again to '
-               'include it.')
+               'exported events are not changed. Click again to include it.')
 EXCLUDE_TIME_TIP = ('Excludes this time from analysis for every channel. It '
                     'takes effect when you export a re-run package (File ▸ '
                     'Export re-run package…) and re-detect with it. Events '
@@ -2105,7 +2188,6 @@ REMOVE_EXCLUSION_TIP = ('Stop excluding this time. It is deleted from this '
                         'review (and its review-qc record) and counts as '
                         'analysed time again here; export a new re-run '
                         'package to apply this at re-detection.')
-EXCLUDED_PURPLE = '#a371f7'
 
 
 SAMPLE_BANNER_TEXT = ('Review sample in progress: channel checks are hidden. '
@@ -2113,8 +2195,7 @@ SAMPLE_BANNER_TEXT = ('Review sample in progress: channel checks are hidden. '
 SAMPLE_STAGE_TIP = ('Stages apply to the channel checks, which are hidden '
                     'while you review the sample.')
 INTERP_LEGEND = '~ = interpolated'
-INTERP_LEGEND_TIP = ('Interpolated channel: its signal was rebuilt from '
-                     'neighbouring channels, not recorded.')
+INTERP_LEGEND_TIP = INTERPOLATED_TOOLTIP
 REDETECT_ADD_TIP = 'Add this channel to the re-detect queue (F).'
 REDETECT_REMOVE_TIP = 'Remove this channel from the re-detect queue (F).'
 QUEUE_HARD_TIP = ('Add every channel with a hard amp flag to the re-detect '
@@ -2148,20 +2229,25 @@ def fit_checked_width(button, texts=None):
     button.setMinimumWidth(chrome + widest + 4)
 
 
-def exclude_tip(event_type=None):
+def exclude_tip(event_type=None, shared=False):
     """The Exclude channel tooltip; with an event type it ends ``Applies to
-    spindles only.`` (the exclusion is stored per event type)."""
+    spindles only.`` (the exclusion is stored per event type). For delta
+    waves, and for slow waves when ``shared`` (the database holds delta
+    waves), it says the exclusion covers both kinds."""
     if not event_type:
         return EXCLUDE_TIP
+    if str(event_type) == 'delta_wave' or (
+            shared and len(_er.kinds_sharing_verdicts(event_type)) > 1):
+        return f"{EXCLUDE_TIP} {_er.SHARED_VERDICT_NOTE}"
     events = _er.EVENT_PLURAL.get(str(event_type), str(event_type))
     return f"{EXCLUDE_TIP} Applies to {events} only."
 
 
-def set_exclude_button(button, excluded, event_type=None):
+def set_exclude_button(button, excluded, event_type=None, shared=False):
     """One Exclude channel toggle (R4.0): ``Exclude channel`` in the danger
     style for an included channel, ``Include channel`` shown checked for an
     excluded one; the tooltip names the event type it applies to."""
-    button.setToolTip(exclude_tip(event_type))
+    button.setToolTip(exclude_tip(event_type, shared))
     button.setText('Include channel' if excluded else 'Exclude channel')
     button.setChecked(bool(excluded))
     name = '' if excluded else 'danger'
@@ -2218,7 +2304,6 @@ class _ElidedLabel(QLabel):
 #: Column index of each key in the QC table (for hiding / header tooltips).
 _QC_COL_INDEX = {k: i for i, (k, _) in enumerate(_QC_COLS)}
 
-_STATE_RD_COLOR = '#5a8fce'    # ↻ queued for re-detection
 # Note: density / pct_in_artefact / verdict are still computed and used —
 # verdict still shades rows (BackgroundRole) and drives Drop/Keep; density
 # still appears in the Epochs-tab title — they're just hidden from the table.
@@ -2238,13 +2323,13 @@ def _heat_bg(z):
     t = max(0.0, min(1.0, (z - 0.5) / (6.0 - 0.5)))
     a = 0.10 + t * 0.55
     if z > 3.5:
-        base = (248, 81, 73)
+        base = _rgb_of('heat_red')
     elif z > 2.0:
-        base = (210, 153, 34)
+        base = _rgb_of('heat_amber')
     else:
-        base = (88, 116, 160)
+        base = _rgb_of('heat_blue')
         a *= 0.5
-    bg = (11, 14, 19)  # window bg, for flat blend onto opaque cell
+    bg = _rgb_of('heat_blend_bg')  # flat blend onto an opaque cell
     return QtGui.QColor(*[int(bg[i] + (base[i] - bg[i]) * a) for i in range(3)])
 
 
@@ -2259,8 +2344,8 @@ def _hms(seconds):
 def _h_label(text):
     """Small uppercase section header used in the docks."""
     q = QLabel(text)
-    q.setStyleSheet("color:#6b7585;font-size:10px;font-weight:600;"
-                    "letter-spacing:0.05em;margin-top:6px;")
+    q.setStyleSheet(f"color:{THEME['text_caption']};font-size:10px;"
+                    "font-weight:600;letter-spacing:0.05em;margin-top:6px;")
     return q
 
 
@@ -2282,8 +2367,8 @@ TOPO_METRIC_LABEL = {'density': 'density (ev/min)',
                      'max_p2p': 'max p2p (µV)'}
 TOPO_METRIC_LABEL.update({c: v[1] for c, v in CHECK_COLUMNS.items()})
 
-# Shared "impossible physiological scale" red used by both worst lists.
-IMPOSSIBLE_AMP_COLOR = '#f85149'
+# The "impossible physiological scale" red of both worst lists is
+# THEME['outlier_text'], read at use time.
 
 
 def _amp_cell(amp):
@@ -2334,15 +2419,19 @@ class ChannelQCModel(QAbstractTableModel):
         self.df = pd.DataFrame(columns=[c[0] for c in _QC_COLS])
         self._records = []   # list[dict] — O(1) cell access (no pandas .iloc)
         self._redetect = set()   # channels queued for re-detection
+        self._interp = set()     # channels the cleaning pipeline interpolated
         self._event_type = ''
         # population-check context (ChannelQCWidget.set_checks_context)
         self._checks = {'recorded': False, 'method': '', 'ratio': True,
                         'tips': {}, 'pending': False, 'medians': {},
                         'bounds': None}
 
-    def set_data(self, qc_df, verdicts=None, redetect=None, event_type=''):
+    def set_data(self, qc_df, verdicts=None, redetect=None, event_type='',
+                 interp=None):
         self.beginResetModel()
         self._redetect = {str(c) for c in (redetect or ())}
+        if interp is not None:
+            self._interp = {str(c) for c in interp}
         self._event_type = str(event_type or '')
         df = qc_df.copy() if qc_df is not None else pd.DataFrame()
         if 'verdict' not in df.columns:
@@ -2384,16 +2473,20 @@ class ChannelQCModel(QAbstractTableModel):
             if role == Qt.ForegroundRole:
                 return QtGui.QColor(THEME['text_3'])
             if role == Qt.BackgroundRole:
-                return QtGui.QColor(48, 34, 36)
+                return QtGui.QColor(THEME['excluded_row_bg'])
             return -1 if role == Qt.UserRole else QVariant()
         val = rec.get(key, '')
         queued = str(rec.get('channel', '')) in self._redetect
-        if key == 'verdict' and role == Qt.ToolTipRole and queued:
-            return QUEUED_TIP
+        if role == Qt.ToolTipRole and key in ('verdict', 'channel'):
+            interp = str(rec.get('channel', '')) in self._interp
+            # Status: any mark; Channel: only when interpolated
+            if key == 'verdict' or interp:
+                return _er.channel_marks_tooltip(interp, dropped,
+                                                 queued) or QVariant()
         if key == 'verdict' and role == _STATUS_HTML_ROLE:
             head = (f"<span style='color:{THEME['bad']}'>× excluded</span>"
                     if dropped else 'kept')
-            return head + (f" · <span style='color:{_STATE_RD_COLOR}'>"
+            return head + (f" · <span style='color:{THEME['redetect']}'>"
                            f"↻ re-detect</span>" if queued else '')
         if role == Qt.DisplayRole:
             if key == 'verdict':
@@ -2439,15 +2532,15 @@ class ChannelQCModel(QAbstractTableModel):
                 if c is not None:
                     return c
             if dropped:
-                return QtGui.QColor(48, 34, 36)
+                return QtGui.QColor(THEME['excluded_row_bg'])
             flag = str(rec.get('flag', ''))
-            if key == 'flag' and flag in _FLAG_BG:
-                return _FLAG_BG[flag]
+            if key == 'flag' and flag in _FLAG_BG_ROLE:
+                return QtGui.QColor(THEME[_FLAG_BG_ROLE[flag]])
         if role == Qt.ForegroundRole:
             if key == 'flag':
                 return {'hard': QtGui.QColor(THEME['bad']),
                         'soft': QtGui.QColor(THEME['warn']),
-                        'dead': QtGui.QColor(155, 166, 181)}.get(
+                        'dead': QtGui.QColor(THEME['flag_dead_fg'])}.get(
                     str(val or ''), QtGui.QColor(THEME['ok']))
             if key == 'verdict' and dropped:
                 return QtGui.QColor(THEME['bad'])
@@ -2470,6 +2563,8 @@ class ChannelQCModel(QAbstractTableModel):
             key = _QC_COLS[section][0]
             tip = {'amp_z': AMP_Z_HEADER_TIP,
                    'mean_amp': MEAN_AMP_HEADER_TIP,
+                   # percentile-rule delta scope: density not comparable
+                   'density': getattr(self, 'density_tip', None) or None,
                    'flag': getattr(self, 'amp_flag_tip', None)
                    or _er.amp_flag_tooltip(3.5, 2.0)}.get(key)
             if tip:
@@ -2610,11 +2705,11 @@ class EventDecisionPanel(QWidget):
         lay.addWidget(self.hidden_lbl)
         self.empty_lbl = QLabel(self.EMPTY_TEXT)
         self.empty_lbl.setWordWrap(True)
-        self.empty_lbl.setStyleSheet("color:#888888;font-size:11px;")
+        self.empty_lbl.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         lay.addWidget(self.empty_lbl)
         self.note_lbl = QLabel("")
         self.note_lbl.setWordWrap(True)
-        self.note_lbl.setStyleSheet("color:#888888;font-size:11px;")
+        self.note_lbl.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         self.note_lbl.setVisible(False)
         lay.addWidget(self.note_lbl)
         self._rows_box = QWidget()
@@ -2678,7 +2773,7 @@ class EventDecisionPanel(QWidget):
         lay.addLayout(cur)
         self.current_sub = QLabel("")
         self.current_sub.setWordWrap(True)
-        self.current_sub.setStyleSheet("color:#888888;font-size:11px;")
+        self.current_sub.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         lay.addWidget(self.current_sub)
         nrow = QHBoxLayout()
         self.prev_btn = QPushButton("◀ Prev  [")
@@ -2703,7 +2798,7 @@ class EventDecisionPanel(QWidget):
         lay.addWidget(self.progress_lbl)
         self.hint_lbl = QLabel(self.HINT)
         self.hint_lbl.setWordWrap(True)
-        self.hint_lbl.setStyleSheet("color:#888888;font-size:11px;")
+        self.hint_lbl.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         lay.addWidget(self.hint_lbl)
         # end of the review sample (replaces the hint line)
         self.end_box = QWidget()
@@ -2780,7 +2875,7 @@ class EventDecisionPanel(QWidget):
         r = 0
         for row in self._rows:
             lab = QLabel(row['label'])
-            lab.setStyleSheet("color:#b8b8b8;font-size:11px;")
+            lab.setStyleSheet(f"color:{THEME['text_2']};font-size:11px;")
             rich = self._value_html(row)
             val = QLabel(rich if rich is not None else str(row['value']))
             val.setTextFormat(Qt.RichText if rich is not None
@@ -2789,8 +2884,8 @@ class EventDecisionPanel(QWidget):
             val.setWordWrap(True)
             val.setStyleSheet(
                 "font-family:'IBM Plex Mono',monospace;font-size:12px;"
-                + ("color:#888888;" if row.get('level') == 'muted'
-                   else "color:#e5e5e5;"))
+                + (f"color:{THEME['text_3']};" if row.get('level') == 'muted'
+                   else f"color:{THEME['text']};"))
             if row.get('tooltip'):
                 val.setToolTip(row['tooltip'])
                 lab.setToolTip(row['tooltip'])
@@ -2802,7 +2897,7 @@ class EventDecisionPanel(QWidget):
                 sl = QLabel(text)
                 sl.setWordWrap(True)
                 sl.setAlignment(Qt.AlignRight)
-                sl.setStyleSheet("font-size:11px;color:#888888;")
+                sl.setStyleSheet(f"font-size:11px;color:{THEME['text_3']};")
                 self._grid.addWidget(sl, r, 1)
                 subs.append(sl)
             self._row_widgets[row['key']] = (lab, val, subs)
@@ -2917,15 +3012,18 @@ class EventDecisionPanel(QWidget):
 
     #: an ARMED button (waiting for a reason, nothing written yet) has the
     #: 1 px accent border and NO fill; a CHECKED one (the saved decision) is
-    #: filled and bold (``QPushButton:checked`` in ``DARK_QSS``), so the two
+    #: filled and bold (``QPushButton:checked`` in ``app_qss()``), so the two
     #: read differently (spec R4.2)
-    ARMED_QSS = "QPushButton { border: 1px solid #5a8fce; }"
+    @staticmethod
+    def armed_qss():
+        """Style sheet of an armed decision button (active palette)."""
+        return f"QPushButton {{ border: 1px solid {THEME['accent']}; }}"
 
     def set_armed(self, decision, hint=None):
         """Show an armed Reject/Unsure (or none) and its hint: the button
         gets a dashed accent border, the reason grid a 1 px accent border."""
         for d, b in self.btn.items():
-            b.setStyleSheet(self.ARMED_QSS if d == decision else "")
+            b.setStyleSheet(self.armed_qss() if d == decision else "")
         self.grid_box.setStyleSheet(
             f"#reasonGrid{{border:1px solid {THEME['accent']};}}"
             if decision else "")
@@ -3140,12 +3238,19 @@ class ChannelDetailDock(QWidget):
         # this session) must never be conflated.
         self.mask_caption = QLabel("")
         self.mask_caption.setWordWrap(True)
-        self.mask_caption.setStyleSheet("color:#6b7585;font-size:11px;")
+        self.mask_caption.setStyleSheet(f"color:{THEME['text_caption']};font-size:11px;")
         self.mask_caption.setToolTip(
             "Time marked with these events was not searched for events and is "
             "not counted in the denominator. Read from the detection run that "
             "produced the events in view.")
         lay.addWidget(self.mask_caption)
+        # percentile-rule delta scope: density is a fixed share (one line
+        # under the density figure; hidden otherwise)
+        self.density_note = QLabel("")
+        self.density_note.setWordWrap(True)
+        self.density_note.setStyleSheet(f"color:{THEME['warn_note']};font-size:11px;")
+        self.density_note.setVisible(False)
+        lay.addWidget(self.density_note)
 
         self.topo = pg.PlotWidget(title="Topography")
         _theme_plot(self.topo)
@@ -3170,7 +3275,7 @@ class ChannelDetailDock(QWidget):
         # population-check caption (not recorded / which run)
         self.checks_caption = QLabel("")
         self.checks_caption.setWordWrap(True)
-        self.checks_caption.setStyleSheet("color:#6b7585;font-size:11px;")
+        self.checks_caption.setStyleSheet(f"color:{THEME['text_caption']};font-size:11px;")
         lay.addWidget(self.checks_caption)
         self._checks_recorded = None
         self.flagged = FlaggedChannelList()
@@ -3203,7 +3308,7 @@ class ChannelDetailDock(QWidget):
         # --- strong divider: everything below is scoped to ONE channel ---
         divider = QtWidgets.QFrame()
         divider.setFrameShape(QtWidgets.QFrame.HLine)
-        divider.setStyleSheet("color:#3a4250;background:#3a4250;"
+        divider.setStyleSheet(f"color:{THEME['divider']};background:{THEME['divider']};"
                               "min-height:2px;max-height:2px;margin:8px 0;")
         lay.addWidget(divider)
 
@@ -3211,7 +3316,7 @@ class ChannelDetailDock(QWidget):
         lay.addWidget(_h_label("SELECTED CHANNEL"))
         self.title = QLabel("—")
         self.title.setStyleSheet("font:600 15px 'IBM Plex Mono',monospace;"
-                                 "color:#e7eef7;")
+                                 f"color:{THEME['text_strong']};")
         lay.addWidget(self.title)
         # facts line: name, region, events; amp and checks flags; off-band
         self.facts_line = QLabel("")
@@ -3246,7 +3351,7 @@ class ChannelDetailDock(QWidget):
                                       ('z_p95_amp', 'p95 amp'),
                                       ('z_max_p2p', 'max p2p'))):
             name = QLabel(lbl)
-            name.setStyleSheet("color:#9ba6b5;")
+            name.setStyleSheet(f"color:{THEME['text_label']};")
             val = QLabel("—")
             val.setAlignment(Qt.AlignRight)
             val.setStyleSheet("font-family:'IBM Plex Mono',monospace;")
@@ -3310,14 +3415,14 @@ class ChannelDetailDock(QWidget):
             lbl = QPushButton(f"{_hms(t0)}–{_hms(t1)}  ({dtxt})")
             lbl.setFlat(True)
             lbl.setStyleSheet(
-                "text-align:left;color:#d6dee8;"
+                f"text-align:left;color:{THEME['text_value']};"
                 "font-family:'IBM Plex Mono',monospace;font-size:11px;")
             lbl.clicked.connect(
                 lambda _=False, i=mid: self.exclusionClicked.emit(int(i)))
             x = QPushButton("×")
             x.setFixedWidth(32)
             x.setToolTip('Remove exclusion')
-            x.setStyleSheet("color:#f85149;font-weight:600;font-size:15px;"
+            x.setStyleSheet(f"color:{THEME['outlier_text']};font-weight:600;font-size:15px;"
                             "padding:0 6px;")
             x.clicked.connect(
                 lambda _=False, i=mid: self.unmarkArtefactRequested.emit(i))
@@ -3353,8 +3458,13 @@ class ChannelDetailDock(QWidget):
                      f"{'' if int(pending_marks) == 1 else 's'} you added")
         self.mask_caption.setText(text)
         self.mask_caption.setStyleSheet(
-            "color:#d29922;font-size:11px;" if assumed
-            else "color:#6b7585;font-size:11px;")
+            f"color:{THEME['warn_note']};font-size:11px;" if assumed
+            else f"color:{THEME['text_caption']};font-size:11px;")
+
+    def set_density_note(self, text=''):
+        """The line under the density caption (``''`` hides it)."""
+        self.density_note.setText(text or '')
+        self.density_note.setVisible(bool(text))
 
     def set_coords(self, coords):
         self._coords = coords or None
@@ -3375,17 +3485,26 @@ class ChannelDetailDock(QWidget):
         while self.topo_combo.count() > 3:
             self.topo_combo.removeItem(3)
         model = self.topo_combo.model()
+        # delta waves: no background figure by design; the item stays, disabled
+        self._na_cols = set() if _er.background_applicable(event_type) \
+            else {'med_amp_ratio'}
         for col, (_hdr, label) in CHECK_COLUMNS.items():
             if col == 'pct_low_prom' and event_type != 'spindle':
                 continue
             if col == 'med_thresh_ratio' and recorded and not ratio:
                 continue
-            text = label + ('' if recorded
-                            else ' — not recorded for this run')
+            if col in self._na_cols:
+                text = f"{label} — {_er.BG_NA_CELL}"
+            else:
+                text = label + ('' if recorded
+                                else ' — not recorded for this run')
             self.topo_combo.addItem(text, col)
             item = model.item(self.topo_combo.count() - 1)
             if item is not None:
-                item.setEnabled(bool(recorded))
+                item.setEnabled(bool(recorded) and col not in self._na_cols)
+            if col in self._na_cols:
+                self.topo_combo.setItemData(self.topo_combo.count() - 1,
+                                            _er.BG_NA_TIP, Qt.ToolTipRole)
         idx = self.topo_combo.findData(keep)
         if idx < 0 or not (model.item(idx) and model.item(idx).isEnabled()):
             idx = 0
@@ -3440,10 +3559,13 @@ class ChannelDetailDock(QWidget):
         """Disable (with tooltip) or restore the Topo combo's check items."""
         on = getattr(self, '_sample_mode', False)
         model = self.topo_combo.model()
+        na = getattr(self, '_na_cols', set())
         for i in range(3, self.topo_combo.count()):
             item = model.item(i)
             if item is None:
                 continue
+            if self.topo_combo.itemData(i) in na:
+                continue            # not applicable: stays off, keeps its tip
             item.setEnabled(bool(self._checks_recorded) and not on)
             self.topo_combo.setItemData(
                 i, SAMPLE_HIDDEN_TIP if on else None, Qt.ToolTipRole)
@@ -3516,7 +3638,7 @@ class ChannelDetailDock(QWidget):
         txt = pg.TextItem(
             "No channel coordinates in this recording.\n"
             "Load an EEGLAB .set or montage file to enable topography.",
-            color=(120, 120, 120), anchor=(0.5, 0.5))
+            color=THEME['plot_placeholder'], anchor=(0.5, 0.5))
         self.topo.addItem(txt)
         txt.setPos(0.5, 0.5)
         self.topo.setXRange(0, 1); self.topo.setYRange(0, 1)
@@ -3534,7 +3656,8 @@ class ChannelDetailDock(QWidget):
                     val.setText(f"{z:.2f}")
                     val.setStyleSheet(
                         "font-family:'IBM Plex Mono',monospace;color:" +
-                        ("#f85149" if abs(z) > 2 else "#d6dee8"))
+                        (THEME['outlier_text'] if abs(z) > 2
+                         else THEME['text_value']))
                 except Exception:
                     val.setText("—")
         else:
@@ -3576,7 +3699,7 @@ class ChannelDetailDock(QWidget):
             it = QtWidgets.QListWidgetItem(txt)
             it.setData(Qt.UserRole, idx)
             if impossible:
-                it.setForeground(QtGui.QColor(IMPOSSIBLE_AMP_COLOR))
+                it.setForeground(QtGui.QColor(THEME['outlier_text']))
                 it.setToolTip(_artefact_tooltip(amp))
             self.worst_list.addItem(it)
 
@@ -3606,7 +3729,7 @@ class ChannelDetailDock(QWidget):
             it = QtWidgets.QListWidgetItem(
                 f"No {et} events in this subject. "
                 f"Switch event type or run detection.")
-            it.setForeground(QtGui.QColor('#6b7585'))
+            it.setForeground(QtGui.QColor(THEME['text_caption']))
             it.setFlags(Qt.NoItemFlags)
             self.global_worst_list.addItem(it)
             return
@@ -3619,7 +3742,7 @@ class ChannelDetailDock(QWidget):
             it = QtWidgets.QListWidgetItem(txt)
             it.setData(Qt.UserRole, (ch, float(r['start_time'])))
             if impossible:
-                it.setForeground(QtGui.QColor(IMPOSSIBLE_AMP_COLOR))
+                it.setForeground(QtGui.QColor(THEME['outlier_text']))
                 it.setToolTip(_artefact_tooltip(amp))
             self.global_worst_list.addItem(it)
 
@@ -3722,7 +3845,7 @@ class ChannelDetailDock(QWidget):
         # heavy artefact tail — a handful of impossible-scale channels (e.g.
         # max_p2p up to ~11000 µV) push a raw min/max scale so that the whole
         # physiological population (median ~250 µV) collapses into the bottom
-        # ~1% of the colormap and the scalp renders near-black. Percentile
+        # ~1% of the colormap and the scalp renders in its darkest colour. Percentile
         # limits keep the physiological contrast visible; the >98th-pct
         # artefact channels simply saturate at the top colour. Falls back to
         # raw min/max when the distribution is degenerate (all-equal / <2 pts).
@@ -3757,10 +3880,10 @@ class ChannelDetailDock(QWidget):
         sp = pg.ScatterPlotItem(
             x=(pts[:, 0] - pts[:, 0].min()) / max(np.ptp(pts[:, 0]), 1e-9) * 80,
             y=(pts[:, 1] - pts[:, 1].min()) / max(np.ptp(pts[:, 1]), 1e-9) * 80,
-            size=5, brush=(20, 20, 20),
+            size=5, brush=_rgb_of('topo_dot'),
             data=list(zip(chans, (float(v) for v in vals))),
             hoverable=True, hoverSize=9,
-            hoverPen=pg.mkPen('#e7eef7', width=1.5), tip=_tip)
+            hoverPen=pg.mkPen(THEME['text_strong'], width=1.5), tip=_tip)
         sp.sigClicked.connect(self._on_topo_click)
         self.topo.addItem(sp)
         if hollow:
@@ -4055,7 +4178,8 @@ class ChannelQCWidget(QWidget):
         self.control_row = QWidget()
         bar = WrapRowLayout(self.control_row)
         self.evt_combo = QComboBox()
-        self.evt_combo.addItems(['slow_wave', 'spindle', 'k_complex', 'pac'])
+        # kinds, not stored types: delta_wave is DeltaZC's slow_wave rows
+        self.evt_combo.addItems(list(_er.KIND_ORDER))
         bar.addWidget(_row_group(QLabel("Event type"), self.evt_combo))
         self.stage_box = QWidget()
         self.stage_lay = QHBoxLayout(self.stage_box)
@@ -4087,6 +4211,17 @@ class ChannelQCWidget(QWidget):
             "font-family:'IBM Plex Mono',monospace;font-size:12px;"
             f"color:{THEME['text_2']};")
         ll.addWidget(self.counts_lbl)
+        # "Pooled over 2 delta rules (...)": All Methods over several DeltaZC
+        # rules, in the warning colour; hidden otherwise
+        self.rules_warn_lbl = QLabel("")
+        self.rules_warn_lbl.setWordWrap(True)
+        self.rules_warn_lbl.setStyleSheet(
+            f"color:{THEME['warn']};font-size:12px;")
+        self.rules_warn_lbl.setVisible(False)
+        ll.addWidget(self.rules_warn_lbl)
+        #: True while the database holds delta waves: a slow-wave exclusion
+        #: then also covers them, and the tooltip says so
+        self.shared_verdicts = False
 
         self.model = ChannelQCModel()
         self.proxy = _QCSortProxy()
@@ -4179,7 +4314,17 @@ class ChannelQCWidget(QWidget):
         self._on_sort_combo()
 
     def current_event_type(self):
+        """The kind in view (``delta_wave`` for DeltaZC rows)."""
         return self.evt_combo.currentText()
+
+    def set_scope_notes(self, rules_warning='', density_tip=''):
+        """The pooled-rules warning line and the Density header tooltip."""
+        self.rules_warn_lbl.setText(rules_warning or '')
+        self.rules_warn_lbl.setVisible(bool(rules_warning))
+        if (density_tip or None) != getattr(self.model, 'density_tip', None):
+            self.model.density_tip = density_tip or None
+            self.model.headerDataChanged.emit(Qt.Horizontal, 0,
+                                              len(_QC_COLS) - 1)
 
     # ---- stage toggle ------------------------------------------------
     def set_stages(self, stages, current=None):
@@ -4244,7 +4389,8 @@ class ChannelQCWidget(QWidget):
         self.model.headerDataChanged.emit(Qt.Horizontal, 0,
                                           len(_QC_COLS) - 1)
 
-    def set_data(self, qc_df, events_df, verdicts, redetect_set=None):
+    def set_data(self, qc_df, events_df, verdicts, redetect_set=None,
+                 interp_set=None):
         keep = self._current_channel()     # a refresh keeps the selection
         self._qc_full = qc_df
         self._events_slice = events_df
@@ -4252,7 +4398,7 @@ class ChannelQCWidget(QWidget):
         if redetect_set is not None:
             self._redetect_ref = redetect_set
         self.model.set_data(qc_df, self._verdicts, self._redetect_ref,
-                            self.current_event_type())
+                            self.current_event_type(), interp=interp_set)
         self._apply_show_filter()
         self._update_counts()
         if keep is not None and not self.table.currentIndex().isValid():
@@ -4322,7 +4468,8 @@ class ChannelQCWidget(QWidget):
         for b in (self.btn_open, self.btn_exclude, self.btn_redetect):
             b.setEnabled(en)
         set_exclude_button(self.btn_exclude, en and self._verdicts.get(
-            ch, '') in EXCLUDED_VERDICTS, self.current_event_type())
+            ch, '') in EXCLUDED_VERDICTS, self.current_event_type(),
+            self.shared_verdicts)
         queued = en and ch in self._redetect_ref
         self.btn_redetect.setChecked(bool(queued))
         self.btn_redetect.setText("Remove from re-detect queue" if queued
@@ -4461,14 +4608,15 @@ class ChannelQCWidget(QWidget):
 
 
 DEFAULT_BAND = {'slow_wave': (0.5, 2.0), 'k_complex': (0.5, 1.5),
-                'spindle': (11.0, 16.0), 'pac': (0.5, 2.0)}
+                'spindle': (11.0, 16.0), 'pac': (0.5, 2.0),
+                # DeltaZC's fixed band, from the library: a delta drill is
+                # never drawn through the slow-oscillation fallback
+                'delta_wave': tuple(float(x) for x in DELTAZC_BAND)}
 
 # Fixed filtered-trace ±y-range (µV) per event_type, so the reviewer's eye
 # doesn't recalibrate on every epoch click. raw_plot stays autoscaled.
-FILT_YRANGE = {'spindle': 20, 'slow_wave': 80, 'k_complex': 100, 'pac': 80}
-
-# Mode-1 (Compare methods) ribbon colour palette — cycles if >4 methods.
-METHOD_COLORS = ['#5a8fce', '#e0a334', '#69b35d', '#a371f7']
+FILT_YRANGE = {'spindle': 20, 'slow_wave': 80, 'k_complex': 100, 'pac': 80,
+               'delta_wave': 80}
 
 # ± window for cross-method agreement (seconds), per event_type.
 AGREEMENT_THRESH = {'spindle': 0.5, 'slow_wave': 1.0,
@@ -4503,7 +4651,7 @@ def _draw_hypnogram(pw, hypno, trec=None):
     for stage_key in dict.fromkeys(table.stages):
         m = stages == stage_key
         k = int(m.sum())
-        col = STAGE_COLOR.get(stage_key, '#888888')
+        col = STAGE_COLOR.get(stage_key, THEME['text_3'])
         y = HYPNO_RANK.get(stage_key, 2)
         xs = np.column_stack([table.starts[m], table.ends[m],
                               np.full(k, np.nan)]).ravel()
@@ -4556,7 +4704,9 @@ QC_DRILL_COLS = QC_EVENT_COLS + ['uuid', 'duration', 'run_id', 'method',
                                  'epoch_stage',
                                  # 4.6 figures behind the Epochs check filter
                                  'in_band', 'low_prominence', 'near_bound',
-                                 'amp_ratio', 'thresh_ratio']
+                                 'amp_ratio', 'thresh_ratio',
+                                 # DeltaZC: 1 = inside a slow oscillation
+                                 'so_overlap']
 
 
 def _band_for(df_slice, event_type):
@@ -4603,6 +4753,7 @@ def _bandpass(data, sfreq, lo, hi):
 # ---------------------------------------------------------------------------
 AMP_COL = {
     'slow_wave': 'peak2peak_amp',
+    'delta_wave': 'peak2peak_amp',
     'k_complex': 'peak2peak_amp',
     'spindle':   'max_amp',
     'pac':       'max_amp',
@@ -4680,10 +4831,14 @@ def _compute_epoch_outliers(df_slice, hypno=None, epoch_len=DEFAULT_EPOCH_S,
     return g[cols]
 
 
-#: Band / ticker colour of a reviewed event, by decision. Reject is magenta,
-#: not red, so it never reads as the outlier flag.
-DECISION_COLOR = {'accept': '#69b35d', 'reject': '#c45bb0',
-                  'unsure': '#e0a334'}
+def _counted_rows(df_slice):
+    """Rows that count (``so_overlap`` not 1); unchanged without the
+    column (only DeltaZC rows carry the flag)."""
+    if df_slice is None or not len(df_slice) \
+            or 'so_overlap' not in df_slice.columns:
+        return df_slice
+    so = pd.to_numeric(df_slice['so_overlap'], errors='coerce') == 1
+    return df_slice[~so.to_numpy()] if so.any() else df_slice
 
 
 def _event_frame(df_slice, amp_thr, amp_col):
@@ -4695,7 +4850,7 @@ def _event_frame(df_slice, amp_thr, amp_col):
     once per drill; ``_end`` falls back to start + duration, then start +
     0.5 s.
     """
-    cols = ['_start', '_end', '_is_out', 'uuid']
+    cols = ['_start', '_end', '_is_out', 'uuid', '_so']
     if df_slice is None or len(df_slice) == 0 \
             or 'start_time' not in df_slice.columns:
         return pd.DataFrame(columns=cols)
@@ -4714,9 +4869,13 @@ def _event_frame(df_slice, amp_thr, amp_col):
                                else str(u))
           if 'uuid' in df_slice.columns
           else pd.Series(None, index=df_slice.index, dtype=object))
+    # DeltaZC: inside a slow oscillation (so_overlap = 1); NULL = counted
+    so = (pd.to_numeric(df_slice['so_overlap'], errors='coerce') == 1
+          if 'so_overlap' in df_slice.columns
+          else pd.Series(False, index=df_slice.index))
     out = pd.DataFrame({'_start': st, '_end': en,
                         '_is_out': (amp > amp_thr).fillna(False),
-                        'uuid': uu.astype(object)})
+                        'uuid': uu.astype(object), '_so': so.astype(bool)})
     out = out.dropna(subset=['_start'])
     return out.sort_values('_start', kind='mergesort').reset_index(drop=True)
 
@@ -4782,7 +4941,7 @@ class _Collapsible(QWidget):
         self.head = QPushButton()
         self.head.setFlat(True)
         self.head.setFocusPolicy(Qt.NoFocus)
-        self.head.setStyleSheet("text-align:left;color:#888888;font-size:10px;"
+        self.head.setStyleSheet(f"text-align:left;color:{THEME['text_3']};font-size:10px;"
                                 "font-weight:600;letter-spacing:0.05em;")
         self.head.clicked.connect(lambda: self.set_open(not self._open))
         lay.addWidget(self.head)
@@ -4887,7 +5046,7 @@ class NeighboursGroup(_Collapsible):
         super().__init__('NEIGHBOURS', 'review/neighbours_open', panel)
         self.panel = panel
         self.header = QLabel("")
-        self.header.setStyleSheet("color:#888888;font-size:11px;")
+        self.header.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         self.body_lay.addWidget(self.header)
         self.filter_chk = QCheckBox("Band-filter (run band)")
         self.filter_chk.setFocusPolicy(Qt.NoFocus)
@@ -4908,7 +5067,7 @@ class NeighboursGroup(_Collapsible):
         self.half_range = None              # applied shared half-range, µV
         self.empty = QLabel("Select an event to see it on neighbouring "
                             "channels.")
-        self.empty.setStyleSheet("color:#888888;font-size:11px;")
+        self.empty.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         self.body_lay.addWidget(self.empty)
         self.n_reads = 0
         self._args = None
@@ -5004,7 +5163,7 @@ class PhysioStrip(_Collapsible):
         self.panel = panel
         self.rows = []          # (kind, channel, PlotWidget)
         self.legend = QLabel("")
-        self.legend.setStyleSheet("color:#888888;font-size:11px;")
+        self.legend.setStyleSheet(f"color:{THEME['text_3']};font-size:11px;")
         self.body_lay.addWidget(self.legend)
         self.n_reads = 0
         self._window = None
@@ -5066,7 +5225,8 @@ class PhysioStrip(_Collapsible):
         if span is None:
             return
         c = QtGui.QColor(THEME['accent'])
-        pen = pg.mkPen(c.red(), c.green(), c.blue(), 160, width=1)
+        pen = pg.mkPen(c.red(), c.green(), c.blue(),
+                       ALPHA['physio_selection'], width=1)
         for _k, _c, w in self.rows:
             for x in span:
                 ln = pg.InfiniteLine(pos=float(x), angle=90, movable=False,
@@ -5123,14 +5283,17 @@ class PhysioStrip(_Collapsible):
             w.setYRange(centre - half, centre + half, padding=0)
             scale = _er.physio_scale_label(half, self._unit(ch))
             self.row_scales[ch] = (centre, half, scale)
-            # dark backing so the trace never runs through the text
+            # backing in the plot colour so the trace never runs through
+            # the text
             t = pg.TextItem(title, anchor=(0, 0), color=THEME['text_2'],
-                            fill=pg.mkBrush(10, 10, 10, 200))
+                            fill=pg.mkBrush(*_rgba_of('plot_label_bg',
+                                                   'plot_label_bg')))
             t.setPos(t0, centre + half)
             t.setZValue(20)
             w.addItem(t, ignoreBounds=True)
             r = pg.TextItem(scale, anchor=(1, 0), color=THEME['text_2'],
-                            fill=pg.mkBrush(10, 10, 10, 200))
+                            fill=pg.mkBrush(*_rgba_of('plot_label_bg',
+                                                   'plot_label_bg')))
             r.setPos(t1, centre + half)
             r.setZValue(20)
             w.addItem(r, ignoreBounds=True)
@@ -5206,6 +5369,9 @@ class EpochsPanel(QWidget):
         self._channel = None
         self._all_events = None
         self._df = None
+        self._df_all = None           # the drill's rows, before the hide box
+        self._drill_args = None       # set_channel arguments, for a re-view
+        self.shared_verdicts = False  # slow-wave exclusions cover delta too
         self._event_type = 'slow_wave'
         self._trec = 1.0
         self._hypno = None
@@ -5263,22 +5429,22 @@ class EpochsPanel(QWidget):
         self.chan_combo.currentTextChanged.connect(self._on_chan_combo)
         top.addWidget(self.chan_combo)
         self.title = QLabel("Drill into a channel from the Channels tab")
-        self.title.setStyleSheet("color:#9ba6b5;")
+        self.title.setStyleSheet(f"color:{THEME['text_label']};")
         top.addWidget(self.title)
         # removable check-filter chip (Channels-tab dock link)
         self.chip = QWidget()
         self.chip.setStyleSheet(
-            "background:#2c4666;border:1px solid #5a8fce;border-radius:9px;")
+            f"background:{THEME['accent_soft']};border:1px solid {THEME['accent']};border-radius:9px;")
         ch_l = QHBoxLayout(self.chip)
         ch_l.setContentsMargins(8, 1, 3, 1)
         self.chip_lbl = QLabel("")
-        self.chip_lbl.setStyleSheet("border:0;color:#e5e5e5;font-size:11px;")
+        self.chip_lbl.setStyleSheet(f"border:0;color:{THEME['text']};font-size:11px;")
         ch_l.addWidget(self.chip_lbl)
         self.chip_x = QPushButton("✕")
         self.chip_x.setFlat(True)
         self.chip_x.setMaximumWidth(18)
         self.chip_x.setFocusPolicy(Qt.NoFocus)
-        self.chip_x.setStyleSheet("border:0;color:#e5e5e5;")
+        self.chip_x.setStyleSheet(f"border:0;color:{THEME['text']};")
         self.chip_x.clicked.connect(lambda: self.clear_check_filter())
         ch_l.addWidget(self.chip_x)
         self.chip.setVisible(False)
@@ -5312,7 +5478,8 @@ class EpochsPanel(QWidget):
         self.hypno.hideButtons()
         self.hypno.hideAxis('left')
         self._hypno_marker = pg.LinearRegionItem(
-            brush=(88, 166, 255, 70), movable=False)
+            brush=_rgba_of('current_epoch', 'current_epoch'),
+            pen=pg.mkPen(THEME['region_edge']), movable=False)
         self._hypno_marker.setZValue(10)
         self.hypno.setVisible(False)
         self.hypno.setMaximumHeight(0)
@@ -5332,15 +5499,16 @@ class EpochsPanel(QWidget):
         self.plot.setYRange(0, 1.15, padding=0)
         # persistent overlays on the strip
         self._ov_marker = pg.LinearRegionItem(
-            brush=(88, 166, 255, 70), movable=False)
+            brush=_rgba_of('current_epoch', 'current_epoch'),
+            pen=pg.mkPen(THEME['region_edge']), movable=False)
         self._ov_marker.setZValue(10)
         self._ep_cursor = pg.InfiniteLine(
-            angle=90, movable=False, pen=pg.mkPen('w', width=1.4))
+            angle=90, movable=False, pen=pg.mkPen(THEME['cursor'], width=1.4))
         self._ep_cursor.setZValue(20)
         self.plot.scene().sigMouseClicked.connect(self._on_overview_click)
         # strip header exposing the active outlier rule + threshold
         self.strip_hdr = QLabel("Outlier rule: —")
-        self.strip_hdr.setStyleSheet("color:#9ba6b5;font-size:11px;")
+        self.strip_hdr.setStyleSheet(f"color:{THEME['text_label']};font-size:11px;")
         lc.addWidget(self.strip_hdr)
         lc.addWidget(self.plot)
         self.strip_legend = QLabel(_er.STRIP_LEGEND)
@@ -5359,7 +5527,7 @@ class EpochsPanel(QWidget):
         self.epoch_lbl = QLabel("Epoch —")
         self.epoch_lbl.setAlignment(Qt.AlignCenter)
         self.epoch_lbl.setStyleSheet(
-            "font-family:'IBM Plex Mono',monospace;color:#d6dee8;")
+            f"font-family:'IBM Plex Mono',monospace;color:{THEME['text_value']};")
         self.next_out_btn = QPushButton("Next outlier ▶▶")
         self.next_out_btn.clicked.connect(self._next_outlier)
         self.next_btn = QPushButton("Next ▶")
@@ -5406,6 +5574,16 @@ class EpochsPanel(QWidget):
         sc_l.addWidget(self.shown_chip_x)
         self.shown_chip.setVisible(False)
         srow.addWidget(self.shown_chip)
+        # delta drills only: hide waves inside slow oscillations (off by
+        # default, kept for the session, not saved)
+        self.so_hide_chk = QCheckBox(_er.SO_HIDE_LABEL)
+        self.so_hide_chk.setFocusPolicy(Qt.NoFocus)
+        self.so_hide_chk.setToolTip(
+            "Waves whose trough lies inside a slow oscillation are shown "
+            "dashed and are not counted in density. Tick to hide them.")
+        self.so_hide_chk.setVisible(False)
+        self.so_hide_chk.toggled.connect(self._on_so_hide)
+        srow.addWidget(self.so_hide_chk)
         srow.addStretch()
         self.prev_shown_btn = QPushButton("◀ previous shown")
         self.prev_shown_btn.setToolTip(
@@ -5469,7 +5647,8 @@ class EpochsPanel(QWidget):
         # on the raw trace; its edges can then be dragged. Mirrored on the
         # filtered trace. Hidden while there is no brush.
         acc = QtGui.QColor(THEME['accent'])
-        brush_fill = pg.mkBrush(acc.red(), acc.green(), acc.blue(), 50)
+        brush_fill = pg.mkBrush(acc.red(), acc.green(), acc.blue(),
+                                ALPHA['brush_fill'])
         brush_pen = pg.mkPen(THEME['accent'], width=1)
         self.region = pg.LinearRegionItem(brush=brush_fill, pen=brush_pen)
         self.region.setZValue(10)
@@ -5491,10 +5670,10 @@ class EpochsPanel(QWidget):
         self.trace_note = QLabel(
             "drag the blue brush on the trace to choose a time range to "
             "exclude · load an EEG file to enable the signal trace")
-        self.trace_note.setStyleSheet("color:#6b7585;font-size:11px;")
+        self.trace_note.setStyleSheet(f"color:{THEME['text_caption']};font-size:11px;")
         # header for the filtered trace: passband + its source
         self.filt_hdr = QLabel("filtered —")
-        self.filt_hdr.setStyleSheet("color:#9ba6b5;font-size:11px;")
+        self.filt_hdr.setStyleSheet(f"color:{THEME['text_label']};font-size:11px;")
         lc.addWidget(self.raw_plot, 2)
         # trace header: the filtered band, and Full range (off by default,
         # not saved, reset when the epoch changes)
@@ -5534,7 +5713,7 @@ class EpochsPanel(QWidget):
         # --- trace action row: hint · Clear range · primary (R5.2) -----
         bar = QHBoxLayout()
         self.sel_lbl = QLabel(EXCLUDE_TIME_HINT)
-        self.sel_lbl.setStyleSheet("color:#6b7585;font-size:11px;")
+        self.sel_lbl.setStyleSheet(f"color:{THEME['text_caption']};font-size:11px;")
         bar.addWidget(self.sel_lbl)
         bar.addStretch()
         self.clear_range_btn = QPushButton("Clear range")
@@ -5552,7 +5731,7 @@ class EpochsPanel(QWidget):
         # channel-level actions (preserved)
         crow = QHBoxLayout()
         clbl = QLabel("Channel-level:")
-        clbl.setStyleSheet("color:#6b7585;")
+        clbl.setStyleSheet(f"color:{THEME['text_caption']};")
         crow.addWidget(clbl)
         # the same Exclude channel toggle as the Channels tab's bottom bar
         self.exclude_btn = QPushButton("Exclude channel")
@@ -5652,10 +5831,10 @@ class EpochsPanel(QWidget):
         warn = pg.mkPen(THEME['warn'], width=2)
         for key, plot, x, floor, pen in (
                 ('raw', self.raw_plot, raw, _er.RAW_FLOOR,
-                 pg.mkPen((155, 166, 181), width=1)),
+                 pg.mkPen(THEME['trace_raw'], width=1)),
                 ('filt', self.filt_plot, filt, _er.FILTERED_FLOOR,
-                 pg.mkPen(QtGui.QColor(EVT_COLOR.get(self._event_type,
-                                                     '#5fd3a4')), width=1))):
+                 pg.mkPen(QtGui.QColor(EVT_COLOR.get(
+                     self._event_type, EVT_COLOR['slow_wave'])), width=1))):
             centre, half, largest = _er.trace_range(x, floor)
             if full:
                 half = _er.round_up_125(max(largest, half))
@@ -5722,9 +5901,13 @@ class EpochsPanel(QWidget):
         self.clear_check_filter(emit=False)
         self._channel = channel
         self._all_events = all_events
-        self._df = df_slice
         if event_type:
             self._event_type = event_type
+        self._drill_args = dict(hypno=hypno, epochs=epochs)
+        self._df_all = df_slice
+        self.so_hide_chk.setVisible(self._event_type == 'delta_wave')
+        df_slice = self._view_slice(df_slice)
+        self._df = df_slice
         if trec:
             self._trec = float(trec)
         self._epochs = _as_epoch_table(epochs, hypno, self._trec)
@@ -5735,14 +5918,18 @@ class EpochsPanel(QWidget):
         if self._amp_col not in (df_slice.columns
                                   if df_slice is not None else []):
             self._amp_col = 'max_amp'
+        # The strip (events per epoch) and the outlier rule's n count only
+        # counted waves, as the title and the QC table do; a delta wave
+        # inside a slow oscillation is still drawn and marked against it.
+        counted = _counted_rows(df_slice)
         self._agg = _compute_epoch_outliers(
-            df_slice, epochs=self._epochs, amp_col=self._amp_col)
+            counted, epochs=self._epochs, amp_col=self._amp_col)
         self._n_max = int(self._agg['n_events'].max()) \
             if len(self._agg) else 1
         # cache the robust outlier threshold once per drill (median + MAD;
         # used by the trace overlay + ticker for the active epoch)
-        amp = (df_slice[self._amp_col]
-               if df_slice is not None and self._amp_col in df_slice.columns
+        amp = (counted[self._amp_col]
+               if counted is not None and self._amp_col in counted.columns
                else pd.Series(dtype=float))
         self._amp_thr, self._amp_n = _mad_threshold(amp)
         self._ev = _event_frame(df_slice, self._amp_thr, self._amp_col)
@@ -5794,16 +5981,56 @@ class EpochsPanel(QWidget):
                 pass
         self._goto_epoch(start_ep)
 
+    def _view_slice(self, df_slice):
+        """The drill's rows less waves inside a slow oscillation while
+        ``Hide waves inside slow oscillations`` is ticked (delta drills)."""
+        if df_slice is None or not len(df_slice) \
+                or not self.so_hide_chk.isChecked() \
+                or self._event_type != 'delta_wave' \
+                or 'so_overlap' not in df_slice.columns:
+            return df_slice
+        so = pd.to_numeric(df_slice['so_overlap'], errors='coerce') == 1
+        return df_slice[~so.to_numpy()]
+
+    def overlap_counts(self):
+        """``(counted, inside slow oscillations)`` of the drilled channel,
+        over all its rows whatever the hide box says."""
+        df = self._df_all
+        if df is None or not len(df):
+            return 0, 0
+        if 'so_overlap' not in df.columns:
+            return len(df), 0
+        so = int((pd.to_numeric(df['so_overlap'], errors='coerce')
+                  == 1).sum())
+        return len(df) - so, so
+
+    def _on_so_hide(self, _on=False):
+        """Hide box toggled: re-view the drill in place (same channel,
+        epoch, reviews and exclusions)."""
+        if self._channel is None or self._df_all is None:
+            return
+        t_now = self.span(self._epoch)[0]
+        args = dict(self._drill_args or {})
+        self.set_channel(self._channel, self._df_all, self._all_events,
+                         event_type=self._event_type, trec=self._trec,
+                         marked=self._marked, reviews=self._reviews, **args)
+        self._goto_epoch(self.index_at(t_now))
+
     def _set_title(self, trec):
-        """``<b>Cz</b> · spindle · n=9 · density 0.42 ev/min`` (no density
-        without a recording length)."""
-        df_slice = self._df
-        n = 0 if df_slice is None else len(df_slice)
-        dens = ''
-        if n and trec:
-            dens = f" · density {n / (trec / 60.0):.2f} ev/min"
-        self.title.setText(f"<b>{self._channel}</b> · {self._event_type} · "
-                           f"n={n}{dens}")
+        """``<b>Cz</b> · delta waves · DeltaZC-P75 · 1.25–4.5 Hz · n=412
+        counted (+37 inside slow oscillations) · density 1.23 ev/min``: the
+        kind's words, its method and band when one, counted events only (no
+        density without a recording length)."""
+        n, n_so = self.overlap_counts()
+        df = self._df_all
+        method = None
+        if df is not None and len(df) and 'method' in df.columns:
+            ms = df['method'].dropna().astype(str).unique()
+            method = ms[0] if len(ms) == 1 else None
+        band = self._band if self._band_label == 'from events' else None
+        dens = n / (trec / 60.0) if n and trec else None
+        self.title.setText(_er.drill_title(self._channel, self._event_type,
+                                           method, band, n, n_so, dens))
 
     def set_epoch_table(self, epochs, trec=None):
         """Replace the epoch table of the open drill without re-drilling: an
@@ -5827,7 +6054,8 @@ class EpochsPanel(QWidget):
         self._epochs = _as_epoch_table(epochs, None, self._trec)
         self._hypno = list(self._epochs.stages) if epochs else None
         self._agg = _compute_epoch_outliers(
-            self._df, epochs=self._epochs, amp_col=self._amp_col)
+            _counted_rows(self._df), epochs=self._epochs,
+            amp_col=self._amp_col)
         self._n_max = int(self._agg['n_events'].max()) \
             if len(self._agg) else 1
         self._set_title(self._trec if trec else None)
@@ -5855,7 +6083,7 @@ class EpochsPanel(QWidget):
                       dtype=float)
         xs = np.column_stack([tb.starts, tb.ends]).ravel()
         self.hypno.plot(xs, np.repeat(ys, 2),
-                        pen=pg.mkPen((120, 160, 200), width=2),
+                        pen=pg.mkPen(THEME['hypno_line'], width=2),
                         connect='pairs')
         self.hypno.setXLink(self.plot)
 
@@ -5933,11 +6161,12 @@ class EpochsPanel(QWidget):
                 self.shown_ticks.setZValue(12)
                 self.plot.addItem(self.shown_ticks)
         # marked-artefact bands (dashed purple, transparent fill)
-        edge = pg.mkPen('#a371f7', width=1, style=Qt.DashLine)
+        edge = pg.mkPen(THEME['excluded'], width=1, style=Qt.DashLine)
         for m in self._marked:
             self.plot.addItem(pg.LinearRegionItem(
                 values=[float(m['start_time']), float(m['end_time'])],
-                brush=(167, 113, 247, 60), pen=edge, movable=False))
+                brush=_rgba_of('excluded_strip', 'excluded_strip'), pen=edge,
+                movable=False))
 
     def _draw_window_overlays(self):
         """Excluded time in the current window (R5.2): purple diagonal
@@ -5950,7 +6179,7 @@ class EpochsPanel(QWidget):
                 p.removeItem(it)
         self._excl_items = {}
         t0, t1 = self.span(self._epoch)
-        c = QtGui.QColor(EXCLUDED_PURPLE)
+        c = QtGui.QColor(THEME['excluded'])
         for m in self._marked:
             a, b = float(m['start_time']), float(m['end_time'])
             if b <= t0 or a >= t1:
@@ -5960,10 +6189,11 @@ class EpochsPanel(QWidget):
             items = []
             for p in (self.raw_plot, self.filt_plot):
                 fill = QtGui.QBrush(QtGui.QColor(c.red(), c.green(),
-                                                 c.blue(), 90),
+                                                 c.blue(),
+                                                 ALPHA['excluded_hatch']),
                                     Qt.BDiagPattern)
-                pen = (pg.mkPen(EXCLUDED_PURPLE, width=2) if sel else
-                       pg.mkPen(EXCLUDED_PURPLE, width=1,
+                pen = (pg.mkPen(THEME['excluded'], width=2) if sel else
+                       pg.mkPen(THEME['excluded'], width=1,
                                 style=Qt.DashLine))
                 it = pg.LinearRegionItem(values=[max(a, t0), min(b, t1)],
                                          brush=fill, pen=pen, movable=False)
@@ -5971,7 +6201,7 @@ class EpochsPanel(QWidget):
                 it.exclusion_id = mid
                 p.addItem(it, ignoreBounds=True)
                 items.append((p, it))
-            lab = pg.TextItem('excluded', color=EXCLUDED_PURPLE, anchor=(0, 0))
+            lab = pg.TextItem('excluded', color=THEME['excluded'], anchor=(0, 0))
             f = lab.textItem.font()
             f.setPixelSize(10)
             lab.setFont(f)
@@ -6143,7 +6373,7 @@ class EpochsPanel(QWidget):
         dec = self._reviews.get(uuid) if uuid is not None else None
         return dec[0] if dec else None
 
-    def _band_style(self, uuid, is_out, filtered_out=False):
+    def _band_style(self, uuid, is_out, filtered_out=False, so=False):
         """``(fill rgba, edge pen, z, glyph, glyph colour)`` of one band
         (UX spec section 3). A decision replaces the outlier style; the
         selected event's edge is replaced by a 2 px accent line on top."""
@@ -6151,27 +6381,33 @@ class EpochsPanel(QWidget):
         c3, bad, ok, warn = (QtGui.QColor(THEME[k]) for k in
                              ('text_3', 'bad', 'ok', 'warn'))
 
-        def rgb(c):
+        def chan3(c):
             return (c.red(), c.green(), c.blue())
         glyph, gcol = None, None
         if dec == 'accept':
-            fill, a = rgb(ok), 40
-            pen, z = pg.mkPen(*rgb(ok), width=1), 4
+            fill, a = chan3(ok), ALPHA['band_accept']
+            pen, z = pg.mkPen(*chan3(ok), width=1), 4
             glyph, gcol = '✓', THEME['ok']
         elif dec == 'reject':
-            fill, a = rgb(c3), 20
-            pen, z = pg.mkPen(*rgb(bad), width=1, style=Qt.DashLine), 4
+            fill, a = chan3(c3), ALPHA['band_reject']
+            pen, z = pg.mkPen(*chan3(bad), width=1, style=Qt.DashLine), 4
             glyph, gcol = '✗', THEME['bad']
         elif dec == 'unsure':
-            fill, a = rgb(warn), 40
-            pen, z = pg.mkPen(*rgb(warn), width=1, style=Qt.DotLine), 4
+            fill, a = chan3(warn), ALPHA['band_unsure']
+            pen, z = pg.mkPen(*chan3(warn), width=1, style=Qt.DotLine), 4
             glyph, gcol = '?', THEME['warn']
         elif is_out:
-            fill, a = rgb(bad), 46
-            pen, z = pg.mkPen(*rgb(bad), 140), 4
+            fill, a = chan3(bad), ALPHA['band_outlier']
+            pen, z = pg.mkPen(*chan3(bad), ALPHA['band_outlier_edge']), 4
         else:
-            fill, a = rgb(c3), 30
+            fill, a = chan3(c3), ALPHA['band_unreviewed']
             pen, z = pg.mkPen(None), 3
+        if so:
+            # inside a slow oscillation, not counted: dashed outline and a
+            # lighter fill (a decision's own edge is kept)
+            a = max(8, a // 2)
+            if dec is None:
+                pen = pg.mkPen(THEME['text_2'], width=1, style=Qt.DashLine)
         if filtered_out:
             a = a // 2
         if uuid is not None and uuid == self._selected_uuid:
@@ -6275,15 +6511,17 @@ class EpochsPanel(QWidget):
         if sub is None or sub.empty:
             return
         ytop = self._raw_ytop
-        for s, e, out, u in zip(sub['_start'].to_numpy(dtype=float),
-                                sub['_end'].to_numpy(dtype=float),
-                                sub['_is_out'].to_numpy(dtype=bool),
-                                sub['uuid'].tolist()):
+        so_col = (sub['_so'].to_numpy(dtype=bool) if '_so' in sub.columns
+                  else np.zeros(len(sub), dtype=bool))
+        for s, e, out, u, so in zip(sub['_start'].to_numpy(dtype=float),
+                                    sub['_end'].to_numpy(dtype=float),
+                                    sub['_is_out'].to_numpy(dtype=bool),
+                                    sub['uuid'].tolist(), so_col):
             # live sample review: an undecided sample event is a regular
             # band, with no outlier tint or label
             out = bool(out) and not self._outlier_hidden(u)
             fill, pen, z, glyph, gcol = self._band_style(
-                u, out, not self._passes_filter(u))
+                u, out, not self._passes_filter(u), so=bool(so))
             e = min(e, t1)
             for p in (self.raw_plot, self.filt_plot):
                 it = pg.LinearRegionItem(values=[s, e], brush=fill, pen=pen,
@@ -6950,7 +7188,7 @@ class EpochsPanel(QWidget):
         """Show the drilled channel as excluded (``Include channel``,
         checked) or included (``Exclude channel``)."""
         set_exclude_button(self.exclude_btn, bool(excluded),
-                           self._event_type)
+                           self._event_type, self.shared_verdicts)
 
     def _inspect_global(self):
         if self._channel is None:
@@ -6980,57 +7218,32 @@ class EpochsPanel(QWidget):
 # Shared theme / colour constants + global filter dock
 # ============================================================================
 
-EVT_COLOR = {
-    'slow_wave': '#5fd3a4', 'spindle': '#f0b056',
-    'k_complex': '#d680e0', 'pac': '#a78bfa',
-}
-STAGE_COLOR = {
-    'Wake': '#5d6776', 'W': '#5d6776',
-    'N1': '#58a6ff', 'NREM1': '#58a6ff', 'Stage1': '#58a6ff',
-    'N2': '#5fd3a4', 'NREM2': '#5fd3a4', 'Stage2': '#5fd3a4',
-    'N3': '#3fb950', 'NREM3': '#3fb950', 'Stage3': '#3fb950',
-    'REM': '#d680e0',
-}
+# THEME, EVT_COLOR, STAGE_COLOR and ALPHA are review_theme's live dicts
+# (imported at the top): the active palette, light or dark, chosen once at
+# start-up by apply_theme_from_settings(). Plot interiors follow the theme
+# (THEME['plot_bg']).
 
-# Best-effort dark theme (structure+behaviour fidelity; not pixel-exact).
-# ---------------------------------------------------------------------------
-# THEME — single source of truth for chrome + plot colors. Chrome is neutral
-# mid-grey (PyQt5 Fusion-ish); plot interiors are pure black so EEG traces and
-# red outlier overlays read cleanly. Data colors stay unchanged.
-# ---------------------------------------------------------------------------
-THEME = {
-    # chrome
-    'bg_window':     '#3a3a3a',
-    'bg_titlebar':   '#2d2d2d',
-    'bg_menubar':    '#353535',
-    'bg_toolbar':    '#3a3a3a',
-    'bg_panel':      '#424242',   # left + right docks
-    'bg_sub':        '#4a4a4a',   # sub-panels, chips
-    'bg_row':        '#404040',
-    'bg_row_alt':    '#454545',
-    'bg_row_hover':  '#525252',
-    'bg_row_sel':    '#2f4d77',
-    'border':        '#1f1f1f',
-    'border_strong': '#5a5a5a',
-    'text':          '#e5e5e5',
-    'text_2':        '#b8b8b8',
-    'text_3':        '#888888',
-    'accent':        '#5a8fce',
-    'accent_soft':   '#2c4666',
-    # data
-    'ok':            '#69b35d',
-    'warn':          '#e0a334',
-    'bad':           '#e0533f',
-    'dead':          '#888888',
-    # plot interiors — kept black regardless of chrome theme
-    'plot_bg':       '#0a0a0a',
-    'plot_axis':     '#888888',
-    'plot_grid':     '#1f1f1f',
-}
+
+def apply_theme_from_settings():
+    """Make the saved theme (``review/theme``: ``light`` or ``dark``) the
+    active palette and set pyqtgraph's foreground and background once.
+
+    A missing key or any other value means light; the stored value is never
+    rewritten here. Call it before the style sheet and any widget are built
+    (``main()`` does). Returns the theme's name.
+    """
+    raw = _review_settings().value(_er.THEME_SETTING_KEY, None)
+    name = raw if isinstance(raw, str) and raw in review_theme.PALETTES \
+        else _er.THEME_DEFAULT
+    review_theme.use(name)
+    pg.setConfigOptions(foreground=THEME['plot_title'],
+                        background=THEME['plot_bg'])
+    return name
 
 
 def _theme_plot(pw):
-    """Apply plot-interior theme (pure black bg + grey axes) to a PlotWidget.
+    """Apply the plot-interior theme (``plot_bg`` background, ``plot_axis``
+    axes) to a PlotWidget.
     PyQtGraph ignores QSS for its plot scene — this must be called per-widget,
     AFTER the PlotWidget is constructed."""
     pw.setBackground(THEME['plot_bg'])
@@ -7040,8 +7253,7 @@ def _theme_plot(pw):
         ax.setTextPen(THEME['plot_axis'])
 
 
-# QApplication stylesheet — applied at app boot (see app.setStyleSheet near
-# main()). Symbol kept as DARK_QSS so the apply site doesn't move.
+# QApplication stylesheet: app_qss(), applied at app boot in main().
 
 
 def qss_url(path):
@@ -7065,9 +7277,10 @@ def checkbox_mark_qss(folder=None):
     import shutil
     import tempfile
     default = folder is None        # only the default call is cached
-    cached = getattr(checkbox_mark_qss, '_qss', None)
-    if cached is not None and default:
-        return cached
+    theme = review_theme.active()   # one cached pair of images per theme
+    cache = checkbox_mark_qss.__dict__.setdefault('_qss', {})
+    if default and theme in cache:
+        return cache[theme]
     qss = ''
     try:
         if folder is None:
@@ -7082,7 +7295,7 @@ def checkbox_mark_qss(folder=None):
             font.setPixelSize(22)
             font.setBold(True)
             p.setFont(font)
-            p.setPen(QtGui.QColor(THEME['text']))
+            p.setPen(QtGui.QColor(THEME['check_mark']))
             p.drawText(pm.rect(), int(Qt.AlignCenter), mark)
             p.end()
             path = os.path.join(folder, name + '.png')
@@ -7096,10 +7309,12 @@ def checkbox_mark_qss(folder=None):
     except Exception:
         qss = ''
     if default:
-        checkbox_mark_qss._qss = qss
+        cache[theme] = qss
     return qss
 
-DARK_QSS = f"""
+def app_qss():
+    """The application style sheet, from the active palette."""
+    return f"""
 QWidget {{
     background: {THEME['bg_window']};
     color: {THEME['text']};
@@ -7111,7 +7326,7 @@ QMenuBar {{
     background: {THEME['bg_menubar']};
     border-bottom: 1px solid {THEME['border']};
 }}
-QMenuBar::item:selected {{ background: #4a4a4a; }}
+QMenuBar::item:selected {{ background: {THEME['bg_menu_hover']}; }}
 QStatusBar {{
     background: {THEME['bg_titlebar']};
     border-top: 1px solid {THEME['border']};
@@ -7163,7 +7378,7 @@ QHeaderView::section {{
 }}
 QPushButton {{
     background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
-                stop:0 #545454, stop:1 #3e3e3e);
+                stop:0 {THEME['button_top']}, stop:1 {THEME['button_bottom']});
     color: {THEME['text']};
     border: 1px solid {THEME['border_strong']};
     border-radius: 3px;
@@ -7171,17 +7386,17 @@ QPushButton {{
 }}
 QPushButton:hover {{
     background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
-                stop:0 #5e5e5e, stop:1 #484848);
+                stop:0 {THEME['button_hover_top']}, stop:1 {THEME['button_hover_bottom']});
 }}
 QPushButton:disabled {{ color: {THEME['text_3']}; }}
 QPushButton#primary {{
     background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
-                stop:0 #3d6fa8, stop:1 #2a5489);
-    color: white;
-    border-color: #4477b3;
+                stop:0 {THEME['primary_top']}, stop:1 {THEME['primary_bottom']});
+    color: {THEME['primary_text']};
+    border-color: {THEME['primary_border']};
 }}
 QPushButton#danger {{
-    color: #f0a59a;
+    color: {THEME['danger_text']};
     border-color: {THEME['bad']};
 }}
 QPushButton#danger:disabled {{
@@ -7197,14 +7412,14 @@ QPushButton:checked, QToolButton:checked {{
     color: {THEME['text']};
     font-weight: 600;
 }}
-QPushButton:checked:hover, QToolButton:checked:hover {{ background: #36557d; }}
+QPushButton:checked:hover, QToolButton:checked:hover {{ background: {THEME['checked_hover']}; }}
 QPushButton:checked:disabled, QToolButton:checked:disabled {{
     border: 1px solid {THEME['text_3']};
     color: {THEME['text_2']};
     font-weight: 600;
 }}
 QComboBox, QLineEdit, QSpinBox {{
-    background: #2a2a2a;
+    background: {THEME['bg_input']};
     color: {THEME['text']};
     border: 1px solid {THEME['border_strong']};
     border-radius: 2px;
@@ -7219,7 +7434,7 @@ QComboBox QAbstractItemView {{
 QCheckBox {{ color: {THEME['text']}; spacing: 6px; }}
 QCheckBox::indicator {{
     width: 13px; height: 13px;
-    background: #2a2a2a;
+    background: {THEME['bg_input']};
     border: 1px solid {THEME['border_strong']};
     border-radius: 2px;
 }}
@@ -7232,7 +7447,7 @@ QScrollBar:vertical {{
     width: 10px;
 }}
 QScrollBar::handle:vertical {{
-    background: #5a5a5a;
+    background: {THEME['scroll_handle']};
     min-height: 24px;
     border-radius: 3px;
 }}
@@ -7283,7 +7498,7 @@ class FilterDock(QDockWidget):
 
         def _h(text):
             q = QLabel(text)
-            q.setStyleSheet("color:#6b7585;font-size:10px;"
+            q.setStyleSheet(f"color:{THEME['text_caption']};font-size:10px;"
                             "font-weight:600;letter-spacing:0.05em;")
             return q
 
@@ -7291,7 +7506,10 @@ class FilterDock(QDockWidget):
         lay.addWidget(_h("EVENT TYPE"))
         self.evt_checks = {}
         self._count_labels = {}
-        for key, label in (('slow_wave', 'Slow wave'), ('spindle', 'Spindle'),
+        # kinds: "Delta wave" counts DeltaZC's slow_wave rows, "Slow wave"
+        # the rest (event_review.kind_counts, via the library's event_kind)
+        for key, label in (('slow_wave', 'Slow wave'),
+                           ('delta_wave', 'Delta wave'), ('spindle', 'Spindle'),
                            ('k_complex', 'K-complex'), ('pac', 'PAC')):
             row = QHBoxLayout()
             cb = QCheckBox(label)
@@ -7299,7 +7517,7 @@ class FilterDock(QDockWidget):
             row.addWidget(_swatch(EVT_COLOR[key]))
             row.addWidget(cb, 1)
             cnt = QLabel("—")
-            cnt.setStyleSheet("color:#6b7585;font-family:monospace;")
+            cnt.setStyleSheet(f"color:{THEME['text_caption']};font-family:monospace;")
             row.addWidget(cnt)
             lay.addLayout(row)
             self.evt_checks[key] = cb
@@ -7307,6 +7525,7 @@ class FilterDock(QDockWidget):
         # back-compat aliases used by existing apply_filters/populate code
         self.spindle_check = self.evt_checks['spindle']
         self.slowwave_check = self.evt_checks['slow_wave']
+        self.deltawave_check = self.evt_checks['delta_wave']
         self.kcomplex_check = self.evt_checks['k_complex']
         self.pac_check = self.evt_checks['pac']
 
@@ -7324,7 +7543,7 @@ class FilterDock(QDockWidget):
 
         note = QLabel("Filters apply globally to both tabs.")
         note.setWordWrap(True)
-        note.setStyleSheet("color:#6b7585;font-size:10px;")
+        note.setStyleSheet(f"color:{THEME['text_caption']};font-size:10px;")
         lay.addWidget(note)
 
         # --- channels ---------------------------------------------------
@@ -7379,7 +7598,8 @@ class FilterDock(QDockWidget):
     def decorate_channels(self, artefact_set=None, redetect_set=None,
                           interp_set=None):
         """Append ⚑ (channel-artefact verdict) / ↻ (re-detect queued) /
-        `` ~`` (interpolated by the cleaning pipeline, with a tooltip).
+        `` ~`` (interpolated by the cleaning pipeline); the tooltip explains
+        every mark the item carries (``_er.channel_marks_tooltip``).
 
         ``interp_set`` is remembered, so later calls that pass only the two
         review sets keep the interpolated marks.
@@ -7400,7 +7620,8 @@ class FilterDock(QDockWidget):
             if base in redetect_set:
                 tag += " ↻"
             it.setText(base + tag)
-            it.setToolTip(INTERPOLATED_TOOLTIP if base in interp else "")
+            it.setToolTip(_er.channel_marks_tooltip(
+                base in interp, base in artefact_set, base in redetect_set))
         self.interp_legend.setVisible(any(
             str(self.channel_list.item(i).data(Qt.UserRole)) in interp
             for i in range(self.channel_list.count())))
@@ -7753,7 +7974,8 @@ class EventReviewGUI(QMainWindow):
         # has not changed the selection: their own choice is never replaced.
         self.selected_channels = []
         self._channels_user_set = False
-        self.selected_event_types = ['spindle', 'slow_wave', 'k_complex']
+        self.selected_event_types = ['spindle', 'slow_wave', 'delta_wave',
+                                     'k_complex']
         
         # Debounce timer for channel selection
         self.channel_filter_timer = QtCore.QTimer()
@@ -7768,6 +7990,8 @@ class EventReviewGUI(QMainWindow):
         self.setup_keyboard_shortcuts()
         # Empty channel list plus a hint until a database or EEG file loads.
         self.load_channels()
+        # sample actions start disabled, before the Review menu is ever shown
+        self._update_review_menu()
 
     # ------------------------------------------------------------------
     # Chrome helpers (title / toolbar pills / subject)
@@ -7791,10 +8015,11 @@ class EventReviewGUI(QMainWindow):
         return "—"
 
     def _set_led(self, pill, ok):
-        color = '#3fb950' if ok else '#6b7585'
+        color = THEME['led_on'] if ok else THEME['led_off']
         pill.setStyleSheet(
-            f"QLabel{{padding:2px 8px;border:1px solid #262d39;"
-            f"border-radius:3px;background:#131821;color:#d6dee8;}}")
+            f"QLabel{{padding:2px 8px;border:1px solid "
+            f"{THEME['status_divider']};border-radius:3px;"
+            f"background:{THEME['pill_bg']};color:{THEME['text_value']};}}")
         pill.setText(pill.property('label') +
                      ('  ●' if ok else '  ○'))
         pill._dot = color
@@ -7889,6 +8114,25 @@ class EventReviewGUI(QMainWindow):
         a.triggered.connect(
             lambda v: self.detail_dock.setVisible(v))
         m_view.addAction(a)
+        # Theme (4.8.0 spec 13): saved under review/theme only when picked,
+        # applied the next time the review GUI opens
+        m_view.addSeparator()
+        self._drawn_theme = review_theme.active()
+        saved = _review_settings().value(_er.THEME_SETTING_KEY, None)
+        ticked = saved if isinstance(saved, str) and \
+            saved in review_theme.PALETTES else _er.THEME_DEFAULT
+        self.theme_group = QtWidgets.QActionGroup(self)
+        self.theme_group.setExclusive(True)
+        self.theme_actions = {}
+        for name, text in (('light', _er.THEME_LIGHT_ACTION),
+                           ('dark', _er.THEME_DARK_ACTION)):
+            a = QAction(text, self, checkable=True, checked=name == ticked)
+            a.setStatusTip(_er.THEME_ACTION_TIP)
+            a.triggered.connect(
+                lambda _v=False, n=name: self._on_theme_picked(n))
+            self.theme_group.addAction(a)
+            m_view.addAction(a)
+            self.theme_actions[name] = a
 
         m_an = mb.addMenu('&Analysis')
         a = QAction('Refresh QC dashboard', self)
@@ -7923,8 +8167,7 @@ class EventReviewGUI(QMainWindow):
         m_help.addAction(a)
         a = QAction('About', self)
         a.triggered.connect(lambda: QtWidgets.QMessageBox.about(
-            self, "About",
-            "TurtleWave hdEEG · Event Review\nQC-by-outlier-triage GUI"))
+            self, "About", _er.review_about_text(turtlewave_version())))
         m_help.addAction(a)
 
     def setup_toolbar(self):
@@ -7943,11 +8186,11 @@ class EventReviewGUI(QMainWindow):
         tb.addSeparator()
 
         self.lbl_duration = QLabel("rec —  ·  TST —")
-        self.lbl_duration.setStyleSheet("color:#9ba6b5;")
+        self.lbl_duration.setStyleSheet(f"color:{THEME['text_label']};")
         tb.addWidget(self.lbl_duration)
         tb.addSeparator()
         self.lbl_detector = QLabel("detector: —")
-        self.lbl_detector.setStyleSheet("color:#9ba6b5;")
+        self.lbl_detector.setStyleSheet(f"color:{THEME['text_label']};")
         tb.addWidget(self.lbl_detector)
 
         spacer = QWidget()
@@ -8004,12 +8247,14 @@ class EventReviewGUI(QMainWindow):
         # alias child widgets so existing filter/apply methods work verbatim
         self.spindle_check = fd.spindle_check
         self.slowwave_check = fd.slowwave_check
+        self.deltawave_check = fd.deltawave_check
         self.kcomplex_check = fd.kcomplex_check
         self.pac_check = fd.pac_check
         self.method_combo = fd.method_combo
         self.freq_band_combo = fd.freq_band_combo
         self.channel_list = fd.channel_list
-        for cb in (fd.spindle_check, fd.slowwave_check, fd.kcomplex_check):
+        for cb in (fd.spindle_check, fd.slowwave_check, fd.deltawave_check,
+                   fd.kcomplex_check):
             cb.stateChanged.connect(self.update_event_type_filter)
         fd.pac_check.stateChanged.connect(
             lambda *_: self.refresh_qc_dashboard())
@@ -8072,7 +8317,7 @@ class EventReviewGUI(QMainWindow):
         self.qc_widget.requestQueueAllHard.connect(self.on_qc_queue_all_hard)
         self.qc_widget.loadMontageRequested.connect(self.on_load_montage)
         self.qc_widget.evt_combo.currentTextChanged.connect(
-            lambda *_: self._refresh_all())
+            lambda *_: self._on_kind_changed())
         self.epochs_panel.excludeChannelRequested.connect(
             self._set_channel_excluded)
         self.epochs_panel.globalArtefactConfirmed.connect(self._add_global_artefact)
@@ -8548,13 +8793,16 @@ class EventReviewGUI(QMainWindow):
         evt = self.qc_widget.current_event_type()
         methods, freq_band = self._current_method_freq()
         try:
+            # counted rows only: a delta wave inside a slow oscillation is in
+            # no n, density, map or worst list (so_overlap = 1)
             df = self.db.get_events(event_type=evt, methods=methods,
-                                    freq_band=freq_band, columns=QC_EVENT_COLS)
+                                    freq_band=freq_band, columns=QC_EVENT_COLS,
+                                    counted_only=True)
         except Exception as e:
             self.status_bar.showMessage(f"QC load failed: {e}")
             return
         all_verdicts = self.db.get_channel_verdicts()   # queried once per refresh
-        verdicts = {ch: v for (ch, et), v in all_verdicts.items() if et == evt}
+        verdicts = self._verdicts_for(evt, all_verdicts)
         excluded = {str(c) for c, v in verdicts.items()
                     if v in EXCLUDED_VERDICTS}
         self._load_redetect_queue()
@@ -8582,10 +8830,16 @@ class EventReviewGUI(QMainWindow):
         qc = self._apply_population(qc, evt, methods, freq_band)
         self._qc_events_df = df
         self._qc_df = qc
-        self.qc_widget.set_data(qc, df, verdicts, self._redetect_queue)
+        shared = self._shared_verdicts(evt)
+        self.qc_widget.shared_verdicts = shared
+        self.epochs_panel.shared_verdicts = shared
+        interp = self._eeg_channel_info()[2]
+        self.qc_widget.set_data(qc, df, verdicts, self._redetect_queue,
+                                interp_set=interp)
         self.epochs_panel.set_channel_excluded(
             str(self.epochs_panel._channel) in excluded)
         self.detail_dock_w.set_event_type(evt)
+        self._refresh_scope_notes(evt, methods)
         # Name the denominator next to the number it defines. _qc_density_minutes
         # has just resolved the set (and whether it was read or assumed), so
         # this reports what was actually used, not a second lookup that could
@@ -8601,7 +8855,7 @@ class EventReviewGUI(QMainWindow):
         artefact_set = {c for (c, e2), v in all_verdicts.items()
                         if v in EXCLUDED_VERDICTS}
         self.filter_dock.decorate_channels(artefact_set, self._redetect_queue,
-                                           interp_set=self._eeg_channel_info()[2])
+                                           interp_set=interp)
         self._refresh_event_counts()
         self._refresh_status_segments()
         self._refresh_toolbar_state()
@@ -8612,18 +8866,75 @@ class EventReviewGUI(QMainWindow):
             f"{len(qc)} channels · {n_hard} hard · {n_soft} soft · "
             f"{len(excluded)} excluded · {evt}")
 
+    def _select_first_kind(self):
+        """Open on the first kind of ``KIND_ORDER`` with rows: the QC
+        combo, the Epochs panel and the detail dock take the same kind."""
+        if self.db is None:
+            return
+        kind = self.db.first_kind(self.qc_widget.current_event_type())
+        combo = self.qc_widget.evt_combo
+        blocked = combo.blockSignals(True)
+        try:
+            combo.setCurrentText(kind)
+        finally:
+            combo.blockSignals(blocked)
+        self.epochs_panel._event_type = kind
+        self.detail_dock_w.set_event_type(kind)
+
+    def _on_kind_changed(self):
+        """QC event combo changed: METHOD / band list the new kind's
+        methods, then every surface refreshes."""
+        self.populate_filter_options()
+        self._refresh_all()
+
+    def _scope_methods(self, evt, methods=None):
+        """Methods of kind ``evt`` in view (the Method filter, else every
+        stored method of the kind)."""
+        if self.db is None:
+            return []
+        if methods:
+            return [m for m in methods if m in set(self.db.kind_methods(evt))]
+        return self.db.kind_methods(evt)
+
+    def _refresh_scope_notes(self, evt, methods):
+        """Pooled-rules warning (QC header) and the percentile density
+        warning (Density header tooltip, line in the right dock)."""
+        in_view = self._scope_methods(evt, methods)
+        warn = _er.pooled_rules_warning(in_view, evt)
+        pct = bool(in_view) and all(_er.percentile_rule(m) for m in in_view)
+        note = _er.PERCENTILE_DENSITY_NOTE if pct else ''
+        self.qc_widget.set_scope_notes(warn, note)
+        self.detail_dock_w.set_density_note(note)
+
+    def _shared_verdicts(self, evt=None):
+        """True when an exclusion under ``evt`` also covers another kind
+        in this database (slow waves and delta waves)."""
+        if self.db is None:
+            return False
+        evt = evt or self.qc_widget.current_event_type()
+        return any(self.db.has_kind(k) for k in
+                   _er.kinds_sharing_verdicts(evt) if k != evt)
+
+    def _verdicts_for(self, evt, all_verdicts=None):
+        """``{channel: verdict}`` of kind ``evt``: keyed by its STORED event
+        type, so slow waves and delta waves share one row per channel."""
+        if all_verdicts is None:
+            all_verdicts = self.db.get_channel_verdicts() if self.db else {}
+        stored = _er.stored_event_type(evt)
+        return {ch: v for (ch, et), v in all_verdicts.items() if et == stored}
+
     def _refresh_event_counts(self):
         """Per-event-type counts for the filter-dock swatches (one GROUP BY
         round-trip instead of four COUNT queries)."""
         if self.db is None:
             return
-        counts = {et: 0 for et in ('slow_wave', 'spindle', 'k_complex', 'pac')}
+        counts = {k: 0 for k in _er.KIND_ORDER}
         try:
-            cur = self.db.conn.cursor()
-            for et, c in cur.execute(
-                    "SELECT event_type, COUNT(*) FROM events GROUP BY event_type"):
-                if et in counts:
-                    counts[et] = c
+            # one GROUP BY (event_type, method), cached per database change;
+            # the kind split is over distinct pairs, never over rows
+            for k, c in self.db.kind_counts().items():
+                if k in counts:
+                    counts[k] = c
         except Exception:
             pass
         self.filter_dock.set_event_counts(counts)
@@ -8972,8 +9283,15 @@ class EventReviewGUI(QMainWindow):
                             if b > start - pad and a < end + pad]
         reject = []
         if self.annotations is not None:
-            params = (run or {}).get('params') or {}
-            for t in params.get('reject_types') or ['Artefact', 'Arousal']:
+            # exclusion (c) of the figures: the time THIS run excluded. A
+            # recorded empty set means it excluded nothing. Only a run that
+            # recorded nothing at all falls back, and such a run predates
+            # 4.4.0, when every run excluded Artefact and Arousal: that is
+            # why the fallback is PRE_4_4_REJECT_TYPES, not today's default.
+            types = _er.run_reject_types(run)
+            if types is None:
+                types = list(PRE_4_4_REJECT_TYPES)
+            for t in types:
                 try:
                     for e in self.annotations.get_events(name=t) or []:
                         reject.append((float(e['start']), float(e['end'])))
@@ -9103,7 +9421,10 @@ class EventReviewGUI(QMainWindow):
         typing = isinstance(fw, (QLineEdit, QtWidgets.QTextEdit,
                                  QtWidgets.QPlainTextEdit,
                                  QtWidgets.QAbstractSpinBox))
-        on = self.tabs.currentIndex() == 1 and not typing
+        try:
+            on = self.tabs.currentIndex() == 1 and not typing
+        except RuntimeError:
+            return      # window already destroyed (app-wide focus signal)
         for sc in getattr(self, '_review_shortcuts', []):
             sc.setEnabled(on)
         sc = getattr(self, '_help_shortcut', None)
@@ -9682,8 +10003,9 @@ class EventReviewGUI(QMainWindow):
             run_id = self._pop_view[1]['res'].get('run_id')
         if run_id is None:
             methods, band = self._current_method_freq()
-            q = "SELECT run_id FROM events WHERE event_type = ? AND run_id IS NOT NULL"
-            p = [evt]
+            sql_t, p_t = self.db._type_clause(evt)
+            q = f"SELECT run_id FROM events WHERE ({sql_t}) AND run_id IS NOT NULL"
+            p = list(p_t)
             if methods:
                 q += f" AND method IN ({','.join('?' * len(methods))})"
                 p += list(methods)
@@ -9696,13 +10018,17 @@ class EventReviewGUI(QMainWindow):
                 hit = None
             run_id = hit[0] if hit else None
         try:
-            return _sr.scope_for_run(self.db.conn, run_id, evt)
+            return _sr.scope_for_run(self.db.conn, run_id,
+                                     _er.stored_event_type(evt))
         except Exception:
             return None
 
     def _sample_scope_tag(self, scope):
         """`` · Moelle2011 9–12 Hz`` when two runs share the dashboard view."""
         view = self._pop_view[1] if self._pop_view else None
+        if scope and _sr.scope_kind(scope) != scope.get('event_type'):
+            # a kind stored under another type (delta waves): its own words
+            return f" · {_sr.scope_words(scope)}"
         if view and len(view['res'].get('runs_in_view') or []) > 1 and scope:
             return (f" · {scope['method']} {float(scope['freq_lower']):g}–"
                     f"{float(scope['freq_upper']):g} Hz")
@@ -10018,7 +10344,39 @@ class EventReviewGUI(QMainWindow):
                       else _sr.weight_tooltip(srow.get('weight')))
 
     # ---- draw dialog and report ------------------------------------------
+    # _sample / _sample_active are properties so the Review menu's enabled
+    # state follows every change, not only the menu's aboutToShow (4.8.0
+    # spec 4c).
+    @property
+    def _sample(self):
+        return self.__dict__.get('_sample_state')
+
+    @_sample.setter
+    def _sample(self, value):
+        self.__dict__['_sample_state'] = value
+        self._update_review_menu()
+
+    @property
+    def _sample_active(self):
+        return self.__dict__.get('_sample_active_state', False)
+
+    @_sample_active.setter
+    def _sample_active(self, value):
+        self.__dict__['_sample_active_state'] = bool(value)
+        self._update_review_menu()
+
+    def _on_theme_picked(self, name):
+        """View ▸ Light / Dark theme: save the choice for the next open and
+        say so; nothing in this window changes."""
+        _review_settings().setValue(_er.THEME_SETTING_KEY, name)
+        self.theme_actions[name].setChecked(True)
+        msg = (_er.THEME_IN_USE_STATUS if name == self._drawn_theme
+               else _er.THEME_NEXT_OPEN_STATUS)
+        self.status_bar.showMessage(msg.format(name=name))
+
     def _update_review_menu(self):
+        if getattr(self, 'act_precision_report', None) is None:
+            return                       # menus not built yet
         has = self._sample is not None
         self.act_resume_sample.setEnabled(has and not self._sample_active)
         self.act_exit_sample.setEnabled(self._sample_active)
@@ -10038,9 +10396,15 @@ class EventReviewGUI(QMainWindow):
             self.status_bar.showMessage(
                 'Drill into a channel of one detection run first.')
             return
+        # Nothing is written until Draw: draw_review_sample creates the
+        # review-sample tables itself, and every read below treats missing
+        # tables as "no sample" (4.8.0 spec 4b).
         from turtlewave_hdEEG import review_sampling as _rsm
-        _rsm.ensure_review_sampling_schema(self.db.conn)
         conn = self.db.conn
+        # the montage is decided on the recording's whole channel list, so a
+        # run on a few channels of a 256 net still maps to regions (4.8.0
+        # spec 4e); the preview and the draw get the same list
+        rec_chans = self._recording_channels()
 
         err, subject, prepared = None, self.subject, None
         QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -10049,20 +10413,22 @@ class EventReviewGUI(QMainWindow):
         try:
             # read the scope once when the library can hand the population
             # to each preview; otherwise each preview reads it again
-            prepared = _sr.prepare(conn, scope)
+            prepared = _sr.prepare(conn, scope, recording_channels=rec_chans)
             if prepared is not None:
                 subject = _sr.prepared_subject(prepared) or subject
             else:
-                subject = _sr.preview(conn, scope, 120, 1)[2].get(
-                    'subject') or subject
+                subject = _sr.preview(
+                    conn, scope, 120, 1,
+                    recording_channels=rec_chans)[2].get('subject') or subject
         except ValueError as e:
-            err = str(e)
+            err = e
         finally:
             QApplication.restoreOverrideCursor()
             self.status_bar.clearMessage()
 
         def preview_fn(size, seed, _sc=scope, _p=prepared):
-            return _sr.preview(conn, _sc, size, seed, prepared=_p)
+            return _sr.preview(conn, _sc, size, seed, prepared=_p,
+                               recording_channels=rec_chans)
         designs = _sr.samples_for_scope(self.db.conn, scope)
         note = None
         if designs:
@@ -10073,20 +10439,20 @@ class EventReviewGUI(QMainWindow):
             note = _sr.existing_sample_note(d0, counts)
         run = self._run_info(self._pop_view[1]['res'].get('run_id')) \
             if self._pop_view and self._pop_view[1] else {}
-        ev = _sr.EVENT_PLURAL.get(scope['event_type'], scope['event_type'])
-        line = (f"{ev} · {scope['method']} {float(scope['freq_lower']):g}–"
-                f"{float(scope['freq_upper']):g} Hz · "
+        line = (f"{_sr.scope_words(scope)} · "
                 f"{_er.run_label(run, run.get('run_id'))}")
         dlg = DrawSampleDialog(subject, line, None if err else preview_fn,
-                               existing_note=note, parent=self, error=err)
+                               existing_note=note, parent=self, error=err,
+                               scope_note=self._draw_scope_note(scope, prepared))
         self._draw_dialog = dlg
         if self._exec_dialog(dlg) != QtWidgets.QDialog.Accepted or err:
             return
         size, seed = dlg.size_spin.value(), dlg.seed_spin.value()
         before = {d['sample_id'] for d in designs}
         try:
-            sid = _rsm.draw_review_sample(self.db.conn, scope=scope,
-                                          n_total=size, seed=seed)
+            sid = _rsm.draw_review_sample(
+                self.db.conn, scope=scope, n_total=size, seed=seed,
+                **_sr.channels_kw(_rsm.draw_review_sample, rec_chans))
         except ValueError as e:
             self.status_bar.showMessage(f"Sample not drawn: {e}")
             return
@@ -10103,6 +10469,67 @@ class EventReviewGUI(QMainWindow):
             f"(seed {seed})." if sid not in before else
             f"This size and seed give the sample drawn on "
             f"{str(design['drawn_at'])[:10]}; reopened it.")
+
+    def _recording_channels(self):
+        """The recording's channel labels for the sampler's montage decision:
+        the loaded EEG's labels, else every channel the database holds (one
+        subject per database; the library refuses a second), else ``None``
+        (the sampler then falls back to the scope's channels)."""
+        try:
+            eeg = [str(c) for c in self._eeg_channel_info()[0]]
+        except Exception:
+            eeg = []
+        if eeg:
+            return eeg
+        db_chans = self._all_db_channels() if self.db is not None else []
+        return [str(c) for c in db_chans] or None
+
+    def _draw_scope_note(self, scope, prepared=None):
+        """The delta-wave draw note, said only when it is true: the scope's
+        events inside a slow oscillation are left out of the population the
+        library draws from. If any would be drawn, nothing is claimed and a
+        warning is logged instead."""
+        if _sr.scope_kind(scope) != 'delta_wave' or self.db is None:
+            return None
+        counted = self.db.so_counted_clause()
+        if counted is None:
+            return _sr.DELTA_DRAW_NOTE
+        try:
+            n_flag = self.db.conn.execute(
+                f"SELECT COUNT(*) FROM events WHERE event_type = ? AND "
+                f"method = ? AND freq_lower IS ? AND freq_upper IS ? AND "
+                f"stage IS ? AND NOT ({counted})",
+                (scope['event_type'], scope['method'], scope['freq_lower'],
+                 scope['freq_upper'], scope['stage'])).fetchone()[0]
+        except sqlite3.Error:
+            return None
+        if not n_flag:
+            return _sr.DELTA_DRAW_NOTE
+        if self._sampler_skips_overlap(scope, prepared):
+            return _sr.DELTA_DRAW_NOTE
+        logger.warning(
+            f"This TurtleWave library draws review samples from every delta "
+            f"wave of the scope, including the {n_flag} inside slow "
+            f"oscillations; they are not counted in density.")
+        return None
+
+    def _sampler_skips_overlap(self, scope, prepared=None):
+        """True when the library's sample population leaves out waves inside
+        slow oscillations (checked on the population it would draw from)."""
+        try:
+            prepared = prepared or _sr.prepare(self.db.conn, scope)
+        except Exception:
+            return False
+        if not prepared or not prepared.get('events'):
+            return False
+        ids = [str(e[0]) for e in prepared['events']]
+        hit = 0
+        for k in range(0, len(ids), 900):
+            chunk = ids[k:k + 900]
+            hit += self.db.conn.execute(
+                f"SELECT COUNT(*) FROM events WHERE so_overlap = 1 AND uuid "
+                f"IN ({','.join('?' * len(chunk))})", chunk).fetchone()[0]
+        return hit == 0
 
     def _open_report(self):
         if self.db is None:
@@ -10313,8 +10740,7 @@ class EventReviewGUI(QMainWindow):
             return
         recorded = bool(view['res'].get('recorded'))
         try:
-            verdicts = {c: v for (c, et), v in
-                        self.db.get_channel_verdicts().items() if et == evt}
+            verdicts = self._verdicts_for(evt)
         except Exception:
             verdicts = dict(self.qc_widget._verdicts)
         dropped = {c for c, v in verdicts.items()
@@ -10454,6 +10880,14 @@ class EventReviewGUI(QMainWindow):
                 'Check filter not applied while you review the sample.')
             return
         ep = self.epochs_panel
+        if col == 'med_amp_ratio' and \
+                not _er.background_applicable(ep._event_type):
+            # not computed for delta waves by design: no filter, say why
+            ep.clear_check_filter(emit=False)
+            self.status_bar.showMessage(
+                f"Amplitude vs background: {_er.BG_NA_TEXT}. "
+                f"{_er.BG_NA_TIP}")
+            return
         df = ep._df
         if df is None or not len(df) or 'uuid' not in df.columns:
             return
@@ -10811,8 +11245,8 @@ class EventReviewGUI(QMainWindow):
         if self.db is None:
             return set()
         evt = evt or self.qc_widget.current_event_type()
-        return {str(c) for (c, et), v in self.db.get_channel_verdicts().items()
-                if et == evt and v in EXCLUDED_VERDICTS}
+        return {str(c) for c, v in self._verdicts_for(evt).items()
+                if v in EXCLUDED_VERDICTS}
 
     def _set_channel_excluded(self, ch, on):
         """The one Exclude channel action (Channels bottom bar, flagged
@@ -10822,14 +11256,18 @@ class EventReviewGUI(QMainWindow):
         if self.db is None or not ch:
             return
         evt = self.qc_widget.current_event_type()
-        self.db.set_channel_verdict(str(ch), evt, 'drop' if on else '',
-                                    self.reviewer_name)
+        # keyed by the STORED event type: one row per channel for slow waves
+        # and delta waves (shared exclusions, Tancy 2026-11-19)
+        self.db.set_channel_verdict(str(ch), _er.stored_event_type(evt),
+                                    'drop' if on else '', self.reviewer_name)
         ev = _er.EVENT_PLURAL.get(evt, evt)
+        shared = self._shared_verdicts(evt) or evt == 'delta_wave'
         self.refresh_qc_dashboard()
+        tail = f" {_er.SHARED_VERDICT_NOTE}" if shared else ''
         self.status_bar.showMessage(
-            f"Excluded {ch} from {ev}: left out of review samples, the "
-            f"re-run export, the flag statistics and the topography." if on
-            else f"Included {ch} again.")
+            (f"Excluded {ch} from {ev}: left out of review samples, the "
+             f"re-run export, the flag statistics and the topography."
+             if on else f"Included {ch} again.") + tail)
 
     def _load_redetect_queue(self):
         """The re-detect queue as stored in ``channel_qc`` (kept across
@@ -11030,7 +11468,7 @@ class EventReviewGUI(QMainWindow):
 
         def _seg(text, on_bar=True):
             q = QLabel(text)
-            q.setStyleSheet("padding:0 8px;border-left:1px solid #262d39;")
+            q.setStyleSheet(f"padding:0 8px;border-left:1px solid {THEME['status_divider']};")
             if on_bar:
                 self.status_bar.addPermanentWidget(q)
             return q
@@ -11051,6 +11489,12 @@ class EventReviewGUI(QMainWindow):
         # these; keep them off the bar so the text is harmlessly absorbed)
         self.db_size_label = QLabel()
         self.last_saved_label = QLabel()
+        # rightmost: the running version, absent when unknown
+        self.version_label = None
+        version = turtlewave_version()
+        if version:
+            self.version_label = _seg(f"v{version}")
+            self.version_label.setToolTip(_er.VERSION_TOOLTIP)
         self.status_bar.showMessage("Ready — Open database to begin")
 
     def _refresh_status_segments(self):
@@ -11106,9 +11550,8 @@ class EventReviewGUI(QMainWindow):
                     h = int((qc['checks_flag'] == 'hard').sum())
                     s_ = int((qc['checks_flag'] == 'soft').sum())
                 try:
-                    d = sum(1 for (c, et), v in
-                            self.db.get_channel_verdicts().items()
-                            if et == evt and v in EXCLUDED_VERDICTS)
+                    d = sum(1 for v in self._verdicts_for(evt).values()
+                            if v in EXCLUDED_VERDICTS)
                 except Exception:
                     d = 0
             ev = _er.EVENT_PLURAL.get(evt, evt)
@@ -11165,6 +11608,10 @@ class EventReviewGUI(QMainWindow):
                 db_size_mb = os.path.getsize(file_path) / (1024 * 1024)
                 self.db_size_label.setText(f"DB: {db_size_mb:.1f} MB")
 
+                # the first kind that has rows, for the dashboard, the
+                # Epochs panel and the detail dock alike (not always
+                # slow_wave)
+                self._select_first_kind()
                 # Populate filter options + global channel list. With no EEG
                 # file loaded, the database's channels decide the defaults.
                 self.populate_filter_options()
@@ -11697,6 +12144,8 @@ class EventReviewGUI(QMainWindow):
             self.selected_event_types.append('spindle')
         if self.slowwave_check.isChecked():
             self.selected_event_types.append('slow_wave')
+        if self.deltawave_check.isChecked():
+            self.selected_event_types.append('delta_wave')
         if self.kcomplex_check.isChecked():
             self.selected_event_types.append('k_complex')
         
@@ -11726,11 +12175,17 @@ class EventReviewGUI(QMainWindow):
                 event_types.append('spindle')
             if self.slowwave_check.isChecked():
                 event_types.append('slow_wave')
+            if self.deltawave_check.isChecked():
+                event_types.append('delta_wave')
             if self.kcomplex_check.isChecked():
                 event_types.append('k_complex')
 
             if not event_types:
                 return
+            # METHOD and band list only the kind the dashboard shows, so a
+            # DeltaZC rule is never offered under slow waves or the reverse
+            kind = self.qc_widget.current_event_type()
+            event_types = [kind]
 
             # Block combo signals during repopulation — clear()/addItem()/
             # setCurrentIndex() each emit currentIndexChanged, which would
@@ -12068,7 +12523,8 @@ def main():
         QtCore.QCoreApplication.setOrganizationName("turtlewave")
     if not QtCore.QCoreApplication.applicationName():
         QtCore.QCoreApplication.setApplicationName("eeg_review_gui")
-    app.setStyleSheet(DARK_QSS + checkbox_mark_qss())
+    apply_theme_from_settings()
+    app.setStyleSheet(app_qss() + checkbox_mark_qss())
 
     window = EventReviewGUI()
     window.show()

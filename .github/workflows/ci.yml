@@ -197,6 +197,36 @@ jobs:
         run: |
           python tests/test_gui_quiet_warnings.py
 
+      - name: Run database naming tests
+        if: ${{ !cancelled() }}
+        run: |
+          python tests/test_db_naming.py
+
+      - name: Run 4.7.0 detection GUI tests (offscreen)
+        if: ${{ !cancelled() }}
+        run: |
+          python tests/test_4_7_0_detection_gui.py
+
+      - name: Run 4.7.0 review GUI tests (offscreen)
+        if: ${{ !cancelled() }}
+        run: |
+          python tests/test_4_7_0_review_gui.py
+
+      - name: Run delta-wave GUI tests (offscreen)
+        if: ${{ !cancelled() }}
+        run: |
+          python tests/test_delta_events_gui.py
+
+      - name: Run 4.8.0 GUI tests (offscreen)
+        if: ${{ !cancelled() }}
+        run: |
+          python tests/test_gui_4_8_0.py
+
+      - name: Run review GUI theme tests (offscreen)
+        if: ${{ !cancelled() }}
+        run: |
+          python tests/test_review_theme.py
+
       - name: Run cycle detection unit tests
         if: ${{ !cancelled() }}
         run: |

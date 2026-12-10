@@ -64,9 +64,15 @@ For each per-channel CSV, the importer:
   whose event count can't be recovered is rejected, not stored as `0`/`NULL`**
   — it's counted under `n_events_missing` and logged as needing a re-run.
 - Writes one idempotent row per `(subject, channel, event_type, method, stage,
-  phase_freq_lower, phase_freq_upper, amp_freq_lower, amp_freq_upper)` —
-  re-running the back-fill on the same tree reports `added=0` for rows already
-  stored.
+  phase_freq_lower, phase_freq_upper, amp_freq_lower, amp_freq_upper,
+  reject_types)` — re-running the back-fill on the same tree reports `added=0`
+  for rows already stored.
+- Labels the row `reject_types = '<not recorded>'` unless you pass the set.
+  A CSV does not record the set it was computed under, and
+  `examples/backfill_pac_to_db.py` has no option for it, so the script always
+  stores `'<not recorded>'` (the importer logs a warning once). To store the
+  set, call `backfill_pac_directory` or `import_pac_csv_to_database` with
+  `reject_types=` (see below).
 
 ## Check the summary
 
@@ -102,7 +108,10 @@ your own script (e.g. right after a batch of `analyze_pac` calls that used
 from turtlewave_hdEEG import ParalPAC
 
 pac = ParalPAC(dataset=dataset, annotations=annot, rootpath=root_dir)
-totals = pac.backfill_pac_directory(root_dir, db_path, subject_from='folder')
+totals = pac.backfill_pac_directory(
+    root_dir, db_path, subject_from='folder',
+    reject_types=['Artefact'],   # the set these PAC runs were computed under
+)
 ```
 
 Or import a single CSV with `import_pac_csv_to_database`, overriding any
@@ -114,6 +123,7 @@ pac.import_pac_csv_to_database(
     csv_path="pac_results/Wamsley2012/NREM2NREM3/E101_slow_wave_pha-0.5-1.25Hz_amp-11-16Hz_pac_parameters.csv",
     db_path="SUB001_neural_events.db",
     subject="SUB001",
+    reject_types=["Artefact"],
 )
 ```
 

@@ -14,11 +14,15 @@ Implements revision 2 of ``_scratch/research/event-review/sample_spec.md``
 * **Flag**, frozen at draw time from the stored review figures (spindles):
   ``in_band = 0`` or ``low_prominence = 1`` or ``amp_ratio < 2.0`` or
   ``amp_ratio`` NULL or ``near_splice = 1``. Slow waves / K-complexes drop the
-  ``low_prominence`` term. ``near_bound`` is display-only. A scope without
-  figures is stratified by region x stage only (``flagged`` NULL); inside a
+  ``low_prominence`` term; DeltaZC delta waves (``event_kind`` 'delta_wave')
+  also drop the ``amp_ratio`` term, which they store as NULL by design.
+  ``near_bound`` is display-only. A scope without figures is stratified by region x stage only (``flagged`` NULL); inside a
   scope with figures, events whose figures were not computed
   (``near_splice`` NULL) are neither flagged nor unflagged and form a third
   sub-cell per region x stage with a proportional share.
+* **Delta waves inside a slow oscillation** (``so_overlap = 1``) are not in
+  the drawable population, as they are not counted in density; they are
+  reported under ``inside_slow_oscillation`` with the other exclusions.
 * **Allocation.** Equal over region x stage cells (``floor(T/H)``, remainder to
   the largest cells, census when a cell is smaller than its share, surplus
   redistributed). Inside a cell the flagged half takes
@@ -47,13 +51,120 @@ from collections import Counter, defaultdict
 import numpy as np
 
 from . import dbwrite
-from .utils import detect_montage, region_map
+from .utils import _egi_number, detect_montage, event_kind, region_map
 
 logger = logging.getLogger('turtlewave_hdEEG.review_sampling')
 
 #: Strata of the design, in a fixed order (sets the remainder tie-break).
 REGIONS = ('frontal', 'central', 'parietal', 'temporal', 'occipital')
 STAGES = ('NREM2', 'NREM3')
+
+#: Draw refusal when no event of the scope can be sampled (4.8.0 spec 4d).
+#: The GUI recognises it by ``can be sampled:``; keep that phrase.
+NO_SAMPLE_TEXT = ("None of the {n} events of {events} · {method}{band} can be "
+                  "sampled: {parts}. The sample needs events on frontal, "
+                  "central, parietal, temporal or occipital channels in NREM2 "
+                  "or NREM3.")
+#: The four reasons, in this order, as ``{parts}`` (joined by ``, ``).
+NO_SAMPLE_PARTS = (
+    ('region', "{k} on channels outside the five scalp regions"),
+    ('stage', "{k} in other stages ({stages})"),
+    ('channel_excluded', "{k} on excluded channels"),
+    ('inside_slow_oscillation', "{k} inside slow oscillations"),
+)
+#: Appended to :data:`NO_SAMPLE_TEXT` when ``E<n>`` labels do not tell the
+#: net (4.8.0 spec 4e).
+#: One string whether or not the caller passed ``recording_channels``: the
+#: library cannot tell a loaded EEG's list from the database's channel list.
+EGI_UNKNOWN_HINT = ("These channels are numbered E1 to E{max}, so TurtleWave "
+                    "cannot tell which EGI net they come from. If the "
+                    "recording is a HydroCel GSN 256 net and its EEG file is "
+                    "not open, open it so TurtleWave can see the whole net. "
+                    "EGI 64 and 128 nets need their channels mapped to 10-20 "
+                    "names.")
+#: Event kind -> plural noun in :data:`NO_SAMPLE_TEXT`.
+_EVENT_PLURAL = {'spindle': 'spindles', 'slow_wave': 'slow waves',
+                 'delta_wave': 'delta waves', 'k_complex': 'K-complexes',
+                 'pac': 'PAC events'}
+
+
+class NoSampleableEventsError(ValueError):
+    """No event of the scope can be sampled (every event is outside the five
+    regions x NREM2/NREM3, on an excluded channel or inside a slow
+    oscillation).
+
+    A ``ValueError``, so existing ``except ValueError`` callers still catch
+    it. The message is plain words (:data:`NO_SAMPLE_TEXT`, plus
+    :data:`EGI_UNKNOWN_HINT` when ``E<n>`` labels do not tell the net) and
+    is written for GUI users. A script caller that sees the EGI hint should
+    pass ``recording_channels=`` with the recording's full channel list
+    (for example ``dataset.header['chan_name']``) to
+    :func:`draw_review_sample`, :func:`prepare_population` or
+    :func:`preview_allocation`: a scope run on part of a HydroCel GSN 256
+    net (E85, E110, E111) cannot be told apart from a 64 or 128 net by its
+    own labels.
+
+    Attributes
+    ----------
+    n_population : int
+        Events of the scope.
+    out_of_scope : dict
+        ``{reason: n}`` as in :func:`preview_allocation`'s
+        ``n_out_of_scope``.
+    montage : str or None
+        As :func:`~turtlewave_hdEEG.utils.detect_montage` decided it.
+    """
+
+    def __init__(self, message, n_population=0, out_of_scope=None,
+                 montage=None):
+        super().__init__(message)
+        self.n_population = n_population
+        self.out_of_scope = dict(out_of_scope or {})
+        self.montage = montage
+
+
+def no_sample_message(sc, n_population, out_counts, egi_max=None):
+    """Plain-words text of a draw that has no event to sample.
+
+    Parameters
+    ----------
+    sc : dict
+        Scope (``event_type``, ``method``, ``freq_lower``, ``freq_upper``).
+    n_population : int
+        Events of the scope.
+    out_counts : dict
+        ``{reason: n}``: ``'region:<r>'``, ``'stage:<s>'``,
+        ``'channel_excluded'``, ``'inside_slow_oscillation'``.
+    egi_max : int or None, optional
+        Highest ``E<n>`` number seen when the net could not be told; adds
+        :data:`EGI_UNKNOWN_HINT`.
+
+    Returns
+    -------
+    str
+        :data:`NO_SAMPLE_TEXT` filled in, without ``{``, ``}`` or ``'``.
+    """
+    totals, stages = Counter(), set()
+    for key, k in out_counts.items():
+        kind, _, value = str(key).partition(':')
+        totals[kind] += k
+        if kind == 'stage':
+            stages.add('no stage' if value in ('', 'None') else value)
+    parts = [text.format(k=totals[kind], stages=', '.join(sorted(stages)))
+             for kind, text in NO_SAMPLE_PARTS if totals[kind]]
+    kind = event_kind(sc.get('event_type'), sc.get('method'))
+    events = _EVENT_PLURAL.get(kind, str(kind).replace('_', ' '))
+    lo, hi = sc.get('freq_lower'), sc.get('freq_upper')
+    try:
+        band = f" {float(lo):g}–{float(hi):g} Hz"
+    except (TypeError, ValueError):
+        band = ''
+    msg = NO_SAMPLE_TEXT.format(n=n_population, events=events,
+                                method=sc.get('method'), band=band,
+                                parts=', '.join(parts))
+    if egi_max is not None:
+        msg += ' ' + EGI_UNKNOWN_HINT.format(max=egi_max)
+    return msg.replace('{', '(').replace('}', ')').replace("'", '')
 
 #: Bumped when the draw rule changes; part of the design hash.
 DESIGN_VERSION = 2
@@ -626,8 +737,12 @@ def _normalised_params(text):
 
 def _population(conn, sc, exclude_channels=None, use_channel_qc=True,
                 amp_ratio_cutoff=AMP_RATIO_CUTOFF, allow_mixed_params=False,
-                log=None):
-    """Read and classify one scope's events. Raises on an empty scope."""
+                log=None, recording_channels=None):
+    """Read and classify one scope's events. Raises on an empty scope.
+
+    ``recording_channels`` (the recording's full channel list) decides the
+    net when it names HydroCel GSN 256; otherwise the scope's channels do.
+    """
     log = log or logger
     ev_cols = set(_cols(conn, 'events'))
     if not ev_cols:
@@ -635,16 +750,25 @@ def _population(conn, sc, exclude_channels=None, use_channel_qc=True,
     stage_expr = ("COALESCE(epoch_stage, stage)" if 'epoch_stage' in ev_cols
                   else 'stage')
     spindle = str(sc['event_type']).startswith('spindle')
+    delta = event_kind(sc['event_type'], sc['method']) == 'delta_wave'
     fig_needed = ['in_band', 'amp_ratio', 'near_splice'] + (
         ['low_prominence'] if spindle else [])
     fig_present = all(c in ev_cols for c in fig_needed)
     fig_sel = ', '.join(fig_needed) if fig_present else ', '.join(
         ['NULL'] * len(fig_needed))
+    # Delta waves inside a slow oscillation (so_overlap = 1) are not counted
+    # in density, so they are not drawn either: they leave the population as
+    # an exclusion reason ('inside_slow_oscillation'). Only for DeltaZC scopes
+    # on a database that has the column; every other scope reads exactly the
+    # columns it always did. COALESCE keeps a NULL flag in the population.
+    so_present = delta and 'so_overlap' in ev_cols
+    so_sel = ", COALESCE(so_overlap, 0)" if so_present else ""
     spellings = list(dbwrite.method_spellings(sc['method']))
     ph = ', '.join('?' * len(spellings))
     rows = conn.execute(
         f"SELECT uuid, channel, start_time, end_time, run_id, {stage_expr}, "
-        f"{fig_sel} FROM events WHERE event_type = ? AND method IN ({ph}) "
+        f"{fig_sel}{so_sel} FROM events WHERE event_type = ? "
+        f"AND method IN ({ph}) "
         f"AND freq_lower IS ? AND freq_upper IS ? AND stage IS ?",
         [sc['event_type']] + spellings
         + [sc['freq_lower'], sc['freq_upper'], sc['stage']]).fetchall()
@@ -695,12 +819,20 @@ def _population(conn, sc, exclude_channels=None, use_channel_qc=True,
     no_figures = Counter()
     events = []
     channels = sorted({r[1] for r in rows if r[1] is not None})
-    montage = detect_montage(channels)
-    regions = region_map(channels)
+    if recording_channels is not None:
+        recording_channels = [c for c in recording_channels if c is not None]
+    montage = detect_montage(channels, recording_channels=recording_channels)
+    regions = region_map(channels, recording_channels=recording_channels)
     if montage == 'egi256':
-        log.info("Scope %s: EGI HydroCel GSN 256 labels; regions from the "
-                 "built-in 256 table", sc)
-    for (uid, chan, start, end, run, stage, *figs) in rows:
+        log.info("Scope %s: EGI HydroCel GSN 256 labels%s; regions from the "
+                 "built-in 256 table", sc,
+                 '' if detect_montage(channels) == 'egi256'
+                 else " (net told by the recording's channel list)")
+    for (uid, chan, start, end, run, stage, *rest) in rows:
+        figs = rest[:len(fig_needed)]
+        if so_present and int(rest[len(fig_needed)]) == 1:
+            out_counts['inside_slow_oscillation'] += 1
+            continue
         if chan in excluded:
             out_counts['channel_excluded'] += 1
             continue
@@ -724,8 +856,13 @@ def _population(conn, sc, exclude_channels=None, use_channel_qc=True,
             if spindle and f['low_prominence'] is not None and int(
                     f['low_prominence']) == 1:
                 comps.append('low_prominence')
+            # DeltaZC writes amp_ratio as NULL by design (R16), so for
+            # delta waves the term is dropped, as slow waves
+            # drop low_prominence; near_splice and in_band still flag.
             amp = f['amp_ratio']
-            if amp is None or not np.isfinite(float(amp)):
+            if delta:
+                pass
+            elif amp is None or not np.isfinite(float(amp)):
                 comps.append('amp_ratio_missing')
             elif float(amp) < amp_ratio_cutoff:
                 comps.append('low_amp_ratio')
@@ -738,14 +875,17 @@ def _population(conn, sc, exclude_channels=None, use_channel_qc=True,
                        'flag_components': None if comps is None
                        else ','.join(comps)})
     if not events:
-        hint = (" EGI 'E<n>' labels of a net other than HydroCel GSN 256 "
-                "(highest electrode number <= 129 or > 257) map to 'other' "
-                "and need a montage-specific region map."
-                if montage == 'egi_unknown' else '')
-        raise ValueError(
-            f"No in-scope events in {sc}: every event fell outside the five "
-            f"scalp regions x NREM2/NREM3 or on an excluded channel "
-            f"({dict(out_counts)}).{hint} Refusing to draw nothing.")
+        egi_max = None
+        if montage == 'egi_unknown':
+            numbers = [_egi_number(c) for c in
+                       channels + list(recording_channels or ())]
+            egi_max = max(n for n in numbers if n is not None)
+        log.info("Scope %s: no event can be sampled (%d events; %s)", sc,
+                 len(rows), dict(out_counts))
+        raise NoSampleableEventsError(
+            no_sample_message(sc, len(rows), out_counts, egi_max=egi_max),
+            n_population=len(rows), out_of_scope=dict(out_counts),
+            montage=montage)
     n_other = sum(v for k, v in out_counts.items() if k.startswith('region:'))
     if n_other > 0.10 * len(rows):
         log.warning("%d of %d scope events are on channels outside the five "
@@ -812,7 +952,8 @@ def _sample_id(sc, subject, seed, design_hash, population_hash):
 
 def prepare_population(conn, run_id=None, event_type=None, *, scope=None,
                        amp_ratio_cutoff=AMP_RATIO_CUTOFF,
-                       exclude_channels=None, allow_mixed_params=False):
+                       exclude_channels=None, allow_mixed_params=False,
+                       recording_channels=None):
     """Read and classify a scope's population once, for repeated previews.
 
     The expensive half of :func:`preview_allocation` (reading every event of
@@ -827,7 +968,7 @@ def prepare_population(conn, run_id=None, event_type=None, *, scope=None,
     ----------
     conn : sqlite3.Connection
     run_id, event_type, scope, amp_ratio_cutoff, exclude_channels,
-    allow_mixed_params
+    allow_mixed_params, recording_channels
         As for :func:`draw_review_sample`.
 
     Returns
@@ -838,13 +979,18 @@ def prepare_population(conn, run_id=None, event_type=None, *, scope=None,
 
     Raises
     ------
+    NoSampleableEventsError
+        As :func:`draw_review_sample`. For a scope on part of a HydroCel
+        GSN 256 net, pass ``recording_channels=`` with the recording's full
+        channel list so the net can be told.
     ValueError
         As :func:`draw_review_sample` for the scope and population.
     """
     sc = _resolve_scope(conn, run_id, event_type, scope)
     pop = _population(conn, sc, exclude_channels=exclude_channels,
                       amp_ratio_cutoff=amp_ratio_cutoff,
-                      allow_mixed_params=allow_mixed_params, log=logger)
+                      allow_mixed_params=allow_mixed_params, log=logger,
+                      recording_channels=recording_channels)
     return {'scope': sc, 'population': pop,
             'n_population': pop['n_population'],
             'n_in_scope': len(pop['events']),
@@ -866,12 +1012,14 @@ def _design_and_id(sc, pop, n_total, seed, n_shared, amp_ratio_cutoff,
 
 
 def _prepare(conn, run_id, event_type, n_total, seed, scope, n_shared,
-             amp_ratio_cutoff, exclude_channels, allow_mixed_params, log):
+             amp_ratio_cutoff, exclude_channels, allow_mixed_params, log,
+             recording_channels=None):
     """Scope, population, design and sample id of a draw (reads only)."""
     sc = _resolve_scope(conn, run_id, event_type, scope)
     pop = _population(conn, sc, exclude_channels=exclude_channels,
                       amp_ratio_cutoff=amp_ratio_cutoff,
-                      allow_mixed_params=allow_mixed_params, log=log)
+                      allow_mixed_params=allow_mixed_params, log=log,
+                      recording_channels=recording_channels)
     design, design_json, design_hash, sample_id = _design_and_id(
         sc, pop, n_total, seed, n_shared, amp_ratio_cutoff,
         allow_mixed_params)
@@ -882,7 +1030,7 @@ def preview_allocation(conn, run_id=None, event_type=None, n_total=120,
                        seed=1, *, scope=None, n_shared=30,
                        amp_ratio_cutoff=AMP_RATIO_CUTOFF,
                        exclude_channels=None, allow_mixed_params=False,
-                       prepared=None):
+                       prepared=None, recording_channels=None):
     """What :func:`draw_review_sample` would draw, without writing anything.
 
     Same arguments and the same refusals as :func:`draw_review_sample`
@@ -894,13 +1042,13 @@ def preview_allocation(conn, run_id=None, event_type=None, n_total=120,
     ----------
     conn : sqlite3.Connection
     run_id, event_type, n_total, seed, scope, n_shared, amp_ratio_cutoff,
-    exclude_channels, allow_mixed_params
+    exclude_channels, allow_mixed_params, recording_channels
         As for :func:`draw_review_sample`.
     prepared : dict or None, optional
         Output of :func:`prepare_population`. When given, the population is
         taken from it and ``run_id``, ``event_type``, ``scope``,
-        ``amp_ratio_cutoff``, ``exclude_channels`` and ``allow_mixed_params``
-        are ignored (the preparation fixed them). Default ``None`` reads the
+        ``amp_ratio_cutoff``, ``exclude_channels``, ``allow_mixed_params``
+        and ``recording_channels`` are ignored (the preparation fixed them). Default ``None`` reads the
         population now.
 
     Returns
@@ -923,7 +1071,8 @@ def preview_allocation(conn, run_id=None, event_type=None, n_total=120,
             conn, run_id, event_type, scope=scope,
             amp_ratio_cutoff=amp_ratio_cutoff,
             exclude_channels=exclude_channels,
-            allow_mixed_params=allow_mixed_params)
+            allow_mixed_params=allow_mixed_params,
+            recording_channels=recording_channels)
     sc, pop = prepared['scope'], prepared['population']
     design, _, _, sample_id = _design_and_id(
         sc, pop, n_total, seed, n_shared, prepared['amp_ratio_cutoff'],
@@ -960,7 +1109,7 @@ def draw_review_sample(conn, run_id=None, event_type=None, n_total=120,
                        seed=1, *, scope=None, n_shared=30,
                        amp_ratio_cutoff=AMP_RATIO_CUTOFF,
                        exclude_channels=None, allow_mixed_params=False,
-                       logger=None):
+                       logger=None, recording_channels=None):
     """Draw (or return the existing) stratified review sample of one scope.
 
     Parameters
@@ -990,6 +1139,14 @@ def draw_review_sample(conn, run_id=None, event_type=None, n_total=120,
         Draw even when the scope's runs differ in ``params_json``.
     logger : logging.Logger or None, optional
         Defaults to ``turtlewave_hdEEG.review_sampling``.
+    recording_channels : iterable of str or None, optional
+        Every channel label of the recording (the loaded EEG's labels, or
+        every channel the database holds for the subject). When it names an
+        EGI HydroCel GSN 256 net, a scope on part of the net (E85, E110,
+        E111) maps with the 256 region table; otherwise the scope's own
+        channels decide the net, as when it is not given. It changes the
+        design (and the sample id) only by making ``region_map='egi256'``
+        possible for such a scope.
 
     Returns
     -------
@@ -999,16 +1156,24 @@ def draw_review_sample(conn, run_id=None, event_type=None, n_total=120,
 
     Raises
     ------
+    NoSampleableEventsError
+        (a ``ValueError``) No event of the scope can be sampled, including
+        EGI ``E<n>`` labels whose net cannot be told (they map to region
+        ``'other'``); the message is :data:`NO_SAMPLE_TEXT`. A script that
+        meets this on a scope run on part of a HydroCel GSN 256 net (E85,
+        E110, E111) should pass ``recording_channels=`` with the
+        recording's full channel list (``dataset.header['chan_name']``);
+        the message does not mention the argument because it is written for
+        GUI users.
     ValueError
-        Unresolvable or empty scope (including EGI ``E<n>`` nets other than
-        HydroCel GSN 256, whose labels map to region ``'other'``), mixed
-        parameters without
+        Unresolvable scope, mixed parameters without
         ``allow_mixed_params``, or ``n_total < 2 H``.
     """
     log = logger or globals()['logger']
     sc, pop, design, design_json, design_hash, sample_id = _prepare(
         conn, run_id, event_type, n_total, seed, scope, n_shared,
-        amp_ratio_cutoff, exclude_channels, allow_mixed_params, log)
+        amp_ratio_cutoff, exclude_channels, allow_mixed_params, log,
+        recording_channels=recording_channels)
 
     ensure_review_sampling_schema(conn, logger=log)
     if conn.execute("SELECT 1 FROM review_sample_designs WHERE sample_id = ?",
@@ -1126,10 +1291,15 @@ def top_up_region(conn, sample_id, region, n=TOP_UP_N, logger=None):
     sc = {'event_type': des['event_type'], 'method': des['method'],
           'freq_lower': des['freq_lower'], 'freq_upper': des['freq_upper'],
           'stage': des['stage_scope']}
+    # A sample drawn with the 256 table (possibly told by the recording's
+    # channel list) re-reads its population with the same table.
     pop = _population(conn, sc, exclude_channels=design['excluded_channels'],
                       use_channel_qc=False,
                       amp_ratio_cutoff=design['amp_ratio_cutoff'],
-                      allow_mixed_params=True, log=log)
+                      allow_mixed_params=True, log=log,
+                      recording_channels=(
+                          [f'E{n}' for n in range(1, 258)]
+                          if design.get('region_map') == 'egi256' else None))
     if pop['population_hash'] != des['population_hash']:
         raise ValueError(f"The population of sample {sample_id} changed since "
                          f"it was drawn; draw a new sample instead of topping "

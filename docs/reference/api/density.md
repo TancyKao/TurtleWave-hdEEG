@@ -9,10 +9,33 @@ analysed — is stored once per `(subject, stage, reject_types)` in
 [`turtlewave_hdEEG.dbwrite.store_analysed_time`](dbwrite.md) as part of every
 direct-write detection run) and read back here. `reject_types` is the sorted,
 comma-joined set of annotation event types that run excluded (see
-[`reject_key`](utils.md)) — since 4.4 the default is
-`Artefact,Arousal,Move`; a database with runs under more than one reject set
-holds one `analysed_time` row per set, and `event_density` never pools across
-them (see `reject_types=` below).
+[`reject_key`](utils.md)) — the default is `Artefact` since 4.8.0
+(`Artefact,Arousal,Move` in 4.4 to 4.7, `Artefact,Arousal` before 4.4); a
+database with runs under more than one reject set holds one `analysed_time`
+row per set, and `event_density` never pools across them (see `reject_types=`
+below).
+
+Since 4.8.0 a read that names no `reject_types` (and no deprecated boolean)
+does not guess. When the database holds one stored reject set for the subject,
+that set is used and the choice is logged at INFO. When it holds more than one,
+`event_density` and
+[`read_analysed_time`](dbwrite.md) raise `ValueError` naming the sets and the
+`reject_types=` argument to pass; `missing='nan'` does not soften this.
+When the read names a set and some in-scope events were detected under another
+set (read from `events.run_id` and `detection_runs.reject_types`), it logs one
+WARNING and changes no number. Events with no run link and runs with no recorded
+set are not compared:
+
+```text
+WARNING This read uses the denominator of reject_types='Artefact', but 12 event(s) on channel(s) E110 were detected with reject_types='Arousal,Artefact,Move'. Their density is still computed against the 'Artefact' denominator, which is not the analysed time those events were detected in. Read them with the reject set their runs used (reject_types=), or re-detect those channels under one set (replace_channels=) so the scope holds a single reject set. Channels with no events cannot be checked: their zero rows are always reported under the set requested.
+```
+
+Keep one set per scope. A
+database from before 4.4 resolves from its stored `reject_artifacts` and
+`reject_arousals` flags. The deprecated booleans follow the same rule.
+When the scoring changed between detection runs, the warning lists at most 12
+channels per method and folds the rest into "and N more". See
+[Upgrade to 4.8.0](../../how-to/upgrade-to-4.8.0.md#read-a-database-that-holds-two-sets).
 
 `stage_durations` (see [Sleep Cycle Processor](cycleprocessor.md)) is
 deliberately **not** an accepted denominator, even as a fallback: it holds raw

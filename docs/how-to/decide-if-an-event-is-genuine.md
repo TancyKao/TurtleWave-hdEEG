@@ -25,6 +25,8 @@ own. For the reasoning behind each, see
   **Help ▸ What the event figures mean**) opens a short explanation that works
   without a network connection. Hover any row for the numbers behind it.
 
+*Screenshots of the review GUI in this guide predate the light default of 4.8.0 and show the dark theme.*
+
 ![Reviewer name prompt](../images/gui_review_event_reject_v4.6.0.png)
 
 *The `Reviewer name` prompt, opened by the first decision of a session.*
